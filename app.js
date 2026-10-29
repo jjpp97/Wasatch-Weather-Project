@@ -63,6 +63,7 @@ const AREAS = {
     stations: [
       { id: "ATB", name: "Alta Base", elevation_ft: 8560, lat: 40.5890, lon: -111.6370 },
       { id: "AGD", name: "Alta Guard House", elevation_ft: 8799, lat: 40.5905, lon: -111.6380 },
+      { id: "PC064", name: "Albion Basin", elevation_ft: 9026, lat: 40.5929, lon: -111.6244 },
       { id: "CLN", name: "Alta Collins", elevation_ft: 9662, lat: 40.5763, lon: -111.6383 },
       { id: "ALT", name: "Top of Collins", elevation_ft: 10443, lat: 40.5710, lon: -111.6310 },
       { id: "HDP", name: "Hidden Peak (Snowbird)", elevation_ft: 11000, lat: 40.5611, lon: -111.6452 },
@@ -120,6 +121,41 @@ const AREAS = {
       { id: "DVO", name: "DV Ontario", elevation_ft: 9100, lat: 40.609141, lon: -111.497424 },
       { id: "MBY", name: "DV Mount Baldy", elevation_ft: 9347, lat: 40.6089, lon: -111.4802 },
       { id: "EMPUT", name: "DV Empire Peak", elevation_ft: 9570, lat: 40.6119, lon: -111.5272 },
+    ],
+  },
+};
+// Backcountry stations in the canyons, outside any resort's list. They have no page of their own:
+// each is one more table on the Weather Stations page (in the Locations menu), after the resorts'.
+// All on the National Weather Service's public feed. The SNOTEL sites (ids ending in U1) send
+// only temperature to that feed; their snow depth and water are not on it.
+const STATION_GROUPS = {
+  lcc: {
+    name: "Little Cottonwood Canyon",
+    stationFeed: "nws",
+    stations: [
+      { id: "SBDU1", name: "Snowbird SNOTEL (Gad Valley)", elevation_ft: 9177, lat: 40.5640, lon: -111.6550 },
+      { id: "ATRU1", name: "Atwater SNOTEL", elevation_ft: 8753, lat: 40.5900, lon: -111.6400 },
+      { id: "ATH20", name: "Atwater Study Plot", elevation_ft: 8752, lat: 40.5915, lon: -111.6378 },
+      { id: "UTALC", name: "SR-210 Alta (road)", elevation_ft: 8537, lat: 40.5890, lon: -111.6452 },
+      { id: "UTWLC", name: "White Pine (road)", elevation_ft: 7680, lat: 40.5760, lon: -111.6819 },
+      { id: "ELBUT", name: "Elberts (road)", elevation_ft: 7600, lat: 40.5758, lon: -111.6877 },
+      { id: "UTPLC", name: "Powerhouse (road)", elevation_ft: 6049, lat: 40.5710, lon: -111.7437 },
+    ],
+  },
+  bcc: {
+    name: "Big Cottonwood Canyon",
+    stationFeed: "nws",
+    stations: [
+      { id: "BRW", name: "Brighton Great Western", elevation_ft: 10565, lat: 40.5923, lon: -111.5616 },
+      { id: "BRC", name: "Brighton Crest", elevation_ft: 9577, lat: 40.5872, lon: -111.5773 },
+      { id: "REY", name: "Reynolds Peak", elevation_ft: 9400, lat: 40.6621, lon: -111.6468 },
+      { id: "MLDU1", name: "Mill-D North SNOTEL", elevation_ft: 8961, lat: 40.6588, lon: -111.6368 },
+      { id: "BRIU1", name: "Brighton SNOTEL", elevation_ft: 8765, lat: 40.5994, lon: -111.5817 },
+      { id: "UTBTN", name: "SR-190 Brighton (road)", elevation_ft: 8729, lat: 40.6040, lon: -111.5826 },
+      { id: "PC056", name: "Brighton", elevation_ft: 8693, lat: 40.6107, lon: -111.5790 },
+      { id: "SPC", name: "Spruces", elevation_ft: 7402, lat: 40.6410, lon: -111.6360 },
+      { id: "UTCDF", name: "Cardiff (road)", elevation_ft: 7298, lat: 40.6503, lon: -111.6499 },
+      { id: "UTSTR", name: "S-Turns (road)", elevation_ft: 6235, lat: 40.6334, lon: -111.7228 },
     ],
   },
 };
@@ -282,8 +318,6 @@ function showArea() {
     : Object.entries(AREAS).map(([key, a]) =>
       `<a class="area-tab${key === AREA_KEY ? " active" : ""}" href="?area=${key}"${key === AREA_KEY ? ' aria-current="page"' : ""}>${a.name}</a>`).join("");
   if (POINT) document.getElementById("resort-forecasts").classList.remove("active");
-  // The refresh button sits just after the open resort's tab
-  nav.querySelector(".active")?.after(document.getElementById("refresh"));
   nav.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   // The same resorts under "Resort Forecasts" in the three-line menu, each opening on its Forecast
   // tab. The arrow beside "Resort Forecasts" shows and hides them.
@@ -3566,7 +3600,8 @@ function stationCells(s, o) {
 }
 
 // ---------- Weather Stations (in the Locations menu) ----------
-// Every resort's stations on one page: a table per resort, highest station first, each row the
+// Every resort's stations on one page: a table per resort (then one per STATION_GROUPS canyon),
+// highest station first, each row the
 // station's latest reading. Clicking a station opens its charts and readings in a row right under
 // it: the same #station-detail block the resort's own Weather Stations tab uses, moved into the
 // table while it is open and put back afterwards. Clicking the station again closes it.
@@ -3579,7 +3614,7 @@ async function renderAllStations() {
   homeStationDetail(); // the table is about to be redrawn, so take the detail out of it first
   holder.innerHTML = '<p class="muted">Loading every resort…</p>';
   const useful = x => x.temperature?.value != null || x.windSpeed?.value != null;
-  const areas = await Promise.all(Object.entries(AREAS).map(async ([key, area]) => {
+  const areas = await Promise.all([...Object.entries(AREAS), ...Object.entries(STATION_GROUPS)].map(async ([key, area]) => {
     try {
       return { key, area, ...(await fetchStations(area)) };
     } catch (err) {
@@ -3598,7 +3633,7 @@ async function renderAllStations() {
     </tr>`);
     const collected = updated ? ` · collected hourly, last ${new Date(updated).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : "";
     return `<section class="card">
-      <h2><a href="?area=${key}#stations">${area.name}</a> <span class="muted small">(latest measurements, highest station first${collected})</span></h2>
+      <h2>${key in AREAS ? `<a href="?area=${key}#stations">${area.name}</a>` : area.name} <span class="muted small">(latest measurements, highest station first${collected})</span></h2>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Station</th><th>Elevation</th><th>Measured</th><th>Temp</th><th>Wind</th><th>Gust</th><th>From</th></tr></thead>
