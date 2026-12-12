@@ -1,14 +1,17 @@
+/* A field-guide look: cool slate cards, condensed headings, small uppercase labels */
 :root {
-  --bg: #0e1621;
-  --card: #16212f;
-  --border: #243246;
-  --text: #e6edf5;
-  --muted: #8b9bb0;
+  --bg: #10171e;
+  --card: #18222c;
+  --border: #2b3845;
+  --text: #e4ebf1;
+  --muted: #93a2b1;
   --accent: #6cc3ff;
   --snow: #9fd8ff;
   --rain: #3f8cff;
   --warm: #ff8a5c;
   --cold: #7aa8ff;
+  --display: "Barlow Condensed", "Arial Narrow", Arial, sans-serif;
+  --body: "Public Sans", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -37,8 +40,9 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  line-height: 1.4;
+  font-family: var(--body);
+  font-size: 15px;
+  line-height: 1.5;
 }
 
 a { color: var(--accent); }
@@ -46,24 +50,22 @@ a { color: var(--accent); }
 /* Site headline */
 .masthead { max-width: 1100px; margin: 0 auto; padding: 28px 16px 0; }
 .masthead h1 {
-  font-size: clamp(1.5rem, 4.2vw, 2.4rem);
+  font-family: var(--display);
+  font-size: clamp(1.9rem, 5vw, 2.8rem);
   font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.01em;
-  color: var(--text); /* fallback where gradient text isn't supported */
-  background: linear-gradient(90deg, #ffffff 0%, var(--snow) 55%, var(--accent) 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+  line-height: 1.05;
+  letter-spacing: 0.01em;
+  color: var(--text);
+  text-wrap: balance;
 }
+/* A heavy rule under the title, like a section heading */
 .masthead::after {
   content: "";
   display: block;
-  width: 64px;
-  height: 3px;
+  height: 2px;
   margin-top: 12px;
-  border-radius: 2px;
-  background: var(--accent);
+  background: var(--text);
+  margin-right: 110px; /* clear of the corner menus */
 }
 .loc-row { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
 .loc-name { margin: 0; font-size: 1.35rem; }
@@ -192,7 +194,33 @@ body.global-mode .loc-row, body.global-mode .tabs[data-area-pages], body.global-
 td.ml-best { background: rgba(95, 211, 163, 0.16); color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 1px #5fd3a3; }
 /* Map: the satellite map fills most of the screen; the window a click opens is in the page's colours */
 /* `isolation` keeps Leaflet's layers (z-index 400 and up) under the drop-down menus */
-.map { height: calc(100vh - 220px); min-height: 380px; border: 1px solid var(--border); border-radius: 12px; background: #0b1119; isolation: isolate; }
+/* The Map and Ski Line Map: wider than the page's content on a big screen (centred, up to 1300px),
+   an Info button above the map's top right corner, and the map as tall as the window allows, so
+   the page doesn't scroll while the map is dragged (app.js sets the height, see fitMapHeight).
+   The calc is only the starting height, before app.js measures. */
+.map-frame {
+  --map-w: max(100%, min(1300px, calc(100vw - 96px)));
+  width: var(--map-w); margin-left: calc((100% - var(--map-w)) / 2);
+}
+.map-bar { display: flex; justify-content: flex-end; margin: -38px 0 6px; min-height: 32px; } /* level with the page title */
+.map {
+  height: calc(100vh - 170px); min-height: 320px;
+  border: 1px solid var(--border); border-radius: 12px; background: #0b1119; isolation: isolate;
+}
+.map-info { position: relative; z-index: 600; }
+.map-info summary { list-style: none; user-select: none; }
+.map-info summary::-webkit-details-marker { display: none; }
+.map-info[open] summary { color: var(--text); border-color: var(--muted); }
+.map-info-body {
+  position: absolute; right: 0; top: calc(100% + 6px); width: min(420px, 86vw);
+  padding: 12px 14px; font-size: 0.84rem; color: var(--text);
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.map-info-body p { margin: 0 0 8px; }
+.map-info-body p:last-child { margin: 0; color: var(--muted); }
+/* On the map pages there's nothing under the map: the footer is in the Info box */
+body.map-mode main { padding-bottom: 0; }
+body.map-mode footer { display: none; }
 .map-popup .leaflet-popup-content-wrapper, .map-popup .leaflet-popup-tip {
   background: var(--card); color: var(--text); border: 1px solid var(--border); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
@@ -212,6 +240,224 @@ td.ml-best { background: rgba(95, 211, 163, 0.16); color: var(--text); font-weig
 /* The resort a cam's picture comes from, on its own line at the bottom of the caption */
 .camera figcaption .cam-credit { display: block; font-size: 0.75rem; margin-top: 4px; color: var(--muted); }
 @media (max-width: 600px) { .camera-grid { grid-template-columns: 1fr; } }
+
+/* UDOT page. The overhead signs: an amber LED board on a grey cabinet, held up by two posts */
+.vms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px 14px; }
+.vms { margin: 0; min-width: 0; }
+.vms-board { padding: 7px; background: linear-gradient(#59616c, #3a4049); border: 1px solid #1c2026; border-radius: 3px; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.45); }
+.vms-face {
+  position: relative; display: flex; flex-direction: column; justify-content: center; gap: 3px;
+  min-height: 88px; padding: 8px 6px; overflow: hidden; background: #070707; border-radius: 1px;
+  font-family: "Courier New", Courier, monospace; font-weight: 700; font-size: 1.25rem; line-height: 1.2;
+  letter-spacing: 0.08em; text-align: center; text-transform: uppercase; overflow-wrap: anywhere;
+  color: #ffb627; text-shadow: 0 0 5px rgba(255, 170, 30, 0.75);
+}
+.vms-face span { display: block; }
+/* The grid of dark gaps between the LEDs, over the letters as well as the background */
+.vms-face::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: radial-gradient(circle at center, transparent 0 1.1px, rgba(7, 7, 7, 0.5) 1.5px);
+  background-size: 3px 3px;
+}
+.vms-face.blank::after { background-image: radial-gradient(circle at center, #1b1712 0 0.7px, rgba(7, 7, 7, 0.9) 1.1px); }
+.vms-posts { height: 18px; margin: 0 22%; border-left: 7px solid #4a515b; border-right: 7px solid #4a515b; }
+.vms figcaption { margin-top: 6px; font-size: 0.78rem; line-height: 1.3; }
+.vms figcaption .muted { display: block; font-size: 0.72rem; margin-top: 2px; }
+
+.udot-notice { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.udot-notice:last-child { border-bottom: 0; }
+.udot-notice h4 { margin: 0 0 3px; font-size: 0.92rem; }
+.udot-notice p { margin: 2px 0; font-size: 0.86rem; }
+.udot-elsewhere { margin-top: 10px; font-size: 0.86rem; }
+.udot-elsewhere summary { cursor: pointer; color: var(--muted); }
+.plow-canyon { display: block; font-size: 0.72rem; }
+.udot-forecast td { min-width: 76px; font-size: 0.76rem; line-height: 1.25; }
+.udot-forecast td:first-child { min-width: 150px; font-size: inherit; }
+.udot-forecast .fc-green { background: rgba(62, 180, 105, 0.22); }
+.udot-forecast .fc-yellow { background: rgba(240, 200, 60, 0.26); }
+.udot-forecast .fc-orange { background: rgba(255, 145, 50, 0.32); }
+.udot-forecast .fc-red { background: rgba(240, 70, 70, 0.36); }
+.plow-last { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+.plow-last-box { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.plow-last-box b { font-size: 1.05rem; }
+.udot-map { height: 400px; border: 1px solid var(--border); border-radius: 12px; background: #0b1119; isolation: isolate; }
+.plow-dot { display: grid; place-items: center; width: 26px; height: 26px; font-size: 15px; background: #ffb627; border: 2px solid #3a2a00; border-radius: 50%; }
+.plow-dot.old { opacity: 0.5; }
+@media (max-width: 600px) { .plow-last { grid-template-columns: 1fr; } }
+
+/* Ski lines: the markers and their windows on the Ski Line Map */
+.ski-pin { position: relative; box-sizing: border-box; width: 16px; height: 16px; border-radius: 50%; background: #ff5c8a; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5); }
+/* A persistent slab covers this spot: a red slash across the circle */
+.ski-pin.pwl::after {
+  content: ""; position: absolute; left: 50%; top: -4px; bottom: -4px; width: 3px; margin-left: -1.5px;
+  background: #d62828; border-radius: 2px; transform: rotate(45deg); box-shadow: 0 0 0 1px #fff;
+}
+.leaflet-tooltip.ski-label { font: 600 0.78rem/1.2 inherit; color: #fff; background: rgba(16, 23, 30, 0.85); border: 0; box-shadow: none; padding: 2px 6px; }
+.leaflet-tooltip.ski-label::before { display: none; }
+.ski-pop { display: grid; gap: 6px; min-width: 220px; }
+/* A saved line's details down the right side of the map, below the layers button */
+.ski-panel {
+  position: absolute; top: 64px; right: 10px; max-height: calc(100% - 88px); z-index: 900; width: min(340px, calc(100% - 120px));
+  overflow-y: auto; overscroll-behavior: contain; padding: 12px 14px; color: var(--text);
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.ski-panel[hidden] { display: none; }
+.ski-panel .ski-pop { position: relative; min-width: 0; }
+.ski-panel-close {
+  position: absolute; top: -4px; right: -6px; width: 28px; height: 28px; padding: 0; cursor: pointer;
+  font: 1.3rem/1 var(--body); color: var(--muted); background: transparent; border: 0; border-radius: 6px;
+}
+.ski-panel-close:hover { color: var(--text); background: rgba(255, 255, 255, 0.07); }
+.ski-panel .ski-pop-head { padding-right: 26px; }
+/* A saved line's map window: name and danger, five days of weather, last storm, avalanche forecast */
+.ski-pop-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ski-pop-head b { font-family: var(--display); font-size: 1.15rem; margin-right: 2px; }
+.ski-pop-days { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; padding: 6px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.ski-pop-days > .muted { grid-column: 1 / -1; }
+.ski-pop-day { display: flex; flex-direction: column; align-items: center; gap: 1px; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.ski-pop-day .wx { font-size: 1.25rem; line-height: 1.2; }
+.ski-pop-day .ski-pop-date { font-size: 0.7rem; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
+.ski-pop-day .snow-total { font-size: 0.72rem; min-height: 1em; }
+.ski-pop-storm:empty, .ski-pop-avy:empty { display: none; }
+.ski-pop-avy { display: grid; gap: 4px; }
+.ski-pop-avy-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.ski-pop-avy-row > svg:first-child { width: 64px; height: 50px; }
+.ski-pop-problem { display: flex; flex-direction: column; align-items: center; gap: 1px; font-size: 0.7rem; line-height: 1.1; text-align: center; max-width: 76px; }
+.ski-pop-tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ski-pop-tools .fav-name { flex: 1; min-width: 0; }
+.ski-pop > .fav-name { width: 100%; }
+/* Optional other aspects and elevation bands in a new line's window */
+.ski-extra { display: grid; gap: 4px; }
+.ski-extra i { font-style: normal; opacity: 0.8; }
+.ski-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.ski-chip { padding: 3px 8px; min-width: 36px; }
+.ski-chip[aria-pressed="true"] { color: var(--bg); background: var(--avy-on); border-color: var(--avy-on); }
+/* While adding points to a new line: a bar across the top of the map with the count and Done */
+.ski-pick-bar {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000;
+  display: flex; align-items: center; gap: 10px; max-width: calc(100% - 120px);
+  padding: 8px 10px 8px 14px; font-size: 0.84rem; color: var(--text);
+  background: var(--card); border: 2px solid var(--avy-spot); border-radius: 999px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.ski-pick-bar .fav-btn { flex: none; color: #fff; background: var(--avy-spot); border-color: var(--avy-spot); }
+.leaflet-container:has(.ski-pick-bar) { cursor: crosshair; }
+.ski-chip.own:disabled { opacity: 1; cursor: default; background: var(--avy-spot); border-color: var(--avy-spot); color: #fff; }
+.ski-terrain-line { margin: 0 0 8px; }
+/* Hover box for the day-by-day charts, drawn over the page (htmlTooltip in app.js) */
+.chart-tip {
+  position: fixed; z-index: 2000; pointer-events: none; opacity: 0; transition: opacity 0.12s;
+  max-width: 300px; padding: 8px 10px; font-size: 0.8rem; line-height: 1.35; color: var(--text);
+  background: rgba(16, 23, 30, 0.96); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+}
+.chart-tip b { display: block; margin-bottom: 4px; font-size: 0.82rem; }
+.tip-row { display: flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; }
+.tip-row i { flex: none; width: 10px; height: 10px; border-radius: 2px; transform: translateY(1px); }
+/* A ski line's own page keeps only its card, the Daily Forecast and the wind chart (setupLinePage
+   in app.js marks the rest), and has no other tabs */
+body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: none !important; }
+.ski-line-chart .line-key { margin-bottom: 0; }
+/* The Daily Forecast and wind chart inside a line's card: a rule above each, a smaller heading */
+.line-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.line-section > h2 { font-size: 1.15rem; margin-bottom: 8px; }
+/* A line's links: the list, then a name box and an address box side by side with Add */
+.line-links { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; }
+.line-links li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.line-links a { font-weight: 600; overflow-wrap: anywhere; }
+.link-remove { padding: 0 6px; font: 1.05rem/1.2 var(--body); color: var(--muted); background: none; border: 0; border-radius: 4px; cursor: pointer; }
+.link-remove:hover { color: var(--text); background: rgba(255, 255, 255, 0.07); }
+.line-link-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: 8px; align-items: center; max-width: 760px; margin-bottom: 8px; }
+.line-link-form[hidden] { display: none; }
+.line-link-form .fav-name { width: 100%; }
+.line-link-note { margin: 0 0 8px; color: var(--warm); }
+@media (max-width: 600px) { .line-link-form { grid-template-columns: 1fr; } }
+/* A line's photos: a grid of thumbnails, each with × to remove; tapped, one opens full size */
+.photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.photo { position: relative; margin: 0; min-width: 0; }
+.photo-open { display: block; width: 100%; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0b1119; cursor: zoom-in; }
+.photo-open img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
+.photo-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.photo-remove {
+  position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; padding: 0; cursor: pointer;
+  font: 1rem/1 var(--body); color: #fff; background: rgba(16, 23, 30, 0.75); border: 0; border-radius: 50%;
+}
+.photo-remove:hover { background: rgba(16, 23, 30, 0.95); }
+.photo figcaption { margin-top: 3px; }
+.photo-viewer {
+  position: fixed; inset: 0; z-index: 3000; display: grid; place-items: center;
+  padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+  background: rgba(5, 8, 12, 0.92);
+}
+.photo-viewer img { max-width: 100%; max-height: calc(100vh - 80px); border-radius: 6px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6); }
+.photo-viewer button { position: absolute; padding: 0; cursor: pointer; color: #fff; background: rgba(255, 255, 255, 0.12); border: 0; border-radius: 50%; width: 44px; height: 44px; font: 1.6rem/1 var(--body); }
+.photo-viewer button:hover { background: rgba(255, 255, 255, 0.24); }
+.pv-close { top: 16px; right: 16px; }
+.pv-prev { left: 16px; top: 50%; transform: translateY(-50%); }
+.pv-next { right: 16px; top: 50%; transform: translateY(-50%); }
+.pv-count { position: absolute; bottom: 12px; left: 0; right: 0; text-align: center; color: #c9d4e2; }
+/* A line's GPS tracks: the list, a map of them, and the ways to add one */
+.track-swatch { flex: none; width: 18px; height: 4px; border-radius: 2px; align-self: center; }
+.line-tracks [data-act="zoom"] { font-size: 0.85rem; }
+.track-vert { color: var(--text); font-variant-numeric: tabular-nums; }
+.line-tracks .track-download { padding: 2px 10px; }
+.track-map { height: 340px; margin: 4px 0 10px; border: 1px solid var(--border); border-radius: 10px; background: #0b1119; isolation: isolate; }
+.track-map.drawing { cursor: crosshair; outline: 2px solid var(--avy-spot); outline-offset: 1px; }
+.track-map.drawing .leaflet-interactive { cursor: crosshair; }
+.track-tools, .track-draw { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+.track-draw[hidden] { display: none; }
+.track-draw .fav-name { width: min(16rem, 100%); }
+.track-upload { display: inline-flex; align-items: center; cursor: pointer; }
+.track-upload:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Beside a ski line's name: its danger badge and, for a persistent slab, a red PWL */
+.ski-avy-tags { display: inline-flex; gap: 6px; align-items: center; }
+.ski-avy-tags:empty { display: none; }
+.pwl-tag { font-weight: 800; font-size: 0.74rem; letter-spacing: 0.08em; color: #fff; background: #d62828; padding: 3px 8px; border-radius: 999px; }
+#ski-jump { flex: none; }
+/* The temperature scale on a ski line's Snow Summary: laid over the chart's left edge and left in
+   place as the chart scrolls under it */
+.temp-axis-wrap { position: relative; }
+.temp-axis { position: absolute; top: 0; left: 0; width: 34px; height: 225px; z-index: 1; pointer-events: none;
+  background: linear-gradient(90deg, var(--card) 70%, transparent); }
+.temp-axis span { position: absolute; left: 2px; font-size: 0.68rem; line-height: 1; transform: translateY(-50%); color: var(--muted); font-variant-numeric: tabular-nums; }
+.temp-axis .temp-axis-title { top: 10px; font-weight: 600; }
+
+/* The avalanche forecast on each ski line: North American Public Avalanche Danger Scale colors */
+:root {
+  --d1: #50b848; --d2: #fff200; --d3: #f7941e; --d4: #ed1c24; --d5: #231f20;
+  --avy-nr: #3b4856; --avy-off: #26333f; --avy-on: #cfe0ef; --avy-spot: #ff5c8a;
+}
+.avy { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+.avy-head { display: flex; justify-content: space-between; align-items: start; gap: 10px; }
+.avy-head .small { display: block; }
+.avy-pill { flex: none; font-weight: 700; font-size: 0.74rem; letter-spacing: 0.03em; text-transform: uppercase; padding: 3px 9px; border-radius: 999px; color: #17212b; white-space: nowrap; }
+.avy-pill.dark { color: #fff; }
+.avy-here { margin: 0; }
+.avy-body { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+.avy-danger { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: center; min-width: 0; }
+.avy .bands { display: grid; gap: 3px; }
+.avy .band { display: grid; grid-template-columns: 52px minmax(0, 1fr) minmax(0, 1fr); gap: 6px; align-items: center; font-size: 0.78rem; }
+.avy .band.head { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.avy .band .lbl { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; }
+.avy .band .val { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.avy .sw { flex: none; width: 13px; height: 13px; border-radius: 3px; border: 1px solid var(--muted); }
+/* The forecaster's bottom line, then each problem: its rose beside its name and write-up */
+.avy-bottom { padding: 8px 12px; border-left: 3px solid var(--accent); background: rgba(108, 195, 255, 0.06); border-radius: 0 6px 6px 0; }
+.avy-bottom p { margin: 2px 0 0; font-size: 0.9rem; line-height: 1.45; }
+.avy-label { font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+/* Each problem's rose beside the danger mountain, small, with its name under it */
+.avy-roses { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.avy-rose-cell { display: flex; flex-direction: column; align-items: center; gap: 1px; max-width: 100px; text-align: center; font-size: 0.74rem; line-height: 1.2; }
+.avy-rose-cell b { font-size: 0.8rem; }
+/* Expand, under the bottom line, opens each problem's write-up */
+.avy-expand { justify-self: start; }
+.avy-problems { display: grid; gap: 12px; }
+.avy-problems[hidden] { display: none; }
+.avy-problem { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 12px; align-items: start; }
+.avy-problem-text { min-width: 0; padding-left: 12px; border-left: 2px solid var(--border); }
+.avy-problem-text b { display: block; }
+.avy-problem-text .small { display: block; }
+.avy-problem-text .on-line { color: var(--avy-spot); }
+.avy-disc { margin: 4px 0 0; font-size: 0.86rem; line-height: 1.45; max-width: 75ch; }
+.avy-foot { margin: 0; }
 /* Storm Results: one snow box per resort, the whole box a link to its forecast, with the
    resort's name and its station along the top and bigger measured totals */
 .storm-card { display: block; margin-bottom: 12px; color: inherit; text-decoration: none; border-radius: 10px; }
@@ -290,7 +536,7 @@ td.ml-best { background: rgba(95, 211, 163, 0.16); color: var(--text); font-weig
 .guide .sw.mid { height: 16px; }
 .guide .sw.low { height: 9px; }
 .guide .sw.moons { width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; }
-.guide .sw.moons svg { width: 12px; height: 12px; fill: rgba(14, 22, 33, 0.5); }
+.guide .sw.moons svg { width: 12px; height: 12px; fill: rgba(16, 23, 30, 0.5); }
 .guide .sw.stack { width: 14px; height: 24px; display: inline-flex; flex-direction: column; overflow: hidden; }
 .guide .sw.stack i { flex: 1; }
 .guide .sw.stack i:first-child { flex: 0 0 9px; border-top: 2px solid #ff6b8b; }
@@ -309,7 +555,7 @@ td.ml-best { background: rgba(95, 211, 163, 0.16); color: var(--text); font-weig
 /* Placeholder card for a tab that isn't built yet */
 /* Beta Snow Summary on the Backcountry Ski Metrics tab */
 .beta-tag { display: inline-block; padding: 1px 7px; margin-left: 4px; border-radius: 999px; font-size: 0.68rem; font-weight: 600;
-  letter-spacing: 0.04em; text-transform: uppercase; vertical-align: middle; color: #0e1621; background: #ffd166; }
+  letter-spacing: 0.04em; text-transform: uppercase; vertical-align: middle; color: var(--bg); background: #ffd166; }
 tr.ds-blend td { border-top: 1px solid var(--border); }
 .in-development { text-align: center; padding: 48px 16px; }
 .in-development p { margin: 6px 0 0; color: var(--muted); }
@@ -518,7 +764,7 @@ td.rain { color: var(--rain); }
 }
 .nws-period {
   flex: 0 0 170px;
-  background: #1b2838;
+  background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 10px;
@@ -530,9 +776,43 @@ td.rain { color: var(--rain); }
 
 footer { margin-top: 8px; }
 
+/* ---------- Field-guide type ----------
+   Headings in the condensed display face; labels, column heads and buttons as small uppercase
+   with a little letter-spacing; pill-shaped badges; numbers that line up in columns. */
+h1, h2, h3, .loc-name, .fav-title, .ml-step { font-family: var(--display); font-weight: 700; letter-spacing: 0.01em; text-wrap: balance; }
+h2 { font-size: 1.32rem; line-height: 1.1; }
+h2 .small, h2 .muted { font-family: var(--body); font-weight: 600; font-size: 0.74rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+h3 { font-size: 1.15rem; line-height: 1.15; }
+.storm-head h3, .snow-head h3 { font-size: 1.3rem; }
+.loc-name, #global-title { font-size: 1.6rem; line-height: 1.1; }
+.fav-title { font-size: 1.5rem; }
+.ml-step { font-size: 1.4rem; padding-bottom: 6px; border-bottom: 2px solid var(--text); margin: 26px 0 8px; }
+.card { border-radius: 10px; padding: 14px 16px 12px; }
+.card h3.sub-head, .guide .sub-head { font-family: var(--body); font-weight: 600; font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.guide h3 { font-size: 1.15rem; color: var(--text); }
+/* Buttons and tabs: pills with small uppercase lettering; the menus keep normal lettering */
+.tab, .range-btn, .fav-btn, .area-tab { font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.tab { font-size: 0.74rem; }
+.range-btn { font-size: 0.72rem; }
+.fav-btn { font-size: 0.7rem; }
+.area-tab { font-family: var(--display); font-size: 1.1rem; letter-spacing: 0.02em; text-transform: none; }
+.menu-list .tab { text-transform: none; letter-spacing: 0; font-size: 0.9rem; font-weight: 500; }
+.menu summary.tab { text-transform: none; letter-spacing: 0; }
+/* Table heads and tile labels as small uppercase labels; numbers in step */
+th { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+table, .tile, .day, .nws-period, .snow-col { font-variant-numeric: tabular-nums; }
+.tile .label, .day .dow { font-weight: 600; letter-spacing: 0.06em; }
+.tile .value, .day .dom, .nws-period .temp { font-family: var(--display); font-size: 1.3rem; letter-spacing: 0.01em; }
+.storm-card .snow-col .value { font-family: var(--display); font-size: 2rem; }
+.nws-period .name { font-family: var(--display); font-size: 1.05rem; }
+.line-key { font-size: 0.78rem; }
+.source { font-size: 0.7rem; }
+.beta-tag, .ml-flag, .guide .pill { letter-spacing: 0.06em; text-transform: uppercase; font-weight: 700; }
+
 /* Phones only: nothing in this block applies on a desktop-width window */
 @media (max-width: 600px) {
-  h1 { font-size: 1.3rem; }
+  .masthead h1 { font-size: 1.8rem; }
+  .masthead::after { margin-right: 0; }
   .chart-wrap { height: 220px; }
   .tile .value { font-size: 1.05rem; }
 
@@ -541,8 +821,8 @@ footer { margin-top: 8px; }
   .top { padding: 14px 10px 10px; }
   main { padding: 0 10px 24px; }
   .card { padding: 12px 10px 8px; border-radius: 12px; margin-bottom: 12px; }
-  h2 { font-size: 1rem; }
-  h2 .small { display: block; margin-top: 2px; font-weight: 400; } /* chart subtitles on their own line */
+  h2 { font-size: 1.2rem; }
+  h2 .small { display: block; margin-top: 2px; } /* chart subtitles on their own line */
 
   /* The three current-conditions tiles share one row; the snow tiles sit two to a row */
   .grid-now { grid-template-columns: repeat(2, 1fr); gap: 6px; margin-bottom: 12px; }

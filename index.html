@@ -4,9 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Wasatch Backcountry Ski Weather Forecast</title>
-  <meta name="theme-color" content="#0e1621">
+  <meta name="theme-color" content="#10171e">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Wasatch Wx">
+  <!-- Barlow Condensed for headings, Public Sans for everything else (style.css) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
@@ -23,6 +27,11 @@
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
       </summary>
       <nav class="menu-list" aria-label="Locations">
+        <!-- Ski lines: named spots on their own map, and a page with each one's forecast and avalanche
+             forecast (Ski lines section in app.js) -->
+        <button type="button" class="tab" data-view="skimap" aria-pressed="false">Ski Line Map</button>
+        <button type="button" class="tab" data-view="skilines" aria-pressed="false">Ski Lines</button>
+        <div class="menu-sep" role="separator"></div>
         <!-- The lists of spots saved from the Map (Favorites first), then "+ New list" (renderListMenu in
              app.js). Each opens the list page through the hidden button, which switches pages like any other. -->
         <div id="list-menu"></div>
@@ -47,6 +56,8 @@
         <button type="button" class="tab" data-view="cameras" aria-pressed="false">Weather Cameras</button>
         <!-- Every resort's weather stations on one page (renderAllStations in app.js) -->
         <button type="button" class="tab" data-view="allstations" aria-pressed="false">Weather Stations</button>
+        <!-- Signs, closures, road conditions, plows and cameras for the Cottonwoods (UDOT section in app.js) -->
+        <button type="button" class="tab" data-view="udot" aria-pressed="false">UDOT</button>
       </nav>
     </details>
     <!-- Drop-down menu holding the two "about this page" tabs; app.js closes it after a pick -->
@@ -71,6 +82,8 @@
         <!-- Refreshes everything on Storm Results or Weather Cameras; downloads under three minutes old are reused -->
         <button type="button" id="global-refresh" class="refresh" title="Refresh" aria-label="Refresh">↻</button>
         <h2 id="global-title" class="loc-name"></h2>
+        <!-- On the Ski Line Map, a shortcut to Ski Lines, and the other way round (app.js sets it) -->
+        <button type="button" id="ski-jump" class="tab" hidden></button>
         <span id="global-refresh-note" class="muted small" role="status"></span>
       </div>
       <div class="loc-row">
@@ -278,13 +291,92 @@
 
    <!-- Map (from the Locations menu): satellite imagery; a click opens that spot's Snow Summary -->
    <div id="view-map" hidden>
-    <div id="map" class="map" aria-label="Satellite map. Click a spot for its snow forecast."></div>
-    <p class="source">Click a spot for its snow forecast, then click the forecast to open the full forecast for that spot. Forecasts come from model grids (HRRR about 3 km, GFS coarser) adjusted to the spot's height, so nearby spots give similar numbers.</p>
+    <!-- The map sized to fill the window (fitMapHeight in app.js), with its notes in an Info box
+         above its top right corner; app.js copies the page's footer into each Info box -->
+    <div class="map-frame">
+     <div class="map-bar">
+      <details class="map-info">
+       <summary class="tab">Info</summary>
+       <div class="map-info-body">
+        <p>Click a spot for its snow forecast, then click the forecast to open the full forecast for that spot. Forecasts come from model grids (HRRR about 3 km, GFS coarser) adjusted to the spot's height, so nearby spots give similar numbers.</p>
+        <p class="map-info-site"></p>
+       </div>
+      </details>
+     </div>
+     <div id="map" class="map" aria-label="Satellite map. Click a spot for its snow forecast."></div>
+    </div>
    </div>
 
    <!-- Weather Stations (from the Locations menu): every resort's stations, a table per resort, then the Little and Big Cottonwood canyon stations -->
    <div id="view-allstations" hidden>
     <div id="all-stations"></div>
+   </div>
+
+   <!-- Ski Line Map (from the Locations menu): click a spot to name and save a ski line (showSkiMap in app.js) -->
+   <div id="view-skimap" hidden>
+    <div class="map-frame">
+     <div class="map-bar">
+      <details class="map-info">
+       <summary class="tab">Info</summary>
+       <div class="map-info-body">
+        <p>Click a spot to name it and save it as a ski line. Click a line's marker to see its forecast, open it or remove it. Saved in this browser only.</p>
+        <p class="map-info-site"></p>
+       </div>
+      </details>
+     </div>
+     <div id="ski-map" class="map" aria-label="Map of your ski lines. Click a spot to add one."></div>
+    </div>
+   </div>
+
+   <!-- Ski Lines (from the Locations menu): each saved line's forecast and avalanche forecast (renderSkiLines in app.js) -->
+   <div id="view-skilines" hidden>
+    <div id="ski-lines"></div>
+   </div>
+
+   <!-- UDOT (from the Locations menu): filled from udot.json, written by scripts/fetch_udot.py -->
+   <div id="view-udot" hidden>
+    <p id="udot-status" class="muted small station-note">Loading…</p>
+    <section class="card">
+      <h2>Overhead Signs <span class="muted small">(on the way to the canyons)</span></h2>
+      <div id="udot-signs" class="vms-grid"></div>
+    </section>
+    <section class="card">
+      <h2>Closures</h2>
+      <h3 class="sub-head">Road</h3>
+      <div id="udot-road-closures"></div>
+      <h3 class="sub-head">Avalanche and backcountry</h3>
+      <div id="udot-avy-closures"></div>
+      <p class="muted small station-note">UDOT publishes no live feed of backcountry closures, so one can be in force without showing here. Before heading up, check <a href="https://www.udot.utah.gov/connect/current-conditions/avalanche/" target="_blank" rel="noopener">UDOT Avalanche Safety</a> and <a href="https://twitter.com/udotavy" target="_blank" rel="noopener">@UDOTavy</a>.</p>
+    </section>
+    <section class="card">
+      <h2>Current Road Conditions</h2>
+      <div id="udot-roads" class="table-wrap"></div>
+      <h3 class="sub-head">Road sensors <span class="muted">(top of each canyon first)</span></h3>
+      <div id="udot-stations" class="table-wrap"></div>
+    </section>
+    <section class="card">
+      <h2>Forecast Road Conditions <span class="muted small">(next 24 hours)</span></h2>
+      <div id="udot-forecast" class="table-wrap"></div>
+    </section>
+    <section class="card">
+      <h2>Travel Times</h2>
+      <div id="udot-travel"></div>
+    </section>
+    <section class="card">
+      <h2>Other Alerts</h2>
+      <div id="udot-alerts"></div>
+    </section>
+    <section class="card">
+      <h2>Snowplows</h2>
+      <div id="udot-last-plow" class="plow-last"></div>
+      <div id="udot-map" class="udot-map" aria-label="Map of snowplows in the Cottonwood canyons"></div>
+      <p id="udot-plow-note" class="muted small station-note"></p>
+    </section>
+    <section class="card">
+      <h2>Cameras</h2>
+      <div id="udot-cameras"></div>
+    </section>
+    <p class="source">Source: <a href="https://www.udottraffic.utah.gov/">UDOT Traffic</a> and <a href="https://cottonwoodcanyons.udot.utah.gov/road-information/">UDOT Cottonwood Canyons</a></p>
    </div>
 
    <!-- Machine Learning tab (Alta only): a self-correcting snow forecast for Mid Collins, step by step.

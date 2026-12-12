@@ -1,0 +1,48 @@
+# Keeps udot.json up to date for the page's UDOT tab: signs, closures, road conditions and plows
+# in the Cottonwood canyons. It runs far more often than the other data jobs, so the file lives
+# alone on the udot-data branch, replaced each time, and main does not collect a commit per run.
+# Needs one repository secret, UDOT_KEY (Settings > Secrets and variables > Actions).
+name: Update UDOT data
+
+on:
+  schedule:
+    - cron: "*/5 * * * *" # the most often GitHub allows; busy times can delay a run
+  workflow_dispatch: # lets it be run by hand from the Actions tab
+
+permissions:
+  contents: write # to replace the file on the udot-data branch
+
+concurrency:
+  group: udot-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Get the last copy
+        run: |
+          git fetch --depth=1 origin udot-data && git show origin/udot-data:udot.json > "$RUNNER_TEMP/old.json" || echo "No last copy yet."
+
+      - name: Fetch from UDOT
+        run: python scripts/fetch_udot.py "$RUNNER_TEMP/old.json" "$RUNNER_TEMP/out/udot.json"
+        env:
+          UDOT_KEY: ${{ secrets.UDOT_KEY }}
+
+      - name: Replace the file on the udot-data branch
+        working-directory: ${{ runner.temp }}/out
+        run: |
+          git init -q -b udot-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add udot.json
+          git commit -q -m "Update UDOT data"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" udot-data
+        env:
+          GH_TOKEN: ${{ github.token }}

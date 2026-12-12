@@ -167,6 +167,15 @@ const POINT = (() => {
   const lat = parseFloat(q.get("lat")), lon = parseFloat(q.get("lon")), ft = parseFloat(q.get("ft"));
   return Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon, ft: Number.isFinite(ft) ? ft : null } : null;
 })();
+// A saved ski line's own page: a map spot's page for its main point, opened from the line's Details
+// button as "?lat=…&lon=…&ft=…&line=<id>". It adds the line's name and avalanche forecast, shows
+// the Snow Summary the way Ski Lines does (14 days back, temperatures and cloud, no rain) and runs
+// the wind chart from 14 days back to the end of the forecast. Read straight from localStorage
+// ("wasatch-ski-lines-v1", SKI_LINES_KEY below), since this runs before the rest of the file.
+const LINE = POINT ? (() => {
+  const id = new URLSearchParams(location.search).get("line");
+  try { return id ? (JSON.parse(localStorage.getItem("wasatch-ski-lines-v1")) || []).find(l => l.id === id) ?? null : null; } catch { return null; }
+})() : null;
 const AREA_KEY = POINT ? "point" : (() => {
   const asked = (new URLSearchParams(location.search).get("area") || "").toLowerCase();
   return asked in AREAS ? asked : "alta";
@@ -258,6 +267,7 @@ async function main() {
     // The first location drives the whole page; the others only appear on the snowfall chart
     const loc = locations[0];
     showArea();
+    if (LINE) setupLinePage();
 
     // Run the NWS request in parallel; it renders on its own and never blocks the page
     loadNws(loc);
@@ -306,13 +316,15 @@ const track = (tabs, url) => { tabs.forEach(t => tabDownloads[t].add(new URL(url
 // one of its forecast points. In index.html, <span data-fill="main"> is filled with the text
 // for "main" below, and an element with data-area="solitude" only shows on the Solitude page.
 function showArea() {
-  document.title = `${AREA.name} · Wasatch Backcountry Ski Weather Forecast`;
+  document.title = `${LINE ? LINE.name : AREA.name} · Wasatch Backcountry Ski Weather Forecast`;
   // A tab for every resort in AREAS beside the refresh button, the one being shown highlighted.
   // They scroll sideways when there is not room for them all.
   const nav = document.getElementById("loc-name");
   // A spot from the Map gets just one tab, in place of the resorts': its position and height,
   // linking back to the Map
-  nav.innerHTML = POINT
+  nav.innerHTML = LINE
+    ? `<a class="area-tab active" href="?#skimap" aria-current="page" title="Back to the Ski Line Map">${escHtml(LINE.name)} · ${locations[0].elevation_ft.toLocaleString()} ft</a>`
+    : POINT
     ? `<a class="area-tab active" href="?#map" aria-current="page" title="Back to the map">📍 ` +
       `${POINT.lat.toFixed(4)}, ${POINT.lon.toFixed(4)} · ${locations[0].elevation_ft.toLocaleString()} ft</a>`
     : Object.entries(AREAS).map(([key, a]) =>
@@ -332,8 +344,8 @@ function showArea() {
   // Switching resort keeps you on the tab you were looking at
   nav.onclick = e => {
     const a = e.target.closest("a");
-    if (!a || a.getAttribute("href") === "?#map") return; // the map spot's own tab goes back to the Map
-    a.href = a.getAttribute("href").split("#")[0] + (["#favorites", "#storms", "#mountains", "#cameras", "#allstations", "#map"].includes(location.hash) ? "" : location.hash);
+    if (!a || a.getAttribute("href") === "?#map" || a.getAttribute("href") === "?#skimap") return; // a map spot's or line's own tab goes back to its map
+    a.href = a.getAttribute("href").split("#")[0] + (["#favorites", "#storms", "#mountains", "#cameras", "#allstations", "#udot", "#map", "#skimap", "#skilines"].includes(location.hash) ? "" : location.hash);
   };
   document.querySelector(".tabs[data-area-pages]").setAttribute("aria-label", `${AREA.name} pages`);
 
@@ -978,6 +990,256 @@ function drawCameras() {
     (group.about ? `, ${group.about}` : "") + "; refreshed every minute while this page is open";
 }
 
+// ---------- UDOT (in the Locations menu) ----------
+// What UDOT reports for the Cottonwoods. Its API needs a key and does not answer web pages, so
+// scripts/fetch_udot.py saves everything to one file on the udot-data branch every five minutes or
+// so. While this page is open the file is read again every minute, and the signs rotate through
+// their messages. GitHub can serve the file a few minutes late.
+const UDOT_DATA_URL = "https://raw.githubusercontent.com/jjpp97/Wasatch-Weather-Project/udot-data/udot.json";
+const UDOT_OLD_S = 24 * 3600;      // a report older than this is marked as old
+const UDOT_LATE_S = 30 * 60;       // the file itself is called late past this
+const UDOT_PLOW_OLD_S = 15 * 60;   // a plow not heard from for this long is drawn faded
+const SIGN_MESSAGE_MS = 3500;
+const CANYON_NAMES = { lcc: "Little Cottonwood", bcc: "Big Cottonwood" };
+let udotTimer = null, udotSignTimer = null, udotMap = null, udotRoadLayer = null, udotPlowLayer = null;
+let udotCamsDrawn = false;
+
+const udotEsc = text => String(text ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const udotWhen = unix => new Date(unix * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const udotAgo = unix => {
+  const mins = Math.max(0, Math.round(Date.now() / 60000 - unix / 60));
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} hr ago` : `${Math.round(hours / 24)} days ago`;
+};
+const udotOld = (unix, limit = UDOT_OLD_S) => !unix || Date.now() / 1000 - unix > limit;
+
+// The coordinates in one of UDOT's lines (Google's encoded polyline format)
+function udotDecodeLine(text) {
+  const points = [];
+  let i = 0, lat = 0, lon = 0;
+  const next = () => {
+    let shift = 0, value = 0, byte;
+    do {
+      byte = text.charCodeAt(i++) - 63;
+      value |= (byte & 31) << shift;
+      shift += 5;
+    } while (byte >= 32 && i < text.length);
+    return value & 1 ? ~(value >> 1) : value >> 1;
+  };
+  while (i < (text ?? "").length) {
+    lat += next();
+    lon += next();
+    points.push([lat / 1e5, lon / 1e5]);
+  }
+  return points;
+}
+
+// Shows or hides the page. While shown, the file is read every minute.
+function showUdot(on) {
+  clearInterval(udotTimer);
+  clearInterval(udotSignTimer);
+  udotTimer = udotSignTimer = null;
+  if (!on) return;
+  drawUdotMap();
+  loadUdot().catch(err => console.warn("UDOT data unavailable", err));
+  udotTimer = setInterval(() => {
+    if (document.hidden) return;
+    loadUdot().catch(err => console.warn("UDOT data unavailable", err));
+    document.querySelectorAll("#udot-cameras img").forEach(img => { img.src = camUrl(img.dataset.src, Date.now()); });
+  }, 60000);
+  udotSignTimer = setInterval(rotateUdotSigns, SIGN_MESSAGE_MS);
+  drawUdotCameras();
+}
+
+async function loadUdot() {
+  let data;
+  try {
+    const res = await fetch(`${UDOT_DATA_URL}?t=${Math.floor(Date.now() / 60000)}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    data = await res.json();
+  } catch (err) {
+    document.getElementById("udot-status").textContent = "UDOT's data couldn't be loaded right now.";
+    throw err;
+  }
+  const late = udotOld(data.updated, UDOT_LATE_S);
+  const missed = data.failed?.length ? ` UDOT didn't send some of this last time, so its last copy is shown: ${data.failed.join(", ")}.` : "";
+  const status = document.getElementById("udot-status");
+  status.textContent = `Collected from UDOT ${udotAgo(data.updated)}${late ? ", which is later than usual, so this may be out of date" : ""}.${missed}`;
+  drawUdotSigns(data.signs);
+  drawUdotClosures(data);
+  drawUdotConditions(data);
+  drawUdotForecast(data.forecasts);
+  drawUdotTravel(data.signs);
+  drawUdotAlerts(data);
+  drawUdotPlows(data);
+}
+
+// A sign's lines, in a panel made to look like the amber LED signs over the road
+const signFace = message => (message ?? "").split("\n").map(line => `<span>${udotEsc(line.trim()) || "&nbsp;"}</span>`).join("");
+
+function drawUdotSigns(signs) {
+  // The ones showing something first
+  const sorted = [...signs].sort((a, b) => (b.messages.length > 0) - (a.messages.length > 0));
+  const holder = document.getElementById("udot-signs");
+  holder.innerHTML = sorted.map(s => `<figure class="vms">
+      <div class="vms-board">
+        <div class="vms-face${s.messages.length ? "" : " blank"}" data-messages="${udotEsc(JSON.stringify(s.messages))}" data-at="0">${signFace(s.messages[0])}</div>
+      </div>
+      <div class="vms-posts" aria-hidden="true"></div>
+      <figcaption>${udotEsc(s.name)}${s.messages.length ? "" : '<span class="muted">No message showing</span>'}</figcaption>
+    </figure>`).join("") || '<p class="muted">UDOT is not reporting these signs right now.</p>';
+}
+
+function rotateUdotSigns() {
+  if (document.hidden) return;
+  document.querySelectorAll(".vms-face[data-messages]").forEach(face => {
+    const messages = JSON.parse(face.dataset.messages);
+    if (messages.length < 2) return;
+    const at = (Number(face.dataset.at) + 1) % messages.length;
+    face.dataset.at = at;
+    face.innerHTML = signFace(messages[at]);
+  });
+}
+
+const udotNotice = (title, text, meta, link) => `<article class="udot-notice">
+    <h4>${link?.startsWith("https://") ? `<a href="${udotEsc(link)}" target="_blank" rel="noopener">${udotEsc(title)}</a>` : udotEsc(title)}</h4>
+    ${text ? `<p>${udotEsc(text)}</p>` : ""}
+    ${meta ? `<p class="muted small">${udotEsc(meta)}</p>` : ""}
+  </article>`;
+
+const udotEventMeta = e => [
+  e.from && e.to ? `${e.from} to ${e.to}` : e.from || e.to,
+  e.start ? `From ${udotWhen(e.start)}` : null,
+  e.end ? `until ${udotWhen(e.end)}` : null,
+].filter(Boolean).join(" · ");
+const udotEventNotice = e => udotNotice(`${e.road ?? "Road"}${e.full_closure ? " · full closure" : ""}`, e.text, udotEventMeta(e));
+const udotPostNotice = p => udotNotice(p.title, p.text, `Posted ${udotWhen(p.date)}`, p.link);
+const udotIsClosure = e => e.full_closure || e.type === "closures";
+
+function drawUdotClosures(d) {
+  const road = [
+    ...d.events.filter(e => udotIsClosure(e) && !e.avalanche).map(udotEventNotice),
+    ...d.posts.filter(p => p.closure && !p.avalanche).map(udotPostNotice),
+  ];
+  const avy = [
+    ...d.events.filter(e => e.avalanche).map(udotEventNotice),
+    ...d.posts.filter(p => p.avalanche).map(udotPostNotice),
+    ...d.alerts.filter(a => a.avalanche).map(a => udotNotice("UDOT alert", a.text, a.notes)),
+  ];
+  document.getElementById("udot-road-closures").innerHTML = road.join("") || '<p class="muted">None reported.</p>';
+  document.getElementById("udot-avy-closures").innerHTML = avy.join("") || '<p class="muted">None reported.</p>';
+}
+
+function drawUdotConditions(d) {
+  document.getElementById("udot-roads").innerHTML = d.roads.length ? `<table>
+      <thead><tr><th>Road</th><th>Condition</th><th>Weather</th><th>Restriction</th><th>Reported</th></tr></thead>
+      <tbody>${d.roads.map(r => {
+        const old = udotOld(r.updated);
+        return `<tr><td>${udotEsc(r.road)}</td><td>${udotEsc(r.condition)}</td><td>${udotEsc(r.weather)}</td><td>${udotEsc(r.restriction)}</td>
+          <td${old ? ' class="muted"' : ""}>${r.updated ? udotWhen(r.updated) : "–"}${old ? " (old)" : ""}</td></tr>`;
+      }).join("")}</tbody>
+    </table>` : '<p class="muted">UDOT is not reporting these roads right now.</p>';
+  document.getElementById("udot-stations").innerHTML = d.stations.length ? `<table>
+      <thead><tr><th>Station</th><th>Road surface</th><th>Surface</th><th>Air</th><th>Precip</th><th>Wind</th><th>Gust</th><th>Measured</th></tr></thead>
+      <tbody>${d.stations.map(s => {
+        const old = udotOld(s.updated, 3 * 3600);
+        return `<tr><td>${udotEsc(s.name)}<span class="muted plow-canyon">${CANYON_NAMES[s.canyon]}</span></td><td>${udotEsc(s.surface ?? "–")}</td><td>${r0(s.surface_temp)}°F</td><td>${r0(s.air_temp)}°F</td>
+          <td>${udotEsc(s.precip ?? "–")}</td><td>${r0(s.wind)} mph ${udotEsc(s.wind_dir ?? "")}</td><td>${r0(s.gust)} mph</td>
+          <td${old ? ' class="muted"' : ""}>${s.updated ? udotAgo(s.updated) : "–"}</td></tr>`;
+      }).join("")}</tbody>
+    </table>` : '<p class="muted">No road sensors reporting right now.</p>';
+}
+
+function drawUdotForecast(forecasts) {
+  const holder = document.getElementById("udot-forecast");
+  if (!forecasts.length) { holder.innerHTML = '<p class="muted">UDOT has no forecast for these roads right now.</p>'; return; }
+  const short = when => String(when ?? "").replace(/^(\d+) to (\d+) hours?$/i, "$1–$2 hr");
+  holder.innerHTML = `<table class="udot-forecast">
+      <thead><tr><th>Road</th>${forecasts[0].periods.map(p => `<th>${udotEsc(short(p.when))}</th>`).join("")}</tr></thead>
+      <tbody>${forecasts.map(f => `<tr><td>${udotEsc(f.road)}</td>${f.periods.map(p =>
+        `<td class="fc-${udotEsc(String(p.condition ?? "").toLowerCase())}">${udotEsc(p.reason ?? p.condition ?? "–")}</td>`).join("")}</tr>`).join("")}</tbody>
+    </table>`;
+}
+
+// UDOT's API has no travel times, so the only ones to show are those its signs are posting
+function drawUdotTravel(signs) {
+  const posted = signs.flatMap(s => s.messages.filter(m => /\b\d+\s*MIN/i.test(m)).map(m => ({ name: s.name, text: m })));
+  document.getElementById("udot-travel").innerHTML = posted.length
+    ? posted.map(p => udotNotice(p.text.replace(/\s*\n\s*/g, " "), "", p.name)).join("")
+    : '<p class="muted">No sign is posting a travel time right now. UDOT\'s data has no separate travel times, so this only fills in when the signs above show one.</p>';
+}
+
+function drawUdotAlerts(d) {
+  const canyon = [
+    ...d.alerts.filter(a => a.canyons && !a.avalanche).map(a => udotNotice(a.high ? "Important" : "Alert", a.text, a.notes)),
+    ...d.events.filter(e => !udotIsClosure(e) && !e.avalanche).map(udotEventNotice),
+    ...d.posts.filter(p => !p.closure && !p.avalanche).map(udotPostNotice),
+  ];
+  const elsewhere = d.alerts.filter(a => !a.canyons && !a.avalanche);
+  document.getElementById("udot-alerts").innerHTML = (canyon.join("") || '<p class="muted">Nothing for the canyons right now.</p>') +
+    (elsewhere.length ? `<details class="udot-elsewhere"><summary>${elsewhere.length} elsewhere in Utah</summary>
+      ${elsewhere.map(a => udotNotice(a.regions.join(", ") || "Utah", a.text, a.notes)).join("")}</details>` : "");
+}
+
+function drawUdotMap() {
+  if (udotMap) { udotMap.invalidateSize(); return; } // it cannot measure itself while its page is hidden
+  udotMap = L.map("udot-map", { scrollWheelZoom: false }).setView([40.61, -111.68], 12);
+  L.tileLayer("https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}", {
+    maxNativeZoom: 16, maxZoom: 17,
+    attribution: 'Topo: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>',
+  }).addTo(udotMap);
+  udotRoadLayer = L.layerGroup().addTo(udotMap);
+  udotPlowLayer = L.layerGroup().addTo(udotMap);
+}
+
+function drawUdotPlows(d) {
+  document.getElementById("udot-last-plow").innerHTML = Object.entries(CANYON_NAMES).map(([key, name]) => {
+    const last = d.last_plow?.[key];
+    return `<div class="plow-last-box">
+        <span class="muted small">Last plow started up ${name}</span>
+        <b>${last?.at ? udotAgo(last.at) : "Not seen yet"}</b>
+        ${last?.at ? `<span class="muted small">${udotWhen(last.at)} · first seen ${last.miles} mi up</span>` : ""}
+      </div>`;
+  }).join("");
+  if (!udotMap) return;
+  udotRoadLayer.clearLayers();
+  d.roads.flatMap(r => r.lines).forEach(line => {
+    const points = udotDecodeLine(line);
+    if (points.length) L.polyline(points, { color: "#2f7fd1", weight: 3, opacity: 0.8 }).addTo(udotRoadLayer);
+  });
+  udotPlowLayer.clearLayers();
+  d.plows.forEach(p => {
+    const old = udotOld(p.updated, UDOT_PLOW_OLD_S);
+    const track = udotDecodeLine(p.track);
+    if (track.length > 1) L.polyline(track, { color: "#b45cff", weight: 3, opacity: old ? 0.35 : 0.8 }).addTo(udotPlowLayer);
+    L.marker([p.lat, p.lon], {
+      icon: L.divIcon({ className: "", html: `<div class="plow-dot${old ? " old" : ""}" aria-hidden="true">🚚</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }),
+      title: `Plow ${p.name ?? ""}`,
+    }).bindPopup(`<b>Plow ${udotEsc(p.name ?? "")}</b><br>${p.bearing ? `Heading ${udotEsc(p.bearing)}<br>` : ""}${p.canyon ? `${CANYON_NAMES[p.canyon]}, ${p.miles} mi up<br>` : ""}${p.updated ? `Heard from ${udotAgo(p.updated)}` : ""}`)
+      .addTo(udotPlowLayer);
+  });
+  document.getElementById("udot-plow-note").textContent = (d.plows.length
+    ? `${d.plows.length} plow${d.plows.length === 1 ? "" : "s"} reporting in this area.`
+    : "No plows reporting in this area right now.") + " Positions refresh as UDOT's data is collected, every five minutes or so, not second by second.";
+}
+
+function drawUdotCameras() {
+  if (udotCamsDrawn) return;
+  udotCamsDrawn = true;
+  const stamp = Date.now();
+  document.getElementById("udot-cameras").innerHTML = CAMERA_GROUPS.filter(g => g.key in CANYON_NAMES).map(g => `
+    <h3 class="sub-head">${g.name} <span class="muted">(top of the canyon first)</span></h3>
+    <div class="camera-grid">${g.cams.map(c => {
+      const src = `https://www.udottraffic.utah.gov/map/Cctv/${c.view}`;
+      return `<figure class="camera">
+        <a href="${src}" target="_blank" rel="noopener"><img src="${camUrl(src, stamp)}" data-src="${src}" alt="UDOT camera: ${c.name}" loading="lazy"></a>
+        <figcaption>${c.name}<span class="muted">${c.where}</span></figcaption>
+      </figure>`;
+    }).join("")}</div>`).join("");
+}
+
 // ---------- Cams tab (resorts with AREA.cams) ----------
 // The resort's own mountain cams, in the order AREA.cams lists them. While shown, the pictures
 // reload every five minutes; the resort's cameras update less often than UDOT's.
@@ -1018,13 +1280,50 @@ const MAP_VIEW_KEY = "wasatch-map-view-v2"; // v2: the default map changed to To
 let map = null;
 let mapPopupSeq = 0; // each window's chart gets its own id, so a new one never reuses an old one's
 
+// A map page's map, as tall as fits between its top and the bottom of the window, so the page
+// itself never scrolls while the map is dragged. Run when the page is shown and when the window changes size.
+const MAP_BOTTOM_GAP = 12;
+function fitMapHeight(el) {
+  if (!el?.offsetParent) return; // hidden
+  const top = el.getBoundingClientRect().top + window.scrollY;
+  el.style.height = `${Math.max(320, Math.floor(window.innerHeight - top - MAP_BOTTOM_GAP))}px`;
+}
+window.addEventListener("resize", () => {
+  for (const [el, m] of [[document.getElementById("map"), map], [document.getElementById("ski-map"), skiMap]]) {
+    if (!el?.offsetParent) continue;
+    fitMapHeight(el);
+    m?.invalidateSize();
+  }
+});
+// Each map's Info box ends with the page's footer, which the map pages hide
+document.querySelectorAll(".map-info-site").forEach(p => { p.innerHTML = document.querySelector("footer")?.innerHTML ?? ""; });
+
 function showMap(on) {
   if (!on) { map?.closePopup(); return; }
+  window.scrollTo(0, 0);
+  fitMapHeight(document.getElementById("map"));
   if (map) { map.invalidateSize(); return; } // it cannot measure itself while its tab is hidden
+  map = topoMap("map", MAP_VIEW_KEY);
+  let popupOpen = false;
+  map.on("popupopen", () => { popupOpen = true; });
+  map.on("popupclose", e => {
+    popupOpen = false;
+    const id = `chart-${e.popup.chartId}`;
+    if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+  });
+  map.on("click", e => {
+    if (popupOpen) { map.closePopup(); return; }
+    openSpotForecast(e.latlng.wrap());
+  });
+}
+
+// A map in element `elId` with the base maps, contour lines and switcher described above, opening
+// where it was last left (saved under `viewKey`, in this browser only). Used by the Map and the Ski Line Map.
+function topoMap(elId, viewKey) {
   let view = { lat: 40.595, lon: -111.62, zoom: 12 }; // the Cottonwoods
-  try { Object.assign(view, JSON.parse(localStorage.getItem(MAP_VIEW_KEY)) || {}); } catch { /* first visit */ }
-  // Popups are closed by hand below, so a click that closes one does not open another
-  map = L.map("map", { closePopupOnClick: false }).setView([view.lat, view.lon], view.zoom);
+  try { Object.assign(view, JSON.parse(localStorage.getItem(viewKey)) || {}); } catch { /* first visit */ }
+  // Popups are closed by hand, so a click that closes one does not open another
+  const map = L.map(elId, { closePopupOnClick: false }).setView([view.lat, view.lon], view.zoom);
   // The National Map's base maps, picked with the switcher in the top right corner of the map.
   // Topo opens first. Hybrid is the imagery with roads, trails, place names and contour lines drawn over it. All
   // have detail down to zoom 16; one level more just enlarges it.
@@ -1058,23 +1357,13 @@ function showMap(on) {
   const save = () => {
     const c = map.getCenter();
     try {
-      localStorage.setItem(MAP_VIEW_KEY, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base, contours: map.hasLayer(contours) }));
+      localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base, contours: map.hasLayer(contours) }));
     } catch { /* not saved */ }
   };
   map.on("moveend", save);
   map.on("baselayerchange", e => { base = e.name; save(); });
   map.on("overlayadd overlayremove", save);
-  let popupOpen = false;
-  map.on("popupopen", () => { popupOpen = true; });
-  map.on("popupclose", e => {
-    popupOpen = false;
-    const id = `chart-${e.popup.chartId}`;
-    if (charts[id]) { charts[id].destroy(); delete charts[id]; }
-  });
-  map.on("click", e => {
-    if (popupOpen) { map.closePopup(); return; }
-    openSpotForecast(e.latlng.wrap());
-  });
+  return map;
 }
 
 // The small window for one spot: its position and height, then its Snow Summary
@@ -1126,6 +1415,903 @@ async function openSpotForecast(latlng) {
   } catch (err) {
     console.warn("Spot forecast unavailable", err);
     note.textContent = "Couldn't load the forecast for this spot right now.";
+  }
+}
+
+// ---------- Ski lines (in the Locations menu) ----------
+// Named spots on their own map (the Ski Line Map), kept in this browser only (localStorage):
+// [{ id, name, lat, lon, ft, aspect, slope, route, mainAt, extraAspects, extraBands, points }].
+// The line's own lat/lon is its main point: where its marker sits and what its forecast is for.
+// `route` is the rest of the line drawn on the map, in order along it, with the main point at
+// position `mainAt` among them (0, the start, if missing; see skiPath). `points` are extra avalanche spots
+// clicked on their own ({ lat, lon, ft, aspect, slope } each); the extras are other aspects
+// ("north" …) and elevation bands ("upper" …) picked as chips. All of them count with the main
+// spot's own aspect and band for the line's avalanche danger and PWL. When a spot is clicked, its height, the way its
+// slope faces (aspect, degrees from north) and its steepness come from USGS 3DEP elevation data
+// (about 10 m detail, US only). The Ski Lines page shows each line's Snow Summary, like a list
+// page, and the avalanche forecast for the zone it is in, with the line's own aspect and
+// elevation band outlined on the forecast.
+const SKI_LINES_KEY = "wasatch-ski-lines-v1", SKI_MAP_VIEW_KEY = "wasatch-ski-map-view-v1";
+const SKI_PAST_DAYS = 14; // how far back each line's Snow Summary scrolls
+const USGS_ELEVATION = "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/identify";
+const COMPASS8 = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+let skiMap = null, skiMarkers = null, skiPopupOpen = false;
+let skiPointPicker = null; // while a new line is collecting extra points, map clicks go here
+let skiStopPicking = null; // ends that, for leaving the page mid-way
+const skiData = new Map(); // line id -> forecast (see spotForecast) or { failed: true }
+let skiUrls = []; // the downloads behind the page, for the refresh button
+
+function loadSkiLines() {
+  try {
+    const lines = JSON.parse(localStorage.getItem(SKI_LINES_KEY));
+    return Array.isArray(lines) ? lines : [];
+  } catch {
+    return [];
+  }
+}
+const saveSkiLines = lines => { try { localStorage.setItem(SKI_LINES_KEY, JSON.stringify(lines)); } catch { /* not saved */ } };
+const aspect8 = deg => (deg == null ? null : COMPASS8[Math.round(deg / 45) % 8]);
+const skiTerrainText = l => [
+  l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null,
+  l.aspect != null ? `${aspect8(l.aspect)}-facing (${Math.round(l.aspect)}°)` : "flat or unknown aspect",
+  l.slope != null ? `${Math.round(l.slope)}° slope` : null,
+].filter(Boolean).join(" · ");
+
+// The line's height, aspect and steepness for its page: where a line was drawn, its height runs
+// from the lowest to the highest of its points (the main point and the drawn line's, not the
+// avalanche spots), with the main point's own height after it
+function lineHeightText(l) {
+  const heights = [l.ft, ...(l.route || []).map(p => p.ft)].filter(h => h != null);
+  if (!l.route?.length || heights.length < 2) return skiTerrainText(l);
+  const lo = Math.min(...heights), hi = Math.max(...heights);
+  return [`${lo.toLocaleString()}–${hi.toLocaleString()} ft${l.ft != null ? ` (main point ${Math.round(l.ft).toLocaleString()} ft)` : ""}`,
+    skiTerrainText({ ...l, ft: null })].filter(Boolean).join(" · ");
+}
+
+// Height (ft), aspect and steepness (degrees) at one spot. Aspect is null on flat ground.
+async function terrainAt(lat, lon) {
+  const ask = rule => {
+    const q = new URLSearchParams({ geometry: JSON.stringify({ x: lon, y: lat, spatialReference: { wkid: 4326 } }),
+      geometryType: "esriGeometryPoint", returnGeometry: "false", f: "json" });
+    if (rule) q.set("renderingRule", JSON.stringify({ rasterFunction: rule }));
+    return fetch(`${USGS_ELEVATION}?${q}`).then(r => r.json()).then(j => parseFloat(j.value)).catch(() => NaN);
+  };
+  const [metres, aspect, slope] = await Promise.all([ask(null), ask("Aspect Degrees"), ask("Slope Degrees")]);
+  const ft = Number.isFinite(metres) ? metres * 3.28084 : await pointElevationFt(lat, lon).catch(() => null);
+  return { ft, aspect: Number.isFinite(aspect) && aspect >= 0 ? aspect : null, slope: Number.isFinite(slope) ? slope : null };
+}
+
+function showSkiMap(on) {
+  if (!on) { skiStopPicking?.(); skiMap?.closePopup(); closeSkiPanel(); return; }
+  window.scrollTo(0, 0);
+  fitMapHeight(document.getElementById("ski-map"));
+  if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); return; }
+  skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY);
+  skiMarkers = L.layerGroup().addTo(skiMap);
+  skiMap.on("popupopen", () => { skiPopupOpen = true; });
+  skiMap.on("popupclose", () => { skiPopupOpen = false; });
+  skiMap.on("click", e => {
+    if (skiPointPicker) { skiPointPicker(e.latlng.wrap()); return; }
+    if (skiPopupOpen) { skiMap.closePopup(); return; }
+    if (skiPanelLine) { closeSkiPanel(); return; }
+    newSkiLine(e.latlng.wrap());
+  });
+  drawSkiMarkers();
+}
+
+// A saved line's details, in a panel down the right side of the map instead of a window over it.
+// Opening it moves the map so the line and its avalanche spots sit in the part left uncovered.
+const SKI_PANEL_W = 340;
+let skiPanel = null, skiPanelLine = null, skiPanelExtras = null;
+function openSkiPanel(l, box, extras) {
+  if (!skiPanel) {
+    skiPanel = document.createElement("div");
+    skiPanel.className = "ski-panel";
+    L.DomEvent.disableClickPropagation(skiPanel); // clicks and scrolling in the panel don't reach the map
+    L.DomEvent.disableScrollPropagation(skiPanel);
+    skiMap.getContainer().appendChild(skiPanel);
+  }
+  closeSkiPanel();
+  skiPanelLine = l.id;
+  skiPanelExtras = extras.addTo(skiMap);
+  skiPanel.replaceChildren(box);
+  if (!box.querySelector(".ski-panel-close")) {
+    box.insertAdjacentHTML("afterbegin", '<button type="button" class="ski-panel-close" aria-label="Close" title="Close">×</button>');
+    box.querySelector(".ski-panel-close").onclick = closeSkiPanel;
+  }
+  skiPanel.hidden = false;
+  // Everything of the line, kept clear of the panel on the right (and of the controls in the corners)
+  const where = L.latLngBounds([...skiPath(l), ...(l.points || []).map(p => [p.lat, p.lon])]);
+  const panelW = Math.min(SKI_PANEL_W, skiMap.getSize().x - 120);
+  skiMap.fitBounds(where.pad(0.15), { paddingTopLeft: [60, 60], paddingBottomRight: [panelW + 40, 40], maxZoom: 16 });
+  fillSkiPopup(l, box);
+}
+function closeSkiPanel() {
+  if (skiPanel) { skiPanel.hidden = true; skiPanel.replaceChildren(); }
+  skiPanelExtras?.remove();
+  skiPanelLine = skiPanelExtras = null;
+}
+
+// A circle for a spot on the map, filled with the danger color, with a red slash where a
+// persistent slab covers it; grey until the forecast has loaded
+const skiPinIcon = (size, level = null, pwl = false) => L.divIcon({
+  className: "",
+  html: `<div class="ski-pin${pwl ? " pwl" : ""}" style="width:${size}px;height:${size}px;background:${level == null ? "#93a2b1" : avyFill(level)}" aria-hidden="true"></div>`,
+  iconSize: [size, size], iconAnchor: [size / 2, size / 2],
+});
+
+// The address of a saved line's own page (see LINE)
+const skiLineHref = l => `?lat=${l.lat}&lon=${l.lon}${l.ft ? `&ft=${l.ft}` : ""}&line=${encodeURIComponent(l.id)}`;
+
+// A saved line's whole drawn line in order, as [lat, lon] corners, with its main point in its place
+const skiPath = l => {
+  const at = Math.min(l.mainAt ?? 0, (l.route || []).length);
+  const corners = (l.route || []).map(p => [p.lat, p.lon]);
+  return [...corners.slice(0, at), [l.lat, l.lon], ...corners.slice(at)];
+};
+
+// The danger colors as plain hex, for map lines (an SVG line can't take the page's CSS variables)
+const AVY_HEX = { 1: "#50b848", 2: "#fff200", 3: "#f7941e", 4: "#ed1c24", 5: "#231f20" };
+const avyHex = lvl => AVY_HEX[lvl] ?? "#93a2b1";
+
+// A drawn ski line on the map: a thin line in its danger color (grey until known) over a faint dark
+// edge, so it shows on imagery and topo alike. Returns { move(corners), color(hex) }.
+const skiRoute = (latlngs, layer, color = "#93a2b1") => {
+  const edge = L.polyline(latlngs, { color: "#10171e", weight: 4, opacity: 0.45, interactive: false }).addTo(layer);
+  const line = L.polyline(latlngs, { color, weight: 2, opacity: 1, interactive: false }).addTo(layer);
+  return {
+    move: next => { edge.setLatLngs(next); line.setLatLngs(next); },
+    color: hex => line.setStyle({ color: hex }),
+  };
+};
+
+// A marker with its name beside it for each saved line, colored by the line's avalanche danger
+// (all its aspects and bands, as on its Ski Lines card), with its drawn line in the same color.
+// Clicking the marker opens its details in the side panel and shows the line's extra avalanche
+// spots, each colored by the danger for its own aspect and band; they hide again when it closes.
+function drawSkiMarkers() {
+  if (!skiMarkers) return;
+  skiMarkers.clearLayers();
+  closeSkiPanel();
+  loadSkiLines().filter(l => l.id !== skiEditingId).forEach(l => {
+    const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers) : null;
+    const extras = L.layerGroup(); // shown only while the line's window is open
+    const dots = (l.points || []).map(pt => L.marker([pt.lat, pt.lon], { icon: skiPinIcon(13), interactive: false, keyboard: false }).addTo(extras));
+    const box = document.createElement("div");
+    box.className = "ski-pop ski-pop-wide";
+    box.innerHTML = `<div class="ski-pop-head"><b>${escHtml(l.name)}</b><span class="ski-avy-tags"></span></div>
+      <div class="muted small">${[l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null, l.aspect != null ? `${aspect8(l.aspect)}-facing` : null].filter(Boolean).join(" · ")}</div>
+      <div class="ski-pop-days"><span class="muted small">Loading the forecast…</span></div>
+      <div class="small ski-pop-storm"></div>
+      <div class="ski-pop-avy"></div>
+      <div class="ski-pop-tools"><a class="fav-btn" href="${skiLineHref(l)}">Details</a>
+      <button type="button" class="fav-btn" data-go="edit">Modify</button>
+      <button type="button" class="fav-btn" data-go="remove">Remove</button></div>`;
+    box.onclick = e => {
+      const go = e.target.closest("[data-go]")?.dataset.go;
+      if (go === "lines") openSkiLines(l.id);
+      if (go === "edit") { closeSkiPanel(); newSkiLine(L.latLng(l.lat, l.lon), l); }
+      if (go === "remove" && confirm(`Remove the ski line "${l.name}"?`)) removeSkiLine(l.id);
+    };
+    const main = L.marker([l.lat, l.lon], { icon: skiPinIcon(18), title: l.name })
+      .bindTooltip(escHtml(l.name), { permanent: true, direction: "right", offset: [10, 0], className: "ski-label" })
+      .on("click", () => openSkiPanel(l, box, extras))
+      .addTo(skiMarkers);
+    main.skiLineId = l.id;
+    lineRisk(l).then(r => {
+      if (!r) return;
+      const line = r.risk(l);
+      main.setIcon(skiPinIcon(18, line.level, line.pwl));
+      route?.color(avyHex(line.level));
+      (l.points || []).forEach((pt, i) => { const one = r.risk(pt); dots[i].setIcon(skiPinIcon(13, one.level, one.pwl)); });
+    }).catch(err => console.warn(`Avalanche forecast unavailable for ${l.name}`, err));
+  });
+}
+
+// A saved line's forecast, the same downloads as its Ski Lines card, shared with it through skiData
+async function skiLineForecast(l) {
+  if (skiData.has(l.id) && !skiData.get(l.id).failed) return skiData.get(l.id);
+  const d = await spotForecast({ ...l, ft: l.ft ?? await pointElevationFt(l.lat, l.lon) },
+    { days: SKI_PAST_DAYS + 1, vars: [...HISTORY_VARS, "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "is_day"] });
+  skiUrls.push(...d.urls);
+  skiData.set(l.id, d);
+  return d;
+}
+
+// Fills a saved line's side panel: the next five days as weather symbols, the last storm's snow,
+// and the avalanche forecast (danger by elevation and each problem's rose, with the line's bands
+// and aspects outlined, as on its card)
+async function fillSkiPopup(l, box) {
+  const update = () => {}; // the panel grows with its contents; nothing to reposition
+  skiLineForecast(l).then(d => {
+    // Each day's snow (the models' average), rain and daylight cloud, as in the daily forecast
+    const avg = averageSnow(d.rows, d.series);
+    const drawn = d.series.filter(s => !s.snowOnly);
+    const cloud = drawn.length > 1 ? averageAcross(drawn, "cloud") : d.rows.map(r => r.cloud);
+    const days = new Map();
+    d.rows.forEach((r, i) => {
+      const key = r.time.slice(0, 10);
+      if (!days.has(key)) days.set(key, { snow: 0, rain: 0, cloud: 0, light: 0, cloudAll: 0, hours: 0 });
+      const b = days.get(key);
+      b.snow += avg.snow[i] || 0;
+      b.rain += r.rain || 0;
+      if (cloud[i] != null) { b.cloudAll += cloud[i]; b.hours++; }
+      if (r.isDay !== 0 && cloud[i] != null) { b.cloud += cloud[i]; b.light++; }
+    });
+    box.querySelector(".ski-pop-days").innerHTML = [...days].slice(0, 5).map(([key, b], i) => {
+      // Daylight cloud, or (late in the day, with no daylight left) the cloud over its remaining hours
+      const [icon, words] = dayWeather(b.snow, b.rain, b.light ? b.cloud / b.light : b.hours ? b.cloudAll / b.hours : null);
+      const date = new Date(`${key}T12:00`);
+      return `<span class="ski-pop-day" title="${words}${b.snow >= 0.1 ? `, ${r1(b.snow)}" of snow` : ""}">
+        <span class="muted">${i === 0 ? "Today" : date.toLocaleDateString([], { weekday: "short" })}</span>
+        <span class="ski-pop-date">${date.getMonth() + 1}/${date.getDate()}</span><span class="wx">${icon || "–"}</span>
+        <span class="snow-total">${b.snow >= 0.1 ? `${r1(b.snow)}"` : ""}</span></span>`;
+    }).join("");
+    // The last storm in the record of what fell (see stormRuns), with its days
+    const fallen = new Map();
+    d.hist.filter(r => r.time < d.rows[0].time).forEach(r => fallen.set(r.time.slice(0, 10), (fallen.get(r.time.slice(0, 10)) || 0) + (r.snow || 0)));
+    const keys = [...fallen.keys()].sort();
+    const runs = stormRuns(keys.map(k => fallen.get(k)), 0.05, SNOW_LULL_IN);
+    const md = k => { const t = new Date(`${k}T12:00`); return t.toLocaleDateString([], { month: "short", day: "numeric" }); };
+    const last = runs[runs.length - 1];
+    box.querySelector(".ski-pop-storm").innerHTML = last
+      ? `Last storm: <b class="snow-total">${r1(keys.slice(last[0], last[1] + 1).reduce((a, k) => a + fallen.get(k), 0))}"</b> · ${
+        last[0] === last[1] ? md(keys[last[0]]) : `${md(keys[last[0]])}–${md(keys[last[1]])}`}${last[1] === keys.length - 1 ? " (still going)" : ""} <span class="muted">(model estimate)</span>`
+      : `<span class="muted">No storm in the last ${SKI_PAST_DAYS} days.</span>`;
+    update();
+  }).catch(err => {
+    console.warn(`Forecast unavailable for ${l.name}`, err);
+    box.querySelector(".ski-pop-days").innerHTML = '<span class="muted small">No forecast right now.</span>';
+    update();
+  });
+
+  try {
+    const r = await lineRisk(l);
+    const holder = box.querySelector(".ski-pop-avy");
+    if (!r) { holder.innerHTML = '<span class="muted small">No avalanche center forecasts this spot.</span>'; update(); return; }
+    const { watch, level, byBand, pwl } = r.risk(l);
+    box.querySelector(".ski-avy-tags").innerHTML =
+      (level >= 1 ? `<span class="avy-pill${level === 5 ? " dark" : ""}" style="background:${avyFill(level)}">${level} · ${avyWord(level)}${byBand ? "" : " · zone"}</span>` : "") +
+      (pwl ? '<span class="pwl-tag">PWL</span>' : "");
+    holder.innerHTML = r.cur
+      ? `<div class="ski-pop-avy-row">${avyPyramid({ upper: r.cur.upper, middle: r.cur.middle, lower: r.cur.lower }, watch.bands)}
+          ${r.problems.map(pr => `<span class="ski-pop-problem" title="${escHtml(pr.name)}: ${escHtml(pr.likelihood ?? "")}">${avyRose(pr.location || [], watch, 70)}
+            <span>${escHtml(pr.name)}</span></span>`).join("")}</div>
+         <span class="muted small">${escHtml(r.p.center)} · ${escHtml(r.fc?.forecast_zone?.[0]?.name || r.p.name)}</span>`
+      : `<span class="muted small">${escHtml(r.p.center)} shares only the overall danger here.</span>`;
+  } catch (err) {
+    console.warn(`Avalanche forecast unavailable for ${l.name}`, err);
+  }
+  update();
+}
+
+// The window for a newly clicked spot, or for changing a saved line (`existing`, opened from its
+// map window with Modify): its height, aspect and steepness, a name, and optionally: the rest of
+// the line drawn on the map (more clicks along it), other aspects and elevation bands it crosses
+// (chips, each kind without the other), extra avalanche spots (single clicks, not joined to the
+// line), and a new start point. Then Save, which replaces a saved line in place. The start
+// point's own aspect is marked on its chip once it is known.
+let skiEditingId = null; // the saved line being changed, hidden on the map meanwhile
+function newSkiLine(latlng, existing = null) {
+  let lat = Number(latlng.lat.toFixed(5)), lon = Number(latlng.lng.toFixed(5));
+  if (existing) { skiEditingId = existing.id; drawSkiMarkers(); }
+  const box = document.createElement("div");
+  box.className = "ski-pop";
+  const chips = (kind, items) => `<div class="ski-chips" data-kind="${kind}">${items.map(([value, label]) =>
+    `<button type="button" class="fav-btn ski-chip" data-value="${value}" aria-pressed="false">${label}</button>`).join("")}</div>`;
+  box.innerHTML = `<b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
+    <input class="fav-name" type="text" maxlength="60" placeholder="Name this line" aria-label="Name this line">
+    <div class="ski-extra">
+      <span class="muted small">Main point <i>(the marker, and what the forecast is for)</i></span>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="move">⤧ Move main point</button></div>
+      <span class="muted small">The rest of the line <i>(optional)</i></span>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="route">✎ Draw the line</button></div>
+      <span class="muted small ski-note" data-note="route" hidden></span>
+      <span class="muted small">Other aspects on this line <i>(optional)</i></span>
+      ${chips("aspects", AVY_ASPECTS.map((a, i) => [a, COMPASS8[i]]))}
+      <span class="muted small">Other elevation bands <i>(optional)</i></span>
+      ${chips("bands", AVY_BANDS.map(b => [b, b[0].toUpperCase() + b.slice(1)]))}
+      <span class="muted small">Extra avalanche spots <i>(optional)</i></span>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="spots">+ Avy risk spots</button></div>
+      <span class="muted small ski-note" data-note="spots" hidden></span>
+    </div>
+    <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="save">Save</button></div>`;
+  const popup = L.popup({ className: "map-popup", autoPanPadding: [16, 16] }).setLatLng(latlng).setContent(box).openOn(skiMap);
+
+  // Clicking on the map for this line, in one of two ways: drawing the rest of the line (each click
+  // adds a point joined to the last, Undo takes the last off), or adding extra avalanche spots
+  // (single dots, not joined; clicking a dot takes it off). Meanwhile the window is put away so the
+  // whole map can be clicked, and a bar across the top of the map says what's been added and has
+  // Done, which brings the window back as it was. Every point gets its own aspect and height looked up.
+  const route = [], spots = [], pointLayer = L.layerGroup().addTo(skiMap);
+  let mainAt = existing?.mainAt ?? 0; // where the main point sits along the drawn line (see skiPath)
+  const drawnLine = skiRoute([latlng], pointLayer, "#ff5c8a"); // pink while being drawn
+  const redrawRoute = () => {
+    mainAt = Math.min(mainAt, route.length);
+    const corners = route.map(q => [q.lat, q.lon]);
+    drawnLine.move([...corners.slice(0, mainAt), latlng, ...corners.slice(mainAt)]);
+  };
+  // The line's start point, marked so it stays in sight while the window is put away
+  const startMarker = L.marker(latlng, { icon: L.divIcon({ className: "", html: '<div class="ski-pin" aria-hidden="true"></div>', iconSize: [16, 16], iconAnchor: [8, 8] }),
+    interactive: false }).addTo(pointLayer); // solid pink, unlike the hollow rings offered when choosing a main point
+  const bar = document.createElement("div");
+  bar.className = "ski-pick-bar";
+  bar.innerHTML = '<span class="ski-pick-text"></span><button type="button" class="fav-btn" data-go="undo">Undo</button><button type="button" class="fav-btn" data-go="done">Done</button>';
+  L.DomEvent.disableClickPropagation(bar); // clicks on the bar don't reach the map
+  const describe = list => list.map(p => (p.ready ? `${aspect8(p.aspect) ?? "flat"} ${p.ft ? `${Math.round(p.ft).toLocaleString()} ft` : ""}`.trim() : "checking…")).join(" · ");
+  let mode = null; // "route" or "spots" while picking
+  const drawNotes = () => {
+    const routeNote = box.querySelector('[data-note="route"]'), spotsNote = box.querySelector('[data-note="spots"]');
+    routeNote.hidden = !route.length;
+    routeNote.textContent = route.length ? `Line drawn with ${route.length + 1} points: ${describe(route)}.` : "";
+    spotsNote.hidden = !spots.length;
+    spotsNote.textContent = spots.length ? `${spots.length} spot${spots.length === 1 ? "" : "s"}: ${describe(spots)}.` : "";
+    bar.querySelector('[data-go="undo"]').hidden = mode !== "route" || !route.length;
+    bar.querySelector('[data-go="done"]').textContent = mode === "move" ? "Cancel" : mode === "main" ? "Keep this one" : "Done"; // moving takes one click
+    bar.querySelector(".ski-pick-text").textContent = mode === "main"
+      ? "Which point is the line's main point? Click a ring: the line's marker and its forecast go there (now the solid pink dot)"
+      : mode === "move" ? "Click the line's new main point (the rest of the line stays where it is)"
+      : mode === "route" ? `Click along the line to draw it, from the start point on${route.length ? ` · ${route.length + 1} points` : ""}`
+      : `Click spots with other avalanche risks to add them${spots.length ? ` · ${spots.length} added: ${describe(spots)} · click a dot to remove it` : ""}`;
+  };
+  // A point clicked now (its aspect and height looked up), or one already saved (`saved`)
+  const point = (ll, saved = null) => {
+    const p = { lat: Number(ll.lat.toFixed(5)), lon: Number(ll.lng.toFixed(5)), ready: false };
+    if (saved) {
+      Object.assign(p, { ft: saved.ft, aspect: saved.aspect, slope: saved.slope, ready: true });
+      p.terrain = Promise.resolve();
+      return p;
+    }
+    p.terrain = terrainAt(p.lat, p.lon).catch(() => ({ ft: null, aspect: null, slope: null })).then(t => {
+      Object.assign(p, t, { ready: true });
+      drawNotes();
+    });
+    return p;
+  };
+  const addRoute = (ll, saved = null) => {
+    const p = point(ll, saved);
+    p.dot = L.circleMarker(ll, { radius: 4, color: "#10171e", weight: 1.5, fillColor: "#e4ebf1", fillOpacity: 1, interactive: false }).addTo(pointLayer);
+    route.push(p);
+    redrawRoute();
+    drawNotes();
+  };
+  const addSpot = (ll, saved = null) => {
+    const p = point(ll, saved);
+    // bubblingMouseEvents: false, so clicking the dot to remove it doesn't also add a spot there
+    p.dot = L.circleMarker(ll, { radius: 6, color: "#fff", weight: 2, fillColor: "#ff5c8a", fillOpacity: 1, bubblingMouseEvents: false }).addTo(pointLayer);
+    p.dot.on("click", () => {
+      spots.splice(spots.indexOf(p), 1);
+      pointLayer.removeLayer(p.dot);
+      drawNotes();
+    });
+    spots.push(p);
+    drawNotes();
+  };
+  // A new start point: the marker and the line's first corner move there, and its slope is looked up again
+  const moveStart = ll => {
+    latlng = ll;
+    lat = Number(ll.lat.toFixed(5)); lon = Number(ll.lng.toFixed(5));
+    startMarker.setLatLng(ll);
+    popup.setLatLng(ll);
+    redrawRoute();
+    terrain = lookUpStart(terrainAt(lat, lon));
+    picking(null);
+  };
+  // After drawing, choosing the main point: every corner of the line gets a ring to click, and the
+  // clicked one swaps places with the current main point, which becomes an ordinary corner
+  const choiceLayer = L.layerGroup();
+  const showChoices = () => {
+    choiceLayer.clearLayers().addTo(skiMap);
+    const corners = [...route.slice(0, mainAt), null, ...route.slice(mainAt)]; // null: the main point itself
+    corners.forEach((p, k) => {
+      if (!p) return;
+      L.circleMarker([p.lat, p.lon], { radius: 11, color: "#ff5c8a", weight: 3, fillColor: "#ff5c8a", fillOpacity: 0.25, bubblingMouseEvents: false })
+        .on("click", () => chooseMain(p, k)).addTo(choiceLayer);
+    });
+  };
+  const chooseMain = async (p, k) => {
+    const t = await terrain; // the current main point's slope, which it keeps as a corner
+    await p.terrain;
+    const old = point(latlng, { ft: t.ft, aspect: t.aspect, slope: t.slope });
+    old.dot = L.circleMarker(latlng, { radius: 4, color: "#10171e", weight: 1.5, fillColor: "#e4ebf1", fillOpacity: 1, interactive: false }).addTo(pointLayer);
+    const corners = [...route.slice(0, mainAt), old, ...route.slice(mainAt)];
+    corners.splice(k, 1); // the chosen corner leaves the list and becomes the main point
+    pointLayer.removeLayer(p.dot);
+    route.splice(0, route.length, ...corners);
+    mainAt = k;
+    latlng = L.latLng(p.lat, p.lon);
+    lat = p.lat; lon = p.lon;
+    startMarker.setLatLng(latlng);
+    popup.setLatLng(latlng);
+    terrain = lookUpStart(Promise.resolve({ ft: p.ft, aspect: p.aspect, slope: p.slope }));
+    redrawRoute();
+    picking(null);
+  };
+  let parked = false; // the window is put away for picking, not closed for good
+  const picking = next => {
+    if (mode === "route" && next === null && route.length) next = "main"; // drawing done: choose the main point next
+    mode = next;
+    if (next === "main") showChoices(); else choiceLayer.remove();
+    skiPointPicker = next === "route" ? addRoute : next === "spots" ? addSpot : next === "move" ? moveStart : next === "main" ? () => {} : null;
+    skiStopPicking = next ? () => { mode = null; picking(null); skiMap.closePopup(); } : null; // leaving the page: stop without choosing
+    parked = !!next;
+    if (next) {
+      if (skiMap.hasLayer(popup)) skiMap.closePopup();
+      skiMap.getContainer().appendChild(bar);
+      drawNotes();
+    } else {
+      bar.remove();
+      drawNotes();
+      popup.openOn(skiMap);
+    }
+  };
+  box.querySelector('[data-go="move"]').onclick = () => picking("move");
+  box.querySelector('[data-go="route"]').onclick = () => picking("route");
+  box.querySelector('[data-go="spots"]').onclick = () => picking("spots");
+  bar.querySelector('[data-go="done"]').onclick = () => picking(null);
+  bar.querySelector('[data-go="undo"]').onclick = () => {
+    const p = route.pop();
+    if (!p) return;
+    pointLayer.removeLayer(p.dot);
+    redrawRoute();
+    drawNotes();
+  };
+  popup.on("remove", () => { // saved or closed, unless only put away for picking
+    if (parked) return;
+    skiPointPicker = skiStopPicking = null;
+    bar.remove();
+    pointLayer.remove();
+    choiceLayer.remove();
+    if (skiEditingId) { skiEditingId = null; drawSkiMarkers(); } // the saved line shows again (changed, if saved)
+  });
+  box.querySelectorAll(".ski-chip").forEach(chip => {
+    chip.onclick = () => { if (!chip.disabled) chip.setAttribute("aria-pressed", chip.getAttribute("aria-pressed") !== "true"); };
+  });
+  // The start point's height, aspect and steepness, shown at the top; its own aspect is always
+  // counted, so its chip is shown on and can't be turned off (a chip it took over earlier is freed)
+  const lookUpStart = lookup => lookup.then(t => {
+    box.querySelector(".ski-terrain").textContent = skiTerrainText(t);
+    box.querySelectorAll(".ski-chip.own").forEach(c => { c.disabled = false; c.classList.remove("own"); c.title = ""; c.setAttribute("aria-pressed", "false"); });
+    const own = t.aspect == null ? null : box.querySelector(`.ski-chips[data-kind="aspects"] [data-value="${AVY_ASPECTS[Math.round(t.aspect / 45) % 8]}"]`);
+    if (own) { own.setAttribute("aria-pressed", "true"); own.disabled = true; own.title = "The start point's own aspect"; own.classList.add("own"); }
+    return t;
+  }).catch(() => ({ ft: null, aspect: null, slope: null }));
+  const picked = kind => [...box.querySelectorAll(`.ski-chips[data-kind="${kind}"] .ski-chip[aria-pressed="true"]:not(:disabled)`)].map(c => c.dataset.value);
+  const input = box.querySelector("input");
+  // A saved line: its name, chips, drawn line and spots filled in, and its start point's slope as saved
+  if (existing) {
+    input.value = existing.name;
+    for (const [kind, values] of [["aspects", existing.extraAspects], ["bands", existing.extraBands]]) {
+      (values || []).forEach(v => box.querySelector(`.ski-chips[data-kind="${kind}"] [data-value="${v}"]`)?.setAttribute("aria-pressed", "true"));
+    }
+    (existing.route || []).forEach(p => addRoute(L.latLng(p.lat, p.lon), p));
+    (existing.points || []).forEach(p => addSpot(L.latLng(p.lat, p.lon), p));
+  }
+  let terrain = lookUpStart(existing ? Promise.resolve({ ft: existing.ft, aspect: existing.aspect, slope: existing.slope }) : terrainAt(lat, lon));
+  input.focus();
+  let saving = false;
+  const save = async () => {
+    if (saving) return;
+    saving = true;
+    const t = await terrain;
+    await Promise.all([...route, ...spots].map(p => p.terrain));
+    const round = v => (v == null ? null : Math.round(v));
+    const keep = list => list.map(p => ({ lat: p.lat, lon: p.lon, ft: round(p.ft), aspect: round(p.aspect), slope: round(p.slope) }));
+    const lines = loadSkiLines();
+    const line = { id: existing?.id ?? newId(), name: input.value.trim() || existing?.name || `Line ${lines.length + 1}`, lat, lon,
+      ft: round(t.ft), aspect: round(t.aspect), slope: round(t.slope),
+      extraAspects: picked("aspects"), extraBands: picked("bands"),
+      route: keep(route), mainAt: Math.min(mainAt, route.length), points: keep(spots),
+      links: existing?.links || [], tracks: existing?.tracks || [] }; // added on the line's own page, and kept through Modify
+    const at = lines.findIndex(l => l.id === line.id);
+    if (at >= 0) lines[at] = line; // a saved line, changed in place
+    else lines.push(line);
+    saveSkiLines(lines);
+    skiData.delete(line.id); // its forecast is fetched again, in case the start point moved
+    skiMap.closePopup();
+    drawSkiMarkers();
+  };
+  box.querySelector('[data-go="save"]').onclick = save;
+  input.addEventListener("keydown", e => { if (e.key === "Enter") save(); });
+}
+
+function removeSkiLine(id) {
+  saveSkiLines(loadSkiLines().filter(l => l.id !== id));
+  deletePhotosFor(id).catch(err => console.warn("Line's photos not removed", err)); // its photos go too
+  skiData.delete(id);
+  skiMap?.closePopup();
+  drawSkiMarkers();
+  if (!document.getElementById("view-skilines").hidden) drawSkiLines();
+}
+
+document.getElementById("ski-jump").addEventListener("click", e =>
+  document.querySelector(`.tab[data-view="${e.currentTarget.dataset.to}"]`)?.click());
+
+// Opens the Ski Lines page, scrolled to one line
+function openSkiLines(id) {
+  document.querySelector('.tab[data-view="skilines"]').click();
+  setTimeout(() => document.querySelector(`.ski-card[data-id="${id}"]`)?.scrollIntoView({ block: "start" }), 50);
+}
+
+// Opens the Ski Line Map on one line, with its side panel open
+function showSkiLineOnMap(id) {
+  document.querySelector('.tab[data-view="skimap"]').click();
+  if (!skiMap) return;
+  skiMarkers.eachLayer(m => { if (m.skiLineId === id) m.fire("click"); });
+}
+
+async function renderSkiLines(refresh = false) {
+  const holder = document.getElementById("ski-lines");
+  if (!holder) return;
+  if (refresh) { skiData.clear(); skiUrls = []; avyForecasts.clear(); avyZones = null; avyForget(); }
+  const missing = loadSkiLines().filter(l => !skiData.has(l.id));
+  if (missing.length) {
+    holder.innerHTML = '<p class="muted">Loading your ski lines…</p>';
+    await Promise.all(missing.map(async l => {
+      try {
+        await skiLineForecast(l);
+      } catch (err) {
+        console.warn(`Forecast unavailable for ${l.name}`, err);
+        skiData.set(l.id, { failed: true });
+      }
+    }));
+  }
+  drawSkiLines();
+}
+
+function drawSkiLines() {
+  const holder = document.getElementById("ski-lines");
+  const lines = loadSkiLines();
+  holder.innerHTML = (!lines.length ? `<section class="card"><p class="muted">No ski lines yet. Open the <b>Ski Line Map</b> from this menu,
+      click a spot, name it and press <b>Save</b>.</p></section>` : "") +
+    lines.map(l => {
+      const d = skiData.get(l.id), full = skiLineHref(l);
+      return `<section class="card mtn-card ski-card" data-id="${l.id}">
+        <div class="storm-head fav-head">
+          <h3><a href="${full}">${escHtml(l.name)}</a></h3>
+          <span class="ski-avy-tags" id="avy-tags-${l.id}"></span>
+          <span class="fav-tools">
+            <button type="button" class="fav-btn" data-act="map">Map</button>
+            <button type="button" class="fav-btn" data-act="rename">Rename</button>
+            <button type="button" class="fav-btn" data-act="delete">Remove</button>
+          </span>
+        </div>
+        <p class="muted small ski-terrain-line">${skiTerrainText(l)} · ${l.lat.toFixed(4)}, ${l.lon.toFixed(4)}${d?.ahead != null ? ` · next 16 days <b class="snow-total">${r1(d.ahead)}"</b>` : ""}${
+          l.route?.length || l.extraAspects?.length || l.extraBands?.length || l.points?.length ? `<br>Also on this line: ${[
+            l.route?.length ? `drawn line of ${l.route.length + 1} points (${[...new Set(l.route.map(p => aspect8(p.aspect) ?? "flat"))].join(", ")}; ${
+              Math.min(l.ft ?? Infinity, ...l.route.map(p => p.ft ?? Infinity)).toLocaleString()}–${Math.max(l.ft ?? 0, ...l.route.map(p => p.ft ?? 0)).toLocaleString()} ft)` : null,
+            l.extraAspects?.length ? l.extraAspects.map(a => COMPASS8[AVY_ASPECTS.indexOf(a)]).join(", ") : null,
+            l.extraBands?.length ? `${l.extraBands.join(", ")} band${l.extraBands.length > 1 ? "s" : ""}` : null,
+            l.points?.length ? `${l.points.length} avy spot${l.points.length > 1 ? "s" : ""} (${l.points.map(p =>
+              `${aspect8(p.aspect) ?? "flat"}${p.ft ? ` ${p.ft.toLocaleString()} ft` : ""}`).join(", ")})` : null].filter(Boolean).join(" · ")}` : ""}</p>
+        ${!d || d.failed ? '<p class="muted small">No forecast right now.</p>' : `
+        <div class="temp-axis-wrap">
+          <div id="ski-${l.id}-taxis" class="temp-axis" aria-hidden="true"></div>
+          <div id="ski-${l.id}-scroll" class="summary-scroll" tabindex="0" aria-label="${escHtml(l.name)} snow summary, scrolls sideways">
+            <div id="ski-${l.id}-inner" class="chart-wrap summary"><canvas id="chart-ski-${l.id}"></canvas></div>
+          </div>
+        </div>`}
+        <div class="avy" id="avy-${l.id}"><p class="muted small">Loading the avalanche forecast…</p></div>
+      </section>`;
+    }).join("") +
+    (lines.length ? skiLineKey() : "") +
+    `<p class="source">Saved in this browser only. Slope from USGS 3DEP elevation data · avalanche forecasts from the avalanche centers through avalanche.org · models: forecast is the average of ${SNOW_MODELS}</p>`;
+
+  holder.querySelectorAll(".ski-card").forEach(card => {
+    const id = card.dataset.id;
+    // A click anywhere on the card opens the line's own page, as on Forecast Summaries; its buttons,
+    // links and a sideways drag of the chart don't count
+    let scrolled = false;
+    card.querySelector(".summary-scroll")?.addEventListener("scroll", () => { scrolled = true; });
+    card.addEventListener("pointerdown", () => { scrolled = false; });
+    card.addEventListener("click", e => {
+      if (scrolled || e.target.closest("a, button, input")) return;
+      const line = loadSkiLines().find(l => l.id === id);
+      if (line) location.href = skiLineHref(line);
+    });
+    card.querySelector(".fav-tools").onclick = e => {
+      const act = e.target.closest("[data-act]")?.dataset.act;
+      const line = loadSkiLines().find(l => l.id === id);
+      if (!line) return;
+      if (act === "map") showSkiLineOnMap(id);
+      if (act === "rename") {
+        renameInPlace(card.querySelector("h3"), line.name, name => {
+          saveSkiLines(loadSkiLines().map(l => (l.id === id ? { ...l, name } : l)));
+          drawSkiMarkers();
+          drawSkiLines();
+        }, drawSkiLines);
+      }
+      if (act === "delete" && confirm(`Remove the ski line "${line.name}"?`)) removeSkiLine(id);
+    };
+  });
+  lines.forEach(l => {
+    const d = skiData.get(l.id);
+    if (d && !d.failed) {
+      dailyScrolled.delete(`ski-${l.id}`); // a fresh chart opens on today again
+      dailyLeft.delete(`ski-${l.id}`);
+      summaryChart({ id: `ski-${l.id}`, rows: d.rows, history: d.hist, series: d.series, pastDays: SKI_PAST_DAYS, noRain: true, temps: true, cloud: true });
+    }
+    drawLineAvalanche(l).catch(err => {
+      console.warn(`Avalanche forecast unavailable for ${l.name}`, err);
+      const box = document.getElementById(`avy-${l.id}`);
+      if (box) box.innerHTML = '<p class="muted small">Couldn\'t load the avalanche forecast right now.</p>';
+    });
+  });
+}
+
+// The Snow Summary's key under the page, without rain (not shown on ski lines) and with the
+// high and low temperature lines
+function skiLineKey() {
+  const key = document.querySelector("#summary-scroll")?.closest(".card")?.querySelector(".line-key")?.cloneNode(true);
+  if (!key) return "";
+  key.querySelectorAll("span").forEach(s => { if (/^Rain$/.test(s.textContent.trim())) s.remove(); });
+  key.insertAdjacentHTML("beforeend",
+    '<span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="warm" x1="0" y1="5" x2="34" y2="5" stroke-width="2"/></svg>High temperature</span>' +
+    '<span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="cold" x1="0" y1="5" x2="34" y2="5" stroke-width="2"/></svg>Low temperature</span>' +
+    `<span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="${CLOUD_ALL_LINE}" stroke-width="1.5" stroke-dasharray="1.5 3"/></svg>All cloud, daytime</span>` +
+    `<span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="${CLOUD_LINE}" stroke-width="1.5" stroke-dasharray="4 3"/></svg>Low and mid cloud only (cloud lines: bottom clear, top overcast)</span>`);
+  return key.outerHTML;
+}
+
+// ---------- Avalanche forecasts for ski lines ----------
+// From avalanche.org's public data, which every US avalanche center publishes to: the zones' outlines
+// with today's overall danger (one download for all of them), each zone's full forecast (danger by
+// elevation band, today and tomorrow, and each avalanche problem with the aspects and elevation
+// bands it covers), and each center's settings, which give the heights of its elevation bands for
+// many zones. Some centers share only the overall danger (the Utah Avalanche Center does).
+const AVY_API = "https://api.avalanche.org/v2/public";
+const AVY_LEVELS = { 1: "Low", 2: "Moderate", 3: "Considerable", 4: "High", 5: "Extreme" };
+const AVY_ASPECTS = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
+const AVY_BANDS = ["upper", "middle", "lower"]; // the rose's centre outward, as avalanche centers draw it
+let avyZones = null;            // promise of the zones' outlines
+const avyCenters = new Map();   // center id -> promise of its settings
+const avyForecasts = new Map(); // zone id -> promise of its forecast
+const avyJson = url => fetch(url).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); });
+
+// Avalanche centers issue one forecast a day, so each download is kept in this browser
+// (localStorage) until it goes out of date, and reopening the page asks avalanche.org for nothing:
+// a zone's forecast until it expires (an hour at a time once it has, until the new one is out),
+// the zones' outlines and overall danger until the first of them expires (at most a day), and each
+// center's settings for a week. The refresh button on Ski Lines throws the forecasts away.
+const AVY_STORE = "wasatch-avy-v1:";
+const HOUR_MS = 3600 * 1000;
+async function avyCached(key, url, keepUntil) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AVY_STORE + key));
+    if (saved && Date.now() < saved.until) return saved.data;
+  } catch { /* nothing saved, or storage blocked */ }
+  const data = await avyJson(url);
+  const entry = JSON.stringify({ until: keepUntil(data), data });
+  try {
+    localStorage.setItem(AVY_STORE + key, entry);
+  } catch {
+    avyForget(true); // storage full: drop what has gone out of date and try once more
+    try { localStorage.setItem(AVY_STORE + key, entry); } catch { /* not kept this time */ }
+  }
+  return data;
+}
+// Removes kept downloads: with `onlyOld`, those out of date; without it, every forecast and the
+// zones' outlines (the refresh button), but not the centers' settings
+function avyForget(onlyOld = false) {
+  try {
+    Object.keys(localStorage).filter(k => k.startsWith(AVY_STORE)).forEach(k => {
+      if (!onlyOld && k.startsWith(`${AVY_STORE}center:`)) return; // settings barely change; kept on refresh
+      const until = (() => { try { return JSON.parse(localStorage.getItem(k)).until; } catch { return 0; } })();
+      if (!onlyOld || !(Date.now() < until)) localStorage.removeItem(k);
+    });
+  } catch { /* storage blocked */ }
+}
+avyForget(true); // tidy up once per visit
+// Keep until `iso`, but at least `min` and at most `max` milliseconds from now
+const keepTill = (iso, min, max) => {
+  const t = iso ? new Date(iso).getTime() : NaN;
+  return Date.now() + Math.min(max, Math.max(min, Number.isFinite(t) ? t - Date.now() : min));
+};
+
+// Whether [lon, lat] is inside a ring of [lon, lat] corners
+function inRing([x, y], ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+const inPolygon = (pt, rings) => inRing(pt, rings[0]) && !rings.slice(1).some(hole => inRing(pt, hole));
+
+async function avyZoneAt(lat, lon) {
+  // Kept until the first zone's forecast ends (each zone's end is in its own local time, without an offset)
+  avyZones ??= avyCached("zones", `${AVY_API}/products/map-layer`, d => {
+    const ends = d.features.map(f => new Date(f.properties.end_date).getTime()).filter(t => t > Date.now());
+    return keepTill(ends.length ? new Date(Math.min(...ends)).toISOString() : null, 15 * 60 * 1000, 24 * HOUR_MS);
+  }).catch(err => { avyZones = null; throw err; });
+  const zones = await avyZones;
+  return zones.features.find(f => {
+    const g = f.geometry;
+    if (!g) return false;
+    return g.type === "Polygon" ? inPolygon([lon, lat], g.coordinates) : g.coordinates.some(p => inPolygon([lon, lat], p));
+  }) ?? null;
+}
+
+// The heights where a zone's middle and upper bands begin, from its center's band names (like
+// "Above 9,000'" or "7500-9500'"), or null where the center names them by treeline only
+async function avyBandHeights(centerId, zoneId) {
+  if (!avyCenters.has(centerId)) {
+    avyCenters.set(centerId, avyCached(`center:${centerId}`, `${AVY_API}/avalanche-center/${centerId}`, () => Date.now() + 7 * 24 * HOUR_MS).catch(() => null));
+  }
+  const names = (await avyCenters.get(centerId))?.zones?.find(z => z.id === zoneId)?.config?.elevation_band_names;
+  const nums = text => (String(text ?? "").replace(/<[^>]+>/g, " ").match(/\d{1,2},?\d{3}/g) || []).map(n => Number(n.replace(",", "")));
+  const u = nums(names?.upper), m = nums(names?.middle), l = nums(names?.lower);
+  const upperFrom = u.length ? Math.min(...u) : m.length === 2 ? Math.max(...m) : null;
+  const middleFrom = m.length === 2 ? Math.min(...m) : l.length ? Math.max(...l) : null;
+  return upperFrom && middleFrom && middleFrom < upperFrom ? { upperFrom, middleFrom } : null;
+}
+
+const avyFill = lvl => (lvl >= 1 && lvl <= 5 ? `var(--d${lvl})` : "var(--avy-nr)");
+// A forecaster's write-up as plain text: the centers send HTML, read here without running any of it
+const avyText = html => (html ? new DOMParser().parseFromString(html, "text/html").body.textContent.replace(/\s+/g, " ").trim() : "");
+const avyWord = lvl => AVY_LEVELS[lvl] ?? "Not rated";
+
+// One segment of the rose: aspect 0-7 (N clockwise), band 0-2 (upper in the centre)
+function avyCell(c, a, band, radii) {
+  const r0 = radii[band], r1 = radii[band + 1];
+  const t0 = (a * 45 - 22.5 - 90) * Math.PI / 180, t1 = (a * 45 + 22.5 - 90) * Math.PI / 180;
+  const p = (r, t) => `${(c + r * Math.cos(t)).toFixed(2)},${(c + r * Math.sin(t)).toFixed(2)}`;
+  return r0 === 0
+    ? `M${c},${c} L${p(r1, t0)} A${r1},${r1} 0 0 1 ${p(r1, t1)} Z`
+    : `M${p(r0, t0)} L${p(r1, t0)} A${r1},${r1} 0 0 1 ${p(r1, t1)} L${p(r0, t1)} A${r0},${r0} 0 0 0 ${p(r0, t0)} Z`;
+}
+
+// A problem's rose, with the line's cells outlined: each of its aspects in each of its elevation
+// bands, or in every band where its bands are unknown (`watch`, see lineWatch)
+function avyRose(cells, watch, size = 92) {
+  const c = size / 2, R = c - 11, radii = [0, R * 0.36, R * 0.68, R], on = new Set(cells);
+  let out = "";
+  AVY_ASPECTS.forEach((asp, a) => AVY_BANDS.forEach((band, b) => {
+    out += `<path d="${avyCell(c, a, b, radii)}" fill="${on.has(`${asp} ${band}`) ? "var(--avy-on)" : "var(--avy-off)"}" stroke="var(--card)" stroke-width="1"/>`;
+  }));
+  watch.aspects.forEach(asp => (watch.bands ?? AVY_BANDS).forEach(band => {
+    out += `<path d="${avyCell(c, AVY_ASPECTS.indexOf(asp), AVY_BANDS.indexOf(band), radii)}" fill="none" stroke="var(--avy-spot)" stroke-width="2.6" stroke-linejoin="round"/>`;
+  }));
+  const lab = (t, x, y) => `<text x="${x}" y="${y}" font-size="9" text-anchor="middle" dominant-baseline="middle" fill="var(--muted)">${t}</text>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="Aspects and elevations this problem covers">${out}
+    ${lab("N", c, 5)}${lab("S", c, size - 4)}${lab("E", size - 4, c)}${lab("W", 4, c)}</svg>`;
+}
+
+// Danger by elevation drawn as a mountain, upper band on top, with the line's bands outlined
+function avyPyramid(day, bands) {
+  const w = 86, h = 64, x = t => [w / 2 - (w / 2) * t, w / 2 + (w / 2) * t];
+  return `<svg width="${w}" height="${h}" viewBox="-2 -2 ${w + 4} ${h + 4}" role="img" aria-label="Danger by elevation">${
+    [["upper", 0, 1 / 3], ["middle", 1 / 3, 2 / 3], ["lower", 2 / 3, 1]].map(([k, t0, t1]) => {
+      const [a0, b0] = x(t0), [a1, b1] = x(t1), y0 = h * t0, y1 = h * t1;
+      const pts = t0 === 0 ? `${w / 2},0 ${b1},${y1} ${a1},${y1}` : `${a0},${y0} ${b0},${y0} ${b1},${y1} ${a1},${y1}`;
+      return `<polygon points="${pts}" fill="${avyFill(day?.[k])}" stroke="var(--card)" stroke-width="2"/>` +
+        (bands?.includes(k) ? `<polygon points="${pts}" fill="none" stroke="var(--avy-spot)" stroke-width="2.6" stroke-linejoin="round"/>` : "");
+    }).join("")}</svg>`;
+}
+
+// The aspects and elevation bands a line covers: the aspect and band (where its center gives band
+// heights) of the main spot, of each point of its drawn line and of each extra avalanche spot,
+// plus any aspects and bands picked for the line.
+// `bands` is null when none is known, and then each aspect counts at every elevation. `covers`
+// tells whether a problem's cells touch the line.
+function lineWatch(l, heights) {
+  const bandOf = ft => (heights && ft ? (ft >= heights.upperFrom ? "upper" : ft >= heights.middleFrom ? "middle" : "lower") : null);
+  const aspectOf = deg => (deg == null ? null : AVY_ASPECTS[Math.round(deg / 45) % 8]);
+  const spots = [l, ...(l.route || []), ...(l.points || [])];
+  const aspects = AVY_ASPECTS.filter(a => spots.some(s => aspectOf(s.aspect) === a) || l.extraAspects?.includes(a));
+  const bandList = AVY_BANDS.filter(b => spots.some(s => bandOf(s.ft) === b) || l.extraBands?.includes(b));
+  const bands = bandList.length ? bandList : null;
+  return {
+    aspects, bands,
+    covers: cells => (cells || []).some(cell => {
+      const [a, b] = cell.split(" ");
+      return aspects.includes(a) && (!bands || bands.includes(b));
+    }),
+  };
+}
+
+// A ski line's avalanche picture: its zone and forecast, and for any set of spots (the whole line,
+// or one point on it) the highest danger in their bands today and whether a persistent slab covers
+// them. `risk(spot)` takes { aspect, ft, route?, extraAspects?, extraBands?, points? } like a saved line;
+// its `level` falls back to the zone's overall danger where the bands aren't known (`byBand` false).
+// Null if no avalanche center forecasts the line's main spot.
+async function lineRisk(l) {
+  const zone = await avyZoneAt(l.lat, l.lon);
+  if (!zone) return null;
+  const p = zone.properties;
+  if (!avyForecasts.has(zone.id)) {
+    avyForecasts.set(zone.id, avyCached(`forecast:${zone.id}`, `${AVY_API}/product?type=forecast&center_id=${p.center_id}&zone_id=${zone.id}`,
+      fc => keepTill(fc?.expires_time, HOUR_MS, 24 * HOUR_MS)).catch(() => null));
+  }
+  const [fc, heights] = await Promise.all([avyForecasts.get(zone.id), avyBandHeights(p.center_id, zone.id)]);
+  const cur = fc?.danger?.find(d => d.valid_day === "current");
+  const problems = fc?.forecast_avalanche_problems || [];
+  const risk = spot => {
+    const watch = lineWatch(spot, heights);
+    const bandLevel = watch.bands && cur ? Math.max(0, ...watch.bands.map(b => cur[b] ?? 0)) || null : null;
+    return { watch, bandLevel, byBand: !!bandLevel, level: bandLevel ?? p.danger_level,
+      pwl: problems.some(pr => /persistent/i.test(pr.name) && watch.covers(pr.location)) };
+  };
+  return { zone, p, fc, heights, cur, tom: fc?.danger?.find(d => d.valid_day === "tomorrow"), problems, risk };
+}
+
+async function drawLineAvalanche(l) {
+  const box = () => document.getElementById(`avy-${l.id}`);
+  const r = await lineRisk(l);
+  if (!box()) return;
+  if (!r) { box().innerHTML = '<p class="muted small">No avalanche center forecasts for this spot.</p>'; return; }
+  const { p, fc, cur, tom, problems } = r;
+  const day = d => (d ? { upper: d.upper, middle: d.middle, lower: d.lower } : null);
+  const { watch, bandLevel: lineLevel, pwl } = r.risk(l);
+  const aspectText = watch.aspects.map(a => COMPASS8[AVY_ASPECTS.indexOf(a)]).join(", ");
+  const expired = fc?.expires_time && new Date(fc.expires_time) < new Date();
+  const link = p.link || p.center_link;
+  const head = `<div class="avy-head"><div><b>Avalanche forecast · ${escHtml(fc?.forecast_zone?.[0]?.name || p.name)}</b>
+      <span class="muted small">${escHtml(p.center)}${fc?.published_time ? ` · issued ${new Date(fc.published_time).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}` : ""}${expired ? " · <b>expired</b>" : ""}</span></div>
+      <span class="avy-pill${p.danger_level === 5 ? " dark" : ""}" style="background:${avyFill(p.danger_level)}">${p.danger_level >= 1 ? `${p.danger_level} · ${avyWord(p.danger_level)}` : "No rating"}</span></div>`;
+  // Every avalanche center on avalanche.org keeps its observations at /observations/ on its own site
+  const obs = p.center_link ? `${p.center_link.replace(/\/+$/, "")}/observations/` : null;
+  const foot = `<p class="muted small avy-foot">${link ? `<a href="${escHtml(link)}" target="_blank" rel="noopener">Read the full forecast</a> · ` : ""}${
+    obs ? `<a href="${escHtml(obs)}" target="_blank" rel="noopener">Observations</a> (${escHtml(p.center)}) · ` : ""}A regional forecast for the zone, not an assessment of this slope.</p>`;
+  // Every problem the center lists, in its order
+  const ranked = [...(fc?.forecast_avalanche_problems || [])].sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99));
+  // The forecaster's bottom line, in their words
+  const bottom = avyText(fc?.bottom_line);
+  const bottomHtml = bottom ? `<div class="avy-bottom"><span class="avy-label">Bottom line</span><p>${escHtml(bottom)}</p></div>` : "";
+  // Beside the line's name: the highest danger in its elevation bands (the zone's overall danger
+  // where they aren't known), and PWL where a persistent slab problem covers any of its aspects in
+  // any of its bands
+  const tags = document.getElementById(`avy-tags-${l.id}`);
+  if (tags) {
+    const level = lineLevel ?? p.danger_level;
+    const where = lineLevel ? `${watch.bands.join(", ")} band${watch.bands.length > 1 ? "s" : ""}` : "zone";
+    tags.innerHTML = (level >= 1 ? `<span class="avy-pill${level === 5 ? " dark" : ""}" style="background:${avyFill(level)}"
+        title="Avalanche danger today, ${where}${expired ? " (forecast expired)" : ""}">${level} · ${avyWord(level)}${lineLevel ? "" : " · zone"}</span>` : "") +
+      (pwl ? `<span class="pwl-tag" title="A persistent slab problem covers ${aspectText}${watch.bands ? ` in the ${watch.bands.join(", ")} band${watch.bands.length > 1 ? "s" : ""}` : " (elevation band not known)"}">PWL</span>` : "");
+  }
+  if (!cur) {
+    box().innerHTML = head + `<p class="muted small">${p.danger_level >= 1 ? `${escHtml(p.center)} shares only the overall danger here, not danger by elevation or aspect.` : "No daily rating for this zone right now."}</p>` + bottomHtml + foot;
+    return;
+  }
+  const hits = problems.filter(pr => watch.covers(pr.location));
+  const bandText = watch.bands ? watch.bands.join(", ") : "";
+  const summary = !watch.aspects.length ? "This spot's aspect is unknown and no other aspects were picked, so no problem is matched to it."
+    : `${!lineLevel ? "Elevation band not known for this center, so whole aspects are outlined"
+      : watch.bands.length > 1 ? `Up to <b>${avyWord(lineLevel)}</b> across this line's elevations (${bandText} bands)`
+      : `<b>${avyWord(lineLevel)}</b> at this line's elevation (${bandText} band)`} · ${
+      hits.length ? `${aspectText} inside the ${hits.map(h => escHtml(h.name)).join(" and ")} problem${hits.length > 1 ? "s" : ""}`
+        : `${aspectText} outside today's listed problems`}.`;
+  const row = (label, k) => `<div class="band"><span class="lbl">${label}</span>
+    <span class="val"><i class="sw" style="background:${avyFill(cur[k])}"></i>${avyWord(cur[k])}</span>
+    <span class="val"><i class="sw" style="background:${avyFill(tom?.[k])}"></i>${avyWord(tom?.[k])}</span></div>`;
+  box().innerHTML = head + `<p class="small avy-here">${summary}</p>
+    <div class="avy-body">
+      <div class="avy-danger">${avyPyramid(day(cur), watch.bands)}<div class="bands">
+        <div class="band head"><span></span><span>Today</span><span>Tomorrow</span></div>
+        ${row("Upper", "upper")}${row("Middle", "middle")}${row("Lower", "lower")}</div></div>
+      <div class="avy-roses">${ranked.map(pr => `<div class="avy-rose-cell">${avyRose(pr.location || [], watch, 80)}
+        <b>${escHtml(pr.name)}</b><span class="muted">${escHtml(pr.likelihood ?? "")}${pr.size?.length ? ` · D${pr.size.join("–")}` : ""}</span></div>`).join("")
+        || '<p class="muted small">No avalanche problems listed.</p>'}</div>
+    </div>${bottomHtml}
+    ${ranked.length ? `<button type="button" class="fav-btn avy-expand" aria-expanded="false">Expand</button>
+    <div class="avy-problems" hidden>${ranked.map(pr => {
+      // Every problem the center lists, in its order, with its rose beside the forecaster's write-up
+      const text = avyText(pr.discussion);
+      return `<div class="avy-problem">${avyRose(pr.location || [], watch, 80)}<div class="avy-problem-text"><b>${escHtml(pr.name)}</b>
+        <span class="muted small">${escHtml(pr.likelihood ?? "")}${pr.size?.length ? ` · size D${pr.size.join("–D")}` : ""}${watch.covers(pr.location) ? ' · <strong class="on-line">on this line</strong>' : ""}</span>
+        <p class="avy-disc">${text ? escHtml(text) : '<span class="muted">No write-up for this problem.</span>'}</p></div></div>`;
+    }).join("")}</div>` : ""}` + foot;
+  // Expand shows each problem's write-up under the bottom line; Collapse hides them again
+  const expand = box().querySelector(".avy-expand");
+  if (expand) {
+    expand.onclick = e => {
+      e.stopPropagation(); // not a click on the card, which would open the line's page
+      const list = expand.nextElementSibling, open = list.hidden;
+      list.hidden = !open;
+      expand.textContent = open ? "Collapse" : "Expand";
+      expand.setAttribute("aria-expanded", open);
+    };
   }
 }
 
@@ -1667,19 +2853,26 @@ function showList(id, renaming = false) {
 }
 let listRenaming = false; // a new list opens with its name ready to type
 
-// One spot's forecast: the same three downloads as a map spot's window
-async function loadFavForecast(f) {
+// One spot's forecast: the same three downloads as a map spot's window. `urls` are the downloads,
+// for a page's refresh button. `history` is the past record's days and variables (see historyUrl).
+async function spotForecast(f, history = {}) {
   const loc = pointLoc(f.lat, f.lon, f.ft);
+  const histUrl = historyUrl(loc, history.days, history.vars);
+  const [[fc], md, hist] = await Promise.all([
+    getForecast([loc], true),
+    apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => [].concat(d)).catch(() => null), // GFS alone if it fails
+    apiJson(histUrl, { cache: "no-store" }).then(h => hourRows(h.hourly)).catch(() => []),
+  ]);
+  const rows = processForecast(fc), series = modelSeries(rows, 0, md);
+  return { rows, series, hist, ahead: averageSnow(rows, series).snow.reduce((a, v) => a + (v || 0), 0),
+    weekend: weekendOutlook(rows, series), urls: [modelsUrl([loc]), histUrl].map(u => new URL(u).href) };
+}
+
+async function loadFavForecast(f) {
   try {
-    const [[fc], md, hist] = await Promise.all([
-      getForecast([loc], true),
-      apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => [].concat(d)).catch(() => null), // GFS alone if it fails
-      apiJson(historyUrl(loc), { cache: "no-store" }).then(h => hourRows(h.hourly)).catch(() => []),
-    ]);
-    favUrls.push(...[modelsUrl([loc]), historyUrl(loc)].map(u => new URL(u).href));
-    const rows = processForecast(fc), series = modelSeries(rows, 0, md);
-    favData.set(f.id, { rows, series, hist, ahead: averageSnow(rows, series).snow.reduce((a, v) => a + (v || 0), 0),
-      weekend: weekendOutlook(rows, series) });
+    const d = await spotForecast(f);
+    favUrls.push(...d.urls);
+    favData.set(f.id, d);
   } catch (err) {
     console.warn(`Forecast unavailable for ${f.name}`, err);
     favData.set(f.id, { failed: true });
@@ -1829,8 +3022,9 @@ function updateList(change) {
   saveLists(lists);
 }
 
-// Swaps `el`'s contents for a text box holding `value`; Enter or clicking away saves, Escape doesn't
-function renameInPlace(el, value, save) {
+// Swaps `el`'s contents for a text box holding `value`; Enter or clicking away saves, Escape
+// doesn't and redraws the page with `cancel`
+function renameInPlace(el, value, save, cancel = drawFavorites) {
   el.innerHTML = '<input class="fav-name" type="text" maxlength="60" aria-label="Name">';
   const input = el.querySelector("input");
   input.value = value;
@@ -1841,7 +3035,7 @@ function renameInPlace(el, value, save) {
     if (finished) return;
     finished = true;
     if (keep && input.value.trim()) save(input.value.trim());
-    else drawFavorites();
+    else cancel();
   };
   input.addEventListener("keydown", e => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false); });
   input.addEventListener("blur", () => done(true));
@@ -1931,7 +3125,7 @@ const barTotals = (fmt = r1, min = 0.05) => ({
       // Datasets marked `isRain` (rain on the snow summary) are totalled apart from the rest and
       // get their own green label, one line below the main one
       const add = rain => chart.data.datasets.reduce((a, d, di) =>
-        a + (chart.isDatasetVisible(di) && !!d.isRain === rain ? d.data[i] || 0 : 0), 0);
+        a + (chart.isDatasetVisible(di) && !d.isLine && !!d.isRain === rain ? d.data[i] || 0 : 0), 0);
       const total = add(false), rain = add(true);
       const showTotal = total >= min, showRain = rain >= 0.01;
       if (!showTotal && !showRain) return;
@@ -1992,7 +3186,7 @@ const nightMoons = {
       g.restore();
     };
     g.save();
-    g.fillStyle = "rgba(14, 22, 33, 0.4)";
+    g.fillStyle = "rgba(16, 23, 30, 0.4)";
     for (const bar of chart.getDatasetMeta(di).data) {
       const top = Math.min(bar.y, bar.base), height = Math.abs(bar.base - bar.y);
       if (height < R * 2 + 1) continue; // too thin to hold even one row
@@ -2125,6 +3319,8 @@ const HISTORY_DAYS = 120;
 const SUMMARY_VISIBLE_BARS = 16; // today and the fifteen forecast days after it
 const SUMMARY_MIN_BAR_PX = 44;
 const SUMMARY_AXIS_PX = 50; // width given to the inches scale on the right of the chart
+const TEMP_AXIS_PX = 34;    // width of the temperature scale over the left edge, where a chart has one
+const CLOUD_LINE = "#c9d4e2", CLOUD_ALL_LINE = "#8b9bb0"; // the low and mid cloud and all cloud lines, where a chart has them
 let snowHistory = [];       // hourly rows for the last HISTORY_DAYS days, filled by loadHistory()
 const dailyScrolled = new Set(); // charts already moved to "now"; after that they stay where the viewer puts them
 // A chart whose card is hidden (another tab is open) cannot measure how wide to be or where today
@@ -2153,18 +3349,24 @@ const HISTORY_VARS = ["precipitation", "rain", "showers", "temperature_2m", "win
 // The model's own record of the last few months at the page's forecast point, from Open-Meteo's
 // archive of past forecasts. It is what the model estimated fell, not a measurement.
 async function loadHistory(loc) {
-  snowHistory = hourRows((await apiJson(track(["forecast"], historyUrl(loc)), { cache: "no-store" })).hourly);
+  // A ski line's page needs only its 14 days, with cloud for the past days' symbols and gusts and
+  // direction for the wind chart's past days
+  const url = LINE ? historyUrl(loc, SKI_PAST_DAYS + 1, [...HISTORY_VARS, "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "is_day",
+    "wind_gusts_10m", "wind_direction_10m"]) : historyUrl(loc);
+  snowHistory = hourRows((await apiJson(track(["forecast"], url), { cache: "no-store" })).hourly);
   renderSummary();
   renderWater();
   if (allRows.length) renderCharts(allRows.slice(0, activeHours ?? allRows.length)); // the drifting roses use the history
 }
-function historyUrl(loc) {
+// `days` back from today, asking for `vars` (Ski Lines asks for fewer days and adds cloud cover
+// for the past days' weather symbols)
+function historyUrl(loc, days = HISTORY_DAYS, vars = HISTORY_VARS) {
   const day = offset => { const d = new Date(Date.now() + offset * 86400000); return d.toISOString().slice(0, 10); };
   const p = new URLSearchParams({
     ...pointParams([loc]),
-    hourly: HISTORY_VARS.join(","),
+    hourly: vars.join(","),
     models: "ncep_gfs_seamless",
-    start_date: day(-HISTORY_DAYS),
+    start_date: day(-days),
     end_date: day(1), // a day past today so the viewer's timezone can't cut today short
     temperature_unit: "fahrenheit",
     wind_speed_unit: "mph",
@@ -2186,7 +3388,14 @@ function historyUrl(loc) {
 //   showRain               the storm's rain is written in green after its snow water (snow chart)
 //   fmt       number => text without the inch mark; min: the least a day needs to count or be labelled
 //   splitBelow optional: a lighter day than this between two snowier stretches splits a storm (stormRuns)
-//   dayIcon   optional: key => a weather symbol written under that day's date ("" for none)//   yTitle, tooltipLabel, plugins (extra chart plugins), grace (headroom above the bars, default "15%")
+//   dayIcon   optional: key => a weather symbol written under that day's date ("" for none)
+//   yTitle, tooltipLabel, plugins (extra chart plugins), grace (headroom above the bars, default "15%")
+//   pastDays  optional: how many days back the chart reaches (default HISTORY_DAYS)
+//   temps     optional: { high, low }, key => that day's high and low (°F), drawn as two lines on a
+//             scale of their own, which stays in view on the left as the chart scrolls (in
+//             #<id>-taxis, beside #<id>-scroll)
+//   cloud     optional: { all, lowMid }, key => that day's daytime cloud (%), all of it and low and
+//             mid cloud only, as two lines from the bottom of the chart (clear) to the top (overcast)
 // Storms in a list of day totals, as [from, to] positions. A storm is a run of back-to-back days
 // with at least `min` each; one drier day ends it. With `splitBelow`, a day under that amount with
 // a day of at least that much on both sides, inside the same run, is a lull between two storms: it
@@ -2211,11 +3420,41 @@ function stormRuns(values, min, splitBelow = null) {
   return runs;
 }
 
+// A chart's hover box drawn over the page instead of inside the chart, so a long one (the ski
+// lines' Snow Summary lists snow, high, low and two cloud lines) is never cut off by the chart's
+// edges or its scrolling box. It sits beside the hovered day, kept inside the window.
+function htmlTooltip({ chart, tooltip }) {
+  let el = document.getElementById("chart-tip");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "chart-tip";
+    el.className = "chart-tip";
+    el.setAttribute("role", "tooltip");
+    document.body.appendChild(el);
+    window.addEventListener("scroll", () => { el.style.opacity = 0; }, { passive: true }); // it would stay put while the chart moved
+  }
+  if (tooltip.opacity === 0) { el.style.opacity = 0; return; }
+  const swatch = i => {
+    const c = tooltip.labelColors[i] || {};
+    const fill = typeof c.backgroundColor === "string" ? c.backgroundColor : typeof c.borderColor === "string" ? c.borderColor : "#93a2b1";
+    return `<i style="background:${fill}"></i>`;
+  };
+  el.innerHTML = `<b>${(tooltip.title || []).map(escHtml).join("<br>")}</b>` +
+    tooltip.body.map((b, i) => `<div class="tip-row">${swatch(i)}<span>${b.lines.map(escHtml).join(" ")}</span></div>`).join("");
+  el.style.opacity = 1;
+  const box = chart.canvas.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight;
+  let x = box.left + tooltip.caretX + 14;
+  if (x + w > window.innerWidth - 8) x = box.left + tooltip.caretX - w - 14; // flip to the left near the right edge
+  const y = Math.min(Math.max(8, box.top + tooltip.caretY - h / 2), window.innerHeight - h - 8);
+  el.style.left = `${Math.max(8, x)}px`;
+  el.style.top = `${y}px`;
+}
+
 function dailyChart(o) {
   const sum = vals => vals.reduce((a, v) => a + (v || 0), 0);
   const all = [...o.days.keys()].sort();
-  // Every past day on record, then today and the fifteen days after it
-  const keys = all.slice(Math.max(0, all.indexOf(o.today) - HISTORY_DAYS), all.indexOf(o.today) + 16);
+  // Every past day on record (up to `pastDays`), then today and the fifteen days after it
+  const keys = all.slice(Math.max(0, all.indexOf(o.today) - (o.pastDays ?? HISTORY_DAYS)), all.indexOf(o.today) + 16);
   const dateOf = key => new Date(key + "T12:00");
 
   // The chart is as wide as it needs to be for `visible` bars to fill the card, and scrolls
@@ -2275,26 +3514,46 @@ function dailyChart(o) {
     refreshMeasuredTiles();
   }
 
+  // The day's high and low as two lines over the bars, on a scale of their own
+  const tempLine = (label, pick, color) => ({
+    type: "line", label, isLine: true, isTemp: true, yAxisID: "t", order: -1,
+    data: keys.map(k => pick(k) ?? null),
+    borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 2.5, tension: 0.3, spanGaps: true,
+  });
+  const temps = o.temps ? [tempLine("High", o.temps.high, TEMP_WARM), tempLine("Low", o.temps.low, TEMP_COLD)] : [];
+  // Daytime cloud on a 0-100% scale of its own: clear at the bottom, overcast at the top. All cloud
+  // is the fainter dotted line; low and mid cloud (what blocks the sun) the brighter dashed one.
+  const cloudLine = (label, pick, color, dash) => ({
+    type: "line", label, isLine: true, isCloud: true, yAxisID: "c", order: -1,
+    data: keys.map(k => pick(k) ?? null),
+    borderColor: color, backgroundColor: color, borderWidth: 1.5, borderDash: dash, pointRadius: 0, tension: 0.3, spanGaps: true,
+  });
+  const clouds = o.cloud ? [cloudLine("All cloud (daytime)", o.cloud.all, CLOUD_ALL_LINE, [1.5, 3]),
+    cloudLine("Low and mid cloud (daytime)", o.cloud.lowMid, CLOUD_LINE, [4, 3])] : [];
+
   makeChart(`chart-${o.id}`, {
     type: "bar",
     data: {
       // Day, date, and (snow summary) the day's weather symbol under the date
       labels: keys.map(k => [k === o.today ? "Today" : dateOf(k).toLocaleDateString([], { weekday: "short" }), md(k),
         ...(o.dayIcon?.(k) ? [o.dayIcon(k)] : [])]),
-      datasets: o.datasets(keys),
+      datasets: [...o.datasets(keys), ...temps, ...clouds],
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
-      layout: { padding: { top: PERIOD_BAND } }, // room for the storm totals above the bars
+      // Room for the storm totals above the bars, and for the temperature scale laid over the left edge
+      layout: { padding: { top: PERIOD_BAND, left: o.temps ? TEMP_AXIS_PX : 0 } },
       plugins: {
         legend: { display: false }, // the chart scrolls sideways, so its key sits under it in index.html
         tooltip: {
-          filter: item => item.parsed.y >= o.min,
+          enabled: false, external: htmlTooltip, // drawn over the page, see htmlTooltip
+          filter: item => item.dataset.isLine ? item.parsed.y != null : item.parsed.y >= o.min,
           callbacks: {
             title: items => (items.length ? dateOf(keys[items[0].dataIndex]).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" }) : ""),
-            label: o.tooltipLabel,
+            label: ctx => (ctx.dataset.isTemp ? `${ctx.dataset.label}: ${r0(ctx.parsed.y)}°F`
+              : ctx.dataset.isCloud ? `${ctx.dataset.label}: ${r0(ctx.parsed.y)}%` : o.tooltipLabel(ctx)),
           },
         },
       },
@@ -2304,10 +3563,21 @@ function dailyChart(o) {
         // On the right, so the scale is in view at the end of the chart the page opens on.
         y: { stacked: true, beginAtZero: true, grace: o.grace || "15%", position: "right", title: { display: true, text: o.yTitle },
           afterFit: scale => { scale.width = SUMMARY_AXIS_PX; } },
+        // Not drawn on the chart, which scrolls: its numbers are written beside it (see below)
+        ...(o.temps ? { t: { position: "left", display: false, grace: "12%", ticks: { maxTicksLimit: 6 } } } : {}),
+        ...(o.cloud ? { c: { display: false, min: 0, max: 100 } } : {}),
       },
     },
     plugins: [barTotals(o.fmt, o.min), ...(o.plugins || []), periodTotals(sections, o.fmt, scroller)],
   });
+
+  // The temperature scale, written in a strip over the chart's left edge that does not scroll
+  const tAxis = o.temps && document.getElementById(`${o.id}-taxis`);
+  if (tAxis) {
+    const t = charts[`chart-${o.id}`].scales.t;
+    tAxis.innerHTML = '<span class="temp-axis-title">°F</span>' +
+      t.ticks.map(tk => `<span class="temp-tick" style="top:${t.getPixelForValue(tk.value).toFixed(1)}px">${r0(tk.value)}°</span>`).join("");
+  }
 
   // Open with today as the first day in view, like every other chart; older days are a scroll to the left
   if (!dailyScrolled.has(o.id) && o.hasPast) {
@@ -2332,12 +3602,524 @@ function dailyChart(o) {
 // Day-by-day snow at the page's forecast point: the last HISTORY_DAYS days (the model's estimate
 // of what fell), today and the next fifteen (the model average), with storm totals above the bars.
 function renderSummary() {
-  summaryChart({ id: "summary", rows: allRows, history: snowHistory });
+  summaryChart(LINE
+    ? { id: "summary", rows: allRows, history: snowHistory, pastDays: SKI_PAST_DAYS, noRain: true, temps: true, cloud: true }
+    : { id: "summary", rows: allRows, history: snowHistory });
 }
+
+// A ski line's page (see LINE), laid out like its card on Ski Lines: one card with its name,
+// danger and slope, its Snow Summary (with the Ski Lines key and a temperature scale beside it),
+// its avalanche forecast, then the Daily Forecast and the wind chart, which is put in a box that
+// scrolls sideways since it reaches 14 days back. Everything else on the Forecast tab,
+// and the other tabs, are hidden (style.css, .line-page).
+function setupLinePage() {
+  const l = LINE;
+  document.body.classList.add("line-page");
+  const card = document.createElement("section");
+  card.className = "card";
+  card.innerHTML = `<div class="storm-head fav-head"><h3>${escHtml(l.name)}</h3><span class="ski-avy-tags" id="avy-tags-${l.id}"></span>
+      <span class="fav-tools"><a class="fav-btn" href="?#skimap">Ski Line Map</a></span></div>
+    <p class="muted small ski-terrain-line">${lineHeightText(l)} · ${l.lat.toFixed(4)}, ${l.lon.toFixed(4)}${l.route?.length ? ` · drawn line of ${l.route.length + 1} points` : ""}${l.points?.length ? ` · ${l.points.length} avy spot${l.points.length > 1 ? "s" : ""}` : ""}</p>
+    <div class="ski-line-chart"></div>
+    <div class="avy" id="avy-${l.id}"><p class="muted small">Loading the avalanche forecast…</p></div>`;
+  document.getElementById("status").after(card);
+  drawLineAvalanche(l).catch(err => console.warn("Avalanche forecast unavailable", err));
+
+  // The Snow Summary moves into the line's card, and its own card goes
+  const summary = document.getElementById("summary-scroll");
+  const summaryCard = summary.closest(".card");
+  const keyHtml = skiLineKey(); // copied from the Snow Summary's card before the chart leaves it
+  const wrap = document.createElement("div");
+  wrap.className = "temp-axis-wrap";
+  wrap.innerHTML = '<div id="summary-taxis" class="temp-axis" aria-hidden="true"></div>';
+  wrap.appendChild(summary);
+  const chart = card.querySelector(".ski-line-chart");
+  chart.append(wrap);
+  chart.insertAdjacentHTML("beforeend", keyHtml);
+  summaryCard.remove();
+
+  // The wind chart goes in a box that scrolls sideways
+  const windWrap = document.getElementById("chart-wind").parentElement;
+  const windScroll = document.createElement("div");
+  windScroll.id = "wind-scroll";
+  windScroll.className = "summary-scroll";
+  windScroll.tabIndex = 0;
+  windScroll.setAttribute("aria-label", "Wind chart, scrolls sideways");
+  windWrap.id = "wind-inner";
+  windWrap.before(windScroll);
+  windScroll.appendChild(windWrap);
+  windScroll.closest(".card").querySelector("h2").insertAdjacentHTML("beforeend",
+    ' <span class="muted small">(14 days back, scroll left · forecast to the end)</span>');
+
+  // Photos of the line, after the avalanche forecast
+  const photos = document.createElement("div");
+  photos.className = "line-section";
+  card.querySelector(".avy").after(photos);
+  drawLinePhotos(photos);
+  // Links about the line (blogs, trip reports…), after the photos
+  const links = document.createElement("div");
+  links.className = "line-section";
+  photos.after(links);
+  drawLineLinks(links);
+  // GPS tracks for the line (links, uploaded files, or drawn on a map), after the links
+  const tracks = document.createElement("div");
+  tracks.className = "line-section";
+  links.after(tracks);
+  drawLineTracks(tracks);
+
+  // One card rather than several: the Daily Forecast and the wind chart move into the line's card,
+  // each under its own heading, after the Snow Summary and the avalanche forecast
+  for (const from of [document.getElementById("daily-days").closest(".card"), windScroll.closest(".card")]) {
+    const part = document.createElement("div");
+    part.className = "line-section";
+    part.append(...from.childNodes);
+    card.append(part);
+    from.remove();
+  }
+  // Nothing else on the Forecast tab
+  [...document.getElementById("view-forecast").children].forEach(el => {
+    if (el !== card && el.id !== "status") el.classList.add("line-hidden");
+  });
+}
+// A ski line's own links, kept with the line (its `links`: [{ name, url }]): each saved one as a
+// link with its site beside it and × to remove it; then a name box and an address box with Add,
+// which after the first link sits behind "+ Add link"
+function drawLineLinks(holder) {
+  const saved = () => loadSkiLines().find(l => l.id === LINE.id);
+  const list = saved()?.links || [];
+  const site = url => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; } };
+  holder.innerHTML = `<h2>Links <span class="muted small">(blogs, trip reports, anything about this line)</span></h2>
+    ${list.length ? `<ul class="line-links">${list.map((k, i) => `<li><a href="${escHtml(k.url)}" target="_blank" rel="noopener">${escHtml(k.name)}</a>
+      <span class="muted small">${escHtml(site(k.url))}</span>
+      <button type="button" class="link-remove" data-i="${i}" title="Remove this link" aria-label="Remove ${escHtml(k.name)}">×</button></li>`).join("")}</ul>` : ""}
+    <form class="line-link-form"${list.length ? " hidden" : ""}>
+      <input class="fav-name" name="name" type="text" maxlength="80" placeholder="Name it" aria-label="Link name">
+      <input class="fav-name" name="url" type="text" maxlength="500" placeholder="https://…" aria-label="Web address">
+      <button type="submit" class="fav-btn">Add</button>
+    </form>
+    <p class="muted small line-link-note" hidden></p>
+    ${list.length ? '<button type="button" class="fav-btn line-link-more">+ Add link</button>' : ""}`;
+  const form = holder.querySelector("form"), note = holder.querySelector(".line-link-note");
+  const save = change => {
+    const lines = loadSkiLines(), line = lines.find(l => l.id === LINE.id);
+    if (!line) { note.hidden = false; note.textContent = "This line isn't saved in this browser any more."; return; }
+    line.links = change(line.links || []);
+    saveSkiLines(lines);
+    drawLineLinks(holder);
+  };
+  form.onsubmit = e => {
+    e.preventDefault();
+    let url = form.url.value.trim();
+    if (url && !/^[a-z]+:\/\//i.test(url)) url = `https://${url}`; // "example.com/post" works too
+    let ok = false;
+    try {
+      const u = new URL(url);
+      ok = ["http:", "https:"].includes(u.protocol) && !/\s/.test(url) && /\.[a-z]{2,}$/i.test(u.hostname); // a real site name, no spaces
+    } catch { /* not an address */ }
+    if (!ok) { note.hidden = false; note.textContent = "Enter a web address, like https://example.com/trip-report."; form.url.focus(); return; }
+    save(links => [...links, { name: form.name.value.trim() || site(url), url }]);
+  };
+  holder.querySelector(".line-link-more")?.addEventListener("click", e => {
+    form.hidden = false;
+    e.currentTarget.remove();
+    form.name.focus();
+  });
+  holder.querySelectorAll(".link-remove").forEach(btn => btn.addEventListener("click", () => {
+    const k = list[Number(btn.dataset.i)];
+    if (confirm(`Remove the link "${k.name}"?`)) save(links => links.filter((_, i) => i !== Number(btn.dataset.i)));
+  }));
+}
+
+// ---------- Photos on a ski line's page ----------
+// Pictures uploaded for a line, kept in this browser's IndexedDB (photos are too big for
+// localStorage): { id, lineId, blob, name, added }. Each is shrunk to PHOTO_MAX_PX on its longest
+// side as a JPEG before it is stored, which keeps a phone photo to a few hundred KB.
+const PHOTO_DB = "wasatch-line-photos", PHOTO_STORE = "photos", PHOTO_MAX_PX = 1600;
+let photoDbOpen = null;
+function photoDb() {
+  photoDbOpen ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open(PHOTO_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(PHOTO_STORE, { keyPath: "id" }).createIndex("line", "lineId");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => { photoDbOpen = null; reject(req.error); };
+  });
+  return photoDbOpen;
+}
+// One IndexedDB request on the photo store, as a promise
+async function photoStore(mode, act) {
+  const db = await photoDb();
+  return new Promise((resolve, reject) => {
+    const req = act(db.transaction(PHOTO_STORE, mode).objectStore(PHOTO_STORE));
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+const photosFor = async lineId => (await photoStore("readonly", s => s.index("line").getAll(lineId))).sort((a, b) => a.added - b.added);
+async function deletePhotosFor(lineId) {
+  for (const p of await photosFor(lineId)) await photoStore("readwrite", s => s.delete(p.id));
+}
+// A picture file as a JPEG no bigger than PHOTO_MAX_PX on its longest side
+async function shrinkPhoto(file) {
+  const img = await createImageBitmap(file);
+  const scale = Math.min(1, PHOTO_MAX_PX / Math.max(img.width, img.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  img.close();
+  return new Promise((resolve, reject) => canvas.toBlob(b => (b ? resolve(b) : reject(new Error("couldn't convert it"))), "image/jpeg", 0.85));
+}
+
+let photoUrls = []; // picture addresses made for the section, let go when it is redrawn
+async function drawLinePhotos(holder) {
+  photoUrls.forEach(u => URL.revokeObjectURL(u));
+  photoUrls = [];
+  let list = [];
+  try { list = await photosFor(LINE.id); } catch (err) { console.warn("Photos unavailable", err); }
+  const urls = list.map(p => URL.createObjectURL(p.blob));
+  photoUrls = urls;
+  holder.innerHTML = `<h2>Photos <span class="muted small">(saved in this browser)</span></h2>
+    ${list.length ? `<div class="photo-grid">${list.map((p, i) => `<figure class="photo">
+      <button type="button" class="photo-open" data-i="${i}" aria-label="Open ${escHtml(p.name)}"><img src="${urls[i]}" alt="${escHtml(p.name)}" loading="lazy"></button>
+      <button type="button" class="photo-remove" data-i="${i}" title="Remove this photo" aria-label="Remove ${escHtml(p.name)}">×</button>
+      <figcaption class="muted small">${new Date(p.added).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })}</figcaption></figure>`).join("")}</div>` : ""}
+    <label class="fav-btn track-upload">⇪ Add photos<input type="file" accept="image/*" multiple hidden></label>
+    <p class="muted small line-link-note" hidden></p>`;
+  const note = holder.querySelector(".line-link-note");
+  holder.querySelector('input[type="file"]').onchange = async e => {
+    const files = [...e.target.files];
+    note.hidden = false;
+    note.textContent = `Adding ${files.length} photo${files.length === 1 ? "" : "s"}…`;
+    const failed = [];
+    for (const file of files) {
+      try {
+        const blob = await shrinkPhoto(file);
+        await photoStore("readwrite", s => s.put({ id: newId(), lineId: LINE.id, blob, name: file.name, added: Date.now() }));
+      } catch (err) {
+        console.warn(`Photo not added: ${file.name}`, err);
+        failed.push(file.name);
+      }
+    }
+    await drawLinePhotos(holder);
+    if (failed.length) {
+      const n = holder.querySelector(".line-link-note");
+      n.hidden = false;
+      n.textContent = `Couldn't add ${failed.join(", ")}. Use a JPEG, PNG or WebP picture (an iPhone HEIC photo may need saving as JPEG first), or the browser's storage may be full.`;
+    }
+  };
+  holder.querySelectorAll(".photo-open").forEach(b => b.addEventListener("click", () => openPhotoViewer(list, urls, Number(b.dataset.i))));
+  holder.querySelectorAll(".photo-remove").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("Remove this photo?")) return;
+    await photoStore("readwrite", s => s.delete(list[Number(b.dataset.i)].id));
+    drawLinePhotos(holder);
+  }));
+}
+
+// A photo full size over the page, with arrows to the others; a click outside it, × or Escape closes it
+function openPhotoViewer(list, urls, at) {
+  const view = document.createElement("div");
+  view.className = "photo-viewer";
+  view.setAttribute("role", "dialog");
+  view.setAttribute("aria-label", "Photo");
+  view.innerHTML = `<img alt=""><button type="button" class="pv-close" aria-label="Close">×</button>
+    ${list.length > 1 ? '<button type="button" class="pv-prev" aria-label="Previous photo">‹</button><button type="button" class="pv-next" aria-label="Next photo">›</button>' : ""}
+    <p class="pv-count muted small"></p>`;
+  const show = i => {
+    at = (i + list.length) % list.length;
+    view.querySelector("img").src = urls[at];
+    view.querySelector("img").alt = list[at].name;
+    view.querySelector(".pv-count").textContent = list.length > 1 ? `${at + 1} of ${list.length}` : "";
+  };
+  const close = () => { view.remove(); document.removeEventListener("keydown", keys); };
+  const keys = e => {
+    if (e.key === "Escape") close();
+    if (e.key === "ArrowLeft" && list.length > 1) show(at - 1);
+    if (e.key === "ArrowRight" && list.length > 1) show(at + 1);
+  };
+  view.onclick = e => {
+    if (e.target.closest(".pv-prev")) show(at - 1);
+    else if (e.target.closest(".pv-next")) show(at + 1);
+    else if (e.target === view || e.target.closest(".pv-close")) close();
+  };
+  document.addEventListener("keydown", keys);
+  document.body.appendChild(view);
+  show(at);
+  view.querySelector(".pv-close").focus();
+}
+
+// ---------- GPS tracks on a ski line's page ----------
+// Kept with the line (its `tracks`: [{ id, name, kind, url?, coords? }]): "link" is a web address
+// (Strava, CalTopo, Gaia…), "file" is a track read from an uploaded GPX, KML or GeoJSON file, and
+// "drawn" is one clicked out on the section's map. Tracks with points are drawn on that map, each
+// in its own colour, with the line itself, and can be downloaded again as GPX. Points closer than
+// TRACK_STEP_M to the last one kept are dropped, so long tracks fit in the browser's storage.
+const TRACK_COLORS = ["#ff5c8a", "#6cc3ff", "#ffd166", "#5fd3a3", "#c792ea", "#ff9f43"];
+const TRACK_STEP_M = 10, TRACK_MAX_POINTS = 3000;
+const metresBetween = ([la1, lo1], [la2, lo2]) => {
+  const r = Math.PI / 180, a = Math.sin((la2 - la1) * r / 2) ** 2 + Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin((lo2 - lo1) * r / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(a));
+};
+const trackMiles = coords => coords.slice(1).reduce((sum, p, i) => sum + metresBetween(coords[i], p), 0) / 1609.34;
+// [lat, lon] points thinned to one every TRACK_STEP_M (fewer still if it would pass TRACK_MAX_POINTS), rounded to ~1 m
+function thinTrack(coords) {
+  let step = TRACK_STEP_M, kept;
+  do {
+    kept = [coords[0]];
+    for (const p of coords.slice(1)) if (metresBetween(kept[kept.length - 1], p) >= step) kept.push(p);
+    if (coords.length > 1 && kept[kept.length - 1] !== coords[coords.length - 1]) kept.push(coords[coords.length - 1]);
+    step *= 2;
+  } while (kept.length > TRACK_MAX_POINTS);
+  return kept.map(([la, lo]) => [Number(la.toFixed(5)), Number(lo.toFixed(5))]);
+}
+// The points of a GPX, KML or GeoJSON file, as [lat, lon], with the file's own name for the track if it has one
+function readTrackFile(text, fileName) {
+  const coords = [];
+  let name = "";
+  if (/^\s*[{[]/.test(text)) { // GeoJSON
+    const add = g => {
+      if (!g) return;
+      if (g.type === "LineString") g.coordinates.forEach(([lo, la]) => coords.push([la, lo]));
+      else if (g.type === "MultiLineString") g.coordinates.flat().forEach(([lo, la]) => coords.push([la, lo]));
+      else if (g.type === "GeometryCollection") g.geometries.forEach(add);
+    };
+    const j = JSON.parse(text);
+    (j.type === "FeatureCollection" ? j.features : [j.type === "Feature" ? j : { geometry: j }]).forEach(f => {
+      add(f.geometry);
+      name ||= f.properties?.name ?? "";
+    });
+  } else {
+    const xml = new DOMParser().parseFromString(text, "application/xml");
+    if (xml.querySelector("parsererror")) throw new Error("not a GPX or KML file");
+    name = xml.querySelector("trk > name, metadata > name, Document > name, Placemark > name")?.textContent.trim() ?? "";
+    const pts = [...xml.querySelectorAll("trkpt")].length ? xml.querySelectorAll("trkpt") : xml.querySelectorAll("rtept");
+    pts.forEach(p => coords.push([parseFloat(p.getAttribute("lat")), parseFloat(p.getAttribute("lon"))]));
+    if (!coords.length) { // KML: "lon,lat[,alt]" tuples in <coordinates>, and Google's <gx:coord> "lon lat alt"
+      xml.querySelectorAll("LineString > coordinates").forEach(c => c.textContent.trim().split(/\s+/).forEach(t => {
+        const [lo, la] = t.split(",").map(Number);
+        coords.push([la, lo]);
+      }));
+      [...xml.getElementsByTagName("gx:coord")].forEach(c => { const [lo, la] = c.textContent.trim().split(/\s+/).map(Number); coords.push([la, lo]); });
+    }
+  }
+  const ok = coords.filter(([la, lo]) => Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180);
+  if (ok.length < 2) throw new Error("no track found in it");
+  return { coords: ok, name: name || fileName.replace(/\.[^.]+$/, "") };
+}
+// Points spaced evenly along a track, about every `stepM` metres (at most `max`), so the ground
+// between a drawn track's clicks is counted too
+function sampleTrack(coords, stepM = 40, max = 300) {
+  const cum = [0];
+  for (let i = 1; i < coords.length; i++) cum.push(cum[i - 1] + metresBetween(coords[i - 1], coords[i]));
+  const total = cum[cum.length - 1], n = Math.min(max, Math.max(2, Math.ceil(total / stepM) + 1));
+  const out = [];
+  for (let k = 0, j = 1; k < n; k++) {
+    const d = (total * k) / (n - 1);
+    while (j < coords.length - 1 && cum[j] < d) j++;
+    const span = cum[j] - cum[j - 1] || 1, t = Math.min(1, Math.max(0, (d - cum[j - 1]) / span));
+    out.push([coords[j - 1][0] + (coords[j][0] - coords[j - 1][0]) * t, coords[j - 1][1] + (coords[j][1] - coords[j - 1][1]) * t]);
+  }
+  return out;
+}
+// A track's climbing and descending in feet, from Open-Meteo's elevation data (about 90 m detail)
+// at points along it, 100 to a request. Rises and drops under 2 m are left out as noise.
+async function trackVert(coords) {
+  const pts = sampleTrack(coords), elev = [];
+  for (let i = 0; i < pts.length; i += 100) {
+    const part = pts.slice(i, i + 100);
+    const j = await apiJson(`https://api.open-meteo.com/v1/elevation?latitude=${part.map(p => p[0].toFixed(5)).join(",")}&longitude=${part.map(p => p[1].toFixed(5)).join(",")}`);
+    elev.push(...j.elevation);
+  }
+  let gain = 0, loss = 0, ref = elev[0];
+  for (const e of elev.slice(1)) {
+    if (e - ref >= 2) { gain += e - ref; ref = e; } else if (ref - e >= 2) { loss += ref - e; ref = e; }
+  }
+  return { gain: Math.round(gain * 3.28084), loss: Math.round(loss * 3.28084) };
+}
+const vertTried = new Set(); // tracks whose vertical has been asked for on this visit
+
+// A track as a GPX file to save
+function downloadGpx(track) {
+  const esc = s => String(s).replace(/[<&>"]/g, c => ({ "<": "&lt;", "&": "&amp;", ">": "&gt;", '"': "&quot;" })[c]);
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Wasatch Backcountry Ski Weather Forecast" xmlns="http://www.topografix.com/GPX/1/1">\n` +
+    `<trk><name>${esc(track.name)}</name><trkseg>\n${track.coords.map(([la, lo]) => `<trkpt lat="${la}" lon="${lo}"/>`).join("\n")}\n</trkseg></trk>\n</gpx>\n`;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
+  a.download = `${track.name.replace(/[^\w\- ]+/g, "").trim() || "track"}.gpx`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+let trackMap = null, trackLayer = null;
+function drawLineTracks(holder) {
+  const saved = () => loadSkiLines().find(l => l.id === LINE.id);
+  const list = saved()?.tracks || [];
+  const withPoints = list.filter(t => t.coords?.length > 1);
+  const colorOf = t => TRACK_COLORS[list.indexOf(t) % TRACK_COLORS.length];
+  const site = url => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; } };
+  holder.innerHTML = `<h2>GPS Tracks <span class="muted small">(links, GPX / KML / GeoJSON files, or drawn on the map)</span></h2>
+    ${list.length ? `<ul class="line-links line-tracks">${list.map((t, i) => `<li data-track="${t.id}">
+      <i class="track-swatch" style="background:${t.coords ? colorOf(t) : "transparent"}"></i>
+      ${t.kind === "link" ? `<a href="${escHtml(t.url)}" target="_blank" rel="noopener">${escHtml(t.name)}</a>` : `<b>${escHtml(t.name)}</b>`}
+      <span class="muted small">${t.kind === "link" ? escHtml(site(t.url)) : `${t.kind === "drawn" ? "drawn" : "file"} · ${r1(trackMiles(t.coords))} mi · ${
+        t.gain != null ? `<span class="track-vert">↑ ${t.gain.toLocaleString()} ft · ↓ ${t.loss.toLocaleString()} ft</span>` : "working out vert…"}`}</span>
+      ${t.coords ? `<button type="button" class="link-remove" data-act="zoom" data-i="${i}" title="Show it on the map">⌖</button>
+        <button type="button" class="fav-btn track-download" data-act="gpx" data-i="${i}" title="Download ${escHtml(t.name)} as a GPX file">⬇ Download</button>` : ""}
+      <button type="button" class="link-remove" data-act="remove" data-i="${i}" title="Remove this track" aria-label="Remove ${escHtml(t.name)}">×</button></li>`).join("")}</ul>` : ""}
+    <div class="track-map" aria-label="Map of this line's GPS tracks"></div>
+    <div class="track-tools">
+      <button type="button" class="fav-btn" data-act="draw">✎ Draw a track</button>
+      <label class="fav-btn track-upload">⇪ Upload a file<input type="file" accept=".gpx,.kml,.geojson,.json,application/gpx+xml,application/vnd.google-earth.kml+xml,application/geo+json" hidden></label>
+      <button type="button" class="fav-btn" data-act="link">+ Add a link</button>
+    </div>
+    <div class="track-draw" hidden>
+      <span class="muted small track-draw-note">Click along the route on the map above.</span>
+      <input class="fav-name" type="text" maxlength="80" placeholder="Name the track" aria-label="Track name">
+      <button type="button" class="fav-btn" data-act="undo">Undo</button>
+      <button type="button" class="fav-btn" data-act="save">Save track</button>
+      <button type="button" class="fav-btn" data-act="cancel">Cancel</button>
+    </div>
+    <form class="line-link-form" hidden>
+      <input class="fav-name" name="name" type="text" maxlength="80" placeholder="Name it" aria-label="Track name">
+      <input class="fav-name" name="url" type="text" maxlength="500" placeholder="https://… (Strava, CalTopo, Gaia…)" aria-label="Track web address">
+      <button type="submit" class="fav-btn">Add</button>
+    </form>
+    <p class="muted small line-link-note" hidden></p>`;
+  const note = holder.querySelector(".line-link-note");
+  const say = text => { note.hidden = !text; note.textContent = text || ""; };
+  const save = change => {
+    const lines = loadSkiLines(), line = lines.find(l => l.id === LINE.id);
+    if (!line) { say("This line isn't saved in this browser any more."); return; }
+    line.tracks = change(line.tracks || []);
+    try { saveSkiLines(lines); } catch { say("The browser's storage is full, so that track couldn't be saved."); return; }
+    drawLineTracks(holder);
+  };
+
+  // The map: the line itself (its drawn line, or its main point) faint, and every track with points
+  const mapEl = holder.querySelector(".track-map");
+  trackMap?.remove();
+  trackMap = L.map(mapEl, { scrollWheelZoom: false });
+  L.tileLayer("https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}", {
+    maxNativeZoom: 16, maxZoom: 17, attribution: 'Topo: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>',
+  }).addTo(trackMap);
+  trackLayer = L.layerGroup().addTo(trackMap);
+  const linePath = skiPath(LINE);
+  if (linePath.length > 1) L.polyline(linePath, { color: "#e4ebf1", weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(trackLayer);
+  L.circleMarker([LINE.lat, LINE.lon], { radius: 6, color: "#fff", weight: 2, fillColor: "#93a2b1", fillOpacity: 1, interactive: false }).addTo(trackLayer);
+  withPoints.forEach(t => L.polyline(t.coords, { color: colorOf(t), weight: 3, opacity: 0.95 }).bindTooltip(escHtml(t.name)).addTo(trackLayer));
+  const fitAll = () => {
+    const all = [...linePath, ...withPoints.flatMap(t => t.coords)];
+    trackMap.fitBounds(L.latLngBounds(all).pad(0.15), { maxZoom: 16 });
+  };
+  fitAll();
+
+  // Drawing: each click adds a point, joined to the last
+  const drawRow = holder.querySelector(".track-draw");
+  let drawing = null; // the points so far, while drawing
+  const sketch = L.polyline([], { color: "#ff5c8a", weight: 3, dashArray: "1 0" });
+  const sketchNote = () => {
+    holder.querySelector(".track-draw-note").textContent = drawing.length
+      ? `${drawing.length} point${drawing.length === 1 ? "" : "s"} · ${r1(trackMiles(drawing))} mi` : "Click along the route on the map above.";
+  };
+  trackMap.on("click", e => {
+    if (!drawing) return;
+    drawing.push([Number(e.latlng.lat.toFixed(5)), Number(e.latlng.lng.toFixed(5))]);
+    sketch.setLatLngs(drawing);
+    sketchNote();
+  });
+  const stopDrawing = () => { drawing = null; sketch.remove(); drawRow.hidden = true; mapEl.classList.remove("drawing"); };
+
+  holder.querySelector(".track-tools").onclick = e => {
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    say("");
+    if (act === "draw") {
+      drawing = [];
+      sketch.setLatLngs([]).addTo(trackMap);
+      drawRow.hidden = false;
+      mapEl.classList.add("drawing");
+      sketchNote();
+      mapEl.scrollIntoView({ block: "nearest" });
+    }
+    if (act === "link") { const f = holder.querySelector("form"); f.hidden = false; f.name.focus(); }
+  };
+  drawRow.onclick = e => {
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (act === "undo" && drawing?.length) { drawing.pop(); sketch.setLatLngs(drawing); sketchNote(); }
+    if (act === "cancel") stopDrawing();
+    if (act === "save") {
+      if (!drawing || drawing.length < 2) { say("Click at least two points on the map first."); return; }
+      const name = drawRow.querySelector("input").value.trim() || `Drawn track ${list.filter(t => t.kind === "drawn").length + 1}`;
+      const coords = drawing;
+      stopDrawing();
+      save(tracks => [...tracks, { id: newId(), name, kind: "drawn", coords }]);
+    }
+  };
+
+  // Uploading: the file is read here, in the browser, and only its points are kept
+  holder.querySelector('input[type="file"]').onchange = async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const { coords, name } = readTrackFile(await file.text(), file.name);
+      save(tracks => [...tracks, { id: newId(), name, kind: "file", coords: thinTrack(coords) }]);
+    } catch (err) {
+      say(`Couldn't read ${file.name}: ${err.message}. Use a GPX, KML or GeoJSON file with a track or route in it.`);
+    }
+  };
+
+  // A link to a track somewhere else
+  const form = holder.querySelector("form");
+  form.onsubmit = e => {
+    e.preventDefault();
+    let url = form.url.value.trim();
+    if (url && !/^[a-z]+:\/\//i.test(url)) url = `https://${url}`;
+    let ok = false;
+    try {
+      const u = new URL(url);
+      ok = ["http:", "https:"].includes(u.protocol) && !/\s/.test(url) && /\.[a-z]{2,}$/i.test(u.hostname);
+    } catch { /* not an address */ }
+    if (!ok) { say("Enter a web address, like https://www.strava.com/activities/…"); form.url.focus(); return; }
+    save(tracks => [...tracks, { id: newId(), name: form.name.value.trim() || site(url), kind: "link", url }]);
+  };
+
+  // Vertical gain and loss for tracks that don't have it yet, one at a time. Each is saved with its
+  // track and written into its row as it comes, without redrawing the section (which would stop a
+  // track being drawn).
+  const missing = withPoints.filter(t => t.gain == null && !vertTried.has(t.id));
+  missing.forEach(t => vertTried.add(t.id));
+  (async () => {
+    for (const t of missing) {
+      const row = () => holder.querySelector(`li[data-track="${t.id}"] .muted.small`);
+      try {
+        const vert = await trackVert(t.coords);
+        const lines = loadSkiLines(), track = lines.find(l => l.id === LINE.id)?.tracks?.find(x => x.id === t.id);
+        if (track) { Object.assign(track, vert); saveSkiLines(lines); }
+        Object.assign(t, vert);
+        if (row()) row().innerHTML = row().innerHTML.replace("working out vert…",
+          `<span class="track-vert">↑ ${vert.gain.toLocaleString()} ft · ↓ ${vert.loss.toLocaleString()} ft</span>`);
+      } catch (err) {
+        console.warn(`Vertical unavailable for ${t.name}`, err);
+        if (row()) row().innerHTML = row().innerHTML.replace("working out vert…", "vert unavailable");
+      }
+    }
+  })();
+
+  holder.querySelectorAll(".line-tracks [data-act]").forEach(btn => btn.addEventListener("click", () => {
+    const t = list[Number(btn.dataset.i)];
+    if (btn.dataset.act === "zoom") trackMap.fitBounds(L.latLngBounds(t.coords).pad(0.1), { maxZoom: 16 });
+    if (btn.dataset.act === "gpx") downloadGpx(t);
+    if (btn.dataset.act === "remove" && confirm(`Remove the track "${t.name}"?`)) save(tracks => tracks.filter(x => x.id !== t.id));
+  }));
+}
+
 // The same chart for any resort: `rows` is its GFS forecast from the current hour, `history` the
 // model's record, `series` its models (modelSeries); `id` names the chart's elements, as in dailyChart.
 // `avg` ({ snow, swe }, one value per row), when given, replaces the usual average of the models.
-function summaryChart({ id, rows, history, series, avg: given }) {
+// Ski Lines also passes `pastDays` (how far back it reaches), `noRain` (no rain bars or labels) and
+// `temps` (each day's high and low temperature drawn as lines) and `cloud` (each day's daytime
+// cloud as two lines: all of it, and low and mid cloud only). Past days get a weather symbol, and
+// cloud points, when `history` includes cloud cover and its layers.
+function summaryChart({ id, rows, history, series, avg: given, pastDays, noRain = false, temps = false, cloud = false }) {
   if (!rows.length) return;
   const past = history.filter(r => r.time < rows[0].time); // everything before the current hour
   const avg = given ?? averageSnow(rows, series ?? modelSeries(rows));
@@ -2348,10 +4130,29 @@ function summaryChart({ id, rows, history, series, avg: given }) {
   const days = new Map();
   const bucket = t => {
     const key = t.slice(0, 10);
-    if (!days.has(key)) days.set(key, { fallen: 0, fallenSwe: 0, fallenRain: 0, rain: 0, day: 0, night: 0, daySwe: 0, nightSwe: 0 });
+    if (!days.has(key)) days.set(key, { fallen: 0, fallenSwe: 0, fallenRain: 0, rain: 0, day: 0, night: 0, daySwe: 0, nightSwe: 0, hi: null, lo: null });
     return days.get(key);
   };
-  past.forEach(r => { const b = bucket(r.time); b.fallen += r.snow || 0; b.fallenSwe += r.swe || 0; b.fallenRain += r.rain || 0; });
+  const tempInto = (b, temp) => {
+    if (temp == null) return;
+    b.hi = b.hi == null ? temp : Math.max(b.hi, temp);
+    b.lo = b.lo == null ? temp : Math.min(b.lo, temp);
+  };
+  // Daylight low and mid cloud together, leaving out thin high cloud that lets the sun through.
+  // The two layers are taken to overlap at random: 1 - (1 - low)(1 - mid).
+  const lowMidInto = (b, r) => {
+    if (r.isDay === 0 || r.isDay == null || r.cloudLow == null || r.cloudMid == null) return;
+    b.lmSum = (b.lmSum || 0) + 100 * (1 - (1 - r.cloudLow / 100) * (1 - r.cloudMid / 100));
+    b.lmHours = (b.lmHours || 0) + 1;
+  };
+  past.forEach(r => {
+    const b = bucket(r.time);
+    b.fallen += r.snow || 0; b.fallenSwe += r.swe || 0; b.fallenRain += r.rain || 0;
+    tempInto(b, r.temp);
+    lowMidInto(b, r);
+    // Daylight cloud cover in the record, for a past day's weather symbol (when it was asked for)
+    if (r.isDay && r.cloud != null) { b.cloudSum = (b.cloudSum || 0) + r.cloud; b.cloudHours = (b.cloudHours || 0) + 1; }
+  });
   // Cloud cover as in the daily forecast: the models' average, the GFS alone until they load
   const drawn = (avg.series ?? []).filter(s => !s.snowOnly);
   const cloudAvg = drawn.length > 1 ? averageAcross(drawn, "cloud") : [];
@@ -2360,6 +4161,8 @@ function summaryChart({ id, rows, history, series, avg: given }) {
     b[part] += ahead[i];
     b[part + "Swe"] += aheadSwe[i]; // snow water, so each part's snow-to-water ratio can be worked out
     b.rain += (given?.rain ? given.rain[i] : r.rain) || 0; // the GFS rain, as on the SWE chart, unless `avg` has its own
+    tempInto(b, r.temp);
+    lowMidInto(b, r); // the GFS layers
     // Daylight cloud cover, for the day's weather symbol (dayWeather), as in the daily forecast
     const cloud = cloudAvg[i] ?? r.cloud;
     if (r.isDay !== 0 && cloud != null) { b.cloudSum = (b.cloudSum || 0) + cloud; b.cloudHours = (b.cloudHours || 0) + 1; }
@@ -2376,24 +4179,29 @@ function summaryChart({ id, rows, history, series, avg: given }) {
     days,
     today: rows[0].time.slice(0, 10),
     hasPast: past.length > 0,
+    pastDays,
     fallen: d => d.fallen,
     toCome: d => d.day + d.night,
     fallenSwe: d => d.fallenSwe,
     toComeSwe: d => d.daySwe + d.nightSwe,
-    fallenRain: d => d.fallenRain,
-    toComeRain: d => d.rain,
-    showRain: true,
+    ...(noRain ? {} : { fallenRain: d => d.fallenRain, toComeRain: d => d.rain, showRain: true }),
+    temps: temps ? { high: k => days.get(k).hi, low: k => days.get(k).lo } : null,
+    cloud: cloud ? {
+      all: k => { const d = days.get(k); return d.cloudHours ? d.cloudSum / d.cloudHours : null; }, // as for the weather symbol
+      lowMid: k => { const d = days.get(k); return d.lmHours ? d.lmSum / d.lmHours : null; },
+    } : null,
     fmt: r1,
     min: 0.05, // any day that shows 0.1" or more
     splitBelow: SNOW_LULL_IN, // a light day between two snowier stretches splits them into two storms
-    // The daily forecast's weather symbol under each forecast day's date (none for past days)
+    // The daily forecast's weather symbol under each day's date; past days have one only when the
+    // record includes cloud cover (Ski Lines asks for it)
     dayIcon: k => {
       const d = days.get(k);
       if (!d.cloudHours && !(d.day + d.night > 0)) return "";
       return dayWeather(d.fallen + d.day + d.night, d.fallenRain + d.rain, d.cloudHours ? d.cloudSum / d.cloudHours : null)[0];
     },
-    yTitle: "inches of snow/rain",
-    grace: "30%", // room for a rain label above the snow label
+    yTitle: noRain ? "inches of snow" : "inches of snow/rain",
+    grace: noRain ? "15%" : "30%", // room for a rain label above the snow label
     datasets: keys => [
       { label: "Already fallen (model estimate)", data: keys.map(k => days.get(k).fallen), backgroundColor: "#8b9bb0" },
       // Forecast bars are coloured by snow-to-water ratio, the same scale as the snow ratio chart.
@@ -2402,12 +4210,14 @@ function summaryChart({ id, rows, history, series, avg: given }) {
         backgroundColor: keys.map(k => ratioColor(ratioOf(k, "day"))) },
       { label: "Forecast, night", data: keys.map(k => days.get(k).night), ratio: keys.map(k => ratioOf(k, "night")),
         backgroundColor: keys.map(k => ratioColor(ratioOf(k, "night"))), isNight: true,
-        borderColor: "#16212f", borderWidth: { top: 0, right: 0, bottom: 1, left: 0 }, borderSkipped: false },
+        borderColor: "#18222c", borderWidth: { top: 0, right: 0, bottom: 1, left: 0 }, borderSkipped: false },
       // Rain, in inches of water, stacked on top of the snow in the SWE chart's rain colours.
       // `isRain` keeps it out of the day's snow total (see barTotals).
-      { label: "Rain, already fallen (model estimate)", data: keys.map(k => days.get(k).fallenRain),
-        backgroundColor: WATER_COLORS.rainPast, isRain: true },
-      { label: "Rain, forecast", data: keys.map(k => days.get(k).rain), backgroundColor: WATER_COLORS.rain, isRain: true },
+      ...(noRain ? [] : [
+        { label: "Rain, already fallen (model estimate)", data: keys.map(k => days.get(k).fallenRain),
+          backgroundColor: WATER_COLORS.rainPast, isRain: true },
+        { label: "Rain, forecast", data: keys.map(k => days.get(k).rain), backgroundColor: WATER_COLORS.rain, isRain: true },
+      ]),
     ],
     tooltipLabel: ctx => {
       if (ctx.dataset.isRain) return `${ctx.dataset.label}: ${r2(ctx.parsed.y)}" of water`;
@@ -2517,7 +4327,7 @@ const valueLabels = (fmt, min) => ({
 // the forecast takes over. It goes last in a chart's plugin list so it covers the value labels.
 // `above` is how far over the top of the plot the panel reaches: 30 px on the hourly chart,
 // whose labels sit above its bars, and 0 on charts that have a legend there instead.
-const pastShade = (count, above = 30) => ({
+const pastShade = (count, above = 30, label = "EARLIER TODAY") => ({
   id: "pastShade",
   afterDatasetsDraw(chart) {
     const { ctx: g, chartArea: area, scales: { x } } = chart;
@@ -2539,7 +4349,7 @@ const pastShade = (count, above = 30) => ({
     g.textBaseline = "top";
     g.fillStyle = "#e6edf5";
     if (count < total) { g.textAlign = "left"; g.fillText("NOW", edge + 4, top + 2); }
-    if (edge - area.left > 90) { g.textAlign = "right"; g.fillStyle = "#8b9bb0"; g.fillText("EARLIER TODAY", edge - 5, top + 1); }
+    if (edge - area.left > 90) { g.textAlign = "right"; g.fillStyle = "#8b9bb0"; g.fillText(label, edge - 5, top + 1); }
     g.restore();
   },
 });
@@ -2811,7 +4621,8 @@ const HOURLY_SOURCES = {
 };
 // Writes `text` as the small line at the bottom right of the card that holds the chart
 function setSource(canvasId, text) {
-  const card = document.getElementById(canvasId)?.closest(".card");
+  // A chart's own part of a ski line's combined card counts as its card (see setupLinePage)
+  const card = document.getElementById(canvasId)?.closest(".line-section, .card");
   if (!card) return;
   let line = card.querySelector(":scope > .source");
   if (!line) {
@@ -2824,8 +4635,8 @@ function setSource(canvasId, text) {
 Object.entries(CHART_SOURCES).forEach(([id, text]) => setSource(id, text));
 
 // ---------- Charts ----------
-Chart.defaults.color = "#8b9bb0";
-Chart.defaults.borderColor = "rgba(139,155,176,0.15)";
+Chart.defaults.color = "#93a2b1"; // --muted in style.css
+Chart.defaults.borderColor = "rgba(147,162,177,0.15)";
 Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
 
 // On a touch screen there is no "mouse out", so a tapped point's info box would stay up for good.
@@ -3060,7 +4871,7 @@ function makeWindRose(id, rows, unit = "hours") {
     label: s.label,
     data: bins[b].map((v, i) => (running[i] += v)),
     own: bins[b], // this band's own share, for the tooltip
-    backgroundColor: s.color, borderColor: "#16212f", borderWidth: 1, order: b,
+    backgroundColor: s.color, borderColor: "#18222c", borderWidth: 1, order: b,
   }));
   const pct = v => `${+v.toFixed(1)}%`;
   makeChart(id, {
@@ -3096,7 +4907,7 @@ function makeLoadingRose(id, rows, drift) {
       datasets: [{
         data: sectors.map(s => s.score),
         backgroundColor: sectors.map(s => loadingLevel(s.score).color),
-        borderColor: "#16212f", borderWidth: 1,
+        borderColor: "#18222c", borderWidth: 1,
       }],
     },
     // The scale is the index itself, so the rings carry plain numbers with no unit
@@ -3170,7 +4981,7 @@ const plateauLabels = {
     g.textAlign = "center";
     g.textBaseline = "middle";
     g.lineWidth = 3;
-    g.strokeStyle = "#16212f"; // card background, so the text stays readable over other lines
+    g.strokeStyle = "#18222c"; // card background, so the text stays readable over other lines
 
     // 1. Collect every label with the point on its line it belongs to
     const wanted = [];
@@ -3394,6 +5205,17 @@ function renderCharts(ahead) {
     plugins: shade,
   });
 
+  // On a ski line's page the wind chart starts 14 days back: the model's record of those days (wind,
+  // gusts and direction), then today and the forecast, in a box that scrolls sideways and opens on today
+  const pastWind = LINE ? snowHistory.filter(r => r.time < rows[0].time).slice(-SKI_PAST_DAYS * 24) : [];
+  const wrows = [...pastWind, ...rows];
+  const windShade = LINE ? [pastShade(pastWind.length + gone, 0, gone ? "PAST (MODEL RECORD)" : "PAST 14 DAYS (MODEL RECORD)")] : shade;
+  const windScroll = document.getElementById("wind-scroll");
+  if (windScroll?.clientWidth) {
+    const perDay = (windScroll.clientWidth - SUMMARY_AXIS_PX) / SUMMARY_VISIBLE_BARS;
+    document.getElementById("wind-inner").style.width = `${Math.max(windScroll.clientWidth, (perDay * wrows.length) / 24 + SUMMARY_AXIS_PX)}px`;
+  }
+
   // The direction the wind comes from is written above the gust line as compass letters, at
   // regular intervals that widen until the letters have room (about every 12 hours on 16 days)
   const every = ahead.length <= 24 ? 2 : ahead.length <= 72 ? 3 : 6; // the closest spacing, in hours
@@ -3401,7 +5223,7 @@ function renderCharts(ahead) {
     id: "directionLetters",
     afterDatasetsDraw(chart) {
       const { ctx: g, chartArea: area, scales: { x, y } } = chart;
-      const pxPerHour = (area.right - area.left) / Math.max(1, rows.length - 1);
+      const pxPerHour = (area.right - area.left) / Math.max(1, wrows.length - 1);
       let step = every;
       while (step * pxPerHour < 28) step *= 2;
       g.save();
@@ -3409,9 +5231,9 @@ function renderCharts(ahead) {
       g.textAlign = "center";
       g.textBaseline = "bottom";
       g.lineWidth = 3;
-      g.strokeStyle = "#16212f"; // card background, so the letters stay readable over the lines
+      g.strokeStyle = "#18222c"; // card background, so the letters stay readable over the lines
       g.fillStyle = "#e6edf5";
-      rows.forEach((r, i) => {
+      wrows.forEach((r, i) => {
         if (i % step !== 0 || r.dir == null) return;
         const px = x.getPixelForValue(i);
         if (px < area.left + 10 || px > area.right - 10) return; // would be cut off at the edge
@@ -3425,24 +5247,30 @@ function renderCharts(ahead) {
   makeChart("chart-wind", {
     type: "line",
     data: {
-      labels,
+      labels: wrows.map(r => r.time),
       datasets: [
-        { label: "Wind", data: rows.map(r => r.wind), borderColor: "#6cc3ff", backgroundColor: "rgba(108,195,255,0.15)",
+        { label: "Wind", data: wrows.map(r => r.wind), borderColor: "#6cc3ff", backgroundColor: "rgba(108,195,255,0.15)",
           fill: true, borderWidth: 2, pointRadius: 0 },
-        { label: "Gusts", data: rows.map(r => r.gust), borderColor: "#ff6b8b", borderWidth: 1.2, pointRadius: 0 },
+        { label: "Gusts", data: wrows.map(r => r.gust), borderColor: "#ff6b8b", borderWidth: 1.2, pointRadius: 0 },
       ],
     },
     options: (() => {
       const o = alignDays(baseOptions({ y: onRight({ beginAtZero: true, grace: "10%", title: { display: true, text: "mph" } }) }));
       o.plugins.tooltip.callbacks.label = ctx => `${ctx.dataset.label}: ${r0(ctx.parsed.y)} mph`;
       o.plugins.tooltip.callbacks.afterBody = items => {
-        const r = items.length ? rows[items[0].dataIndex] : null;
+        const r = items.length ? wrows[items[0].dataIndex] : null;
         return r && r.dir != null ? `From ${compass(r.dir)} (${r0(r.dir)}°)` : "";
       };
       return o;
     })(),
-    plugins: [directionLetters, ...shade],
+    plugins: [directionLetters, ...windShade],
   });
+  // Open on today the first time; after that the chart stays where it was scrolled to
+  if (windScroll?.clientWidth && pastWind.length && !windScroll.dataset.placed) {
+    const x = charts["chart-wind"].scales.x;
+    windScroll.scrollLeft = x.getPixelForValue(pastWind.length) - 4;
+    windScroll.dataset.placed = "1";
+  }
 
   // The rain & water chart is a day-by-day chart drawn by renderWater(), not zoomed by the tiles
 
@@ -4410,7 +6238,7 @@ const dsEndLabels = {
     g.font = "600 11px " + Chart.defaults.font.family;
     g.textBaseline = "middle";
     g.lineWidth = 3;
-    g.strokeStyle = "#16212f"; // card background, so the text stays readable over other lines
+    g.strokeStyle = "#18222c"; // card background, so the text stays readable over other lines
     const wanted = [];
     chart.data.datasets.forEach((d, idx) => {
       if (!d.endLabel || !chart.isDatasetVisible(idx)) return;
@@ -4637,6 +6465,18 @@ document.getElementById("global-refresh").addEventListener("click", () => {
     say("Click a spot on the map for its latest forecast.");
     return;
   }
+  if (!document.getElementById("view-skimap").hidden) {
+    say("Click a spot on the map to add a ski line.");
+    return;
+  }
+  if (!document.getElementById("view-skilines").hidden) {
+    renderSkiLines(true).then(() => say("Refreshed.")).catch(() => say("Couldn't refresh right now."));
+    return;
+  }
+  if (!document.getElementById("view-udot").hidden) {
+    loadUdot().then(() => say("Refreshed.")).catch(() => say("Couldn't refresh right now."));
+    return;
+  }
   // Weather Stations redraws straight away; readings under three minutes old come from the saved copy
   if (!document.getElementById("view-allstations").hidden) {
     allStationsShown = false;
@@ -4667,7 +6507,7 @@ document.addEventListener("click", e => menus.forEach(m => { if (!m.contains(e.t
 document.addEventListener("keydown", e => { if (e.key === "Escape") menus.forEach(m => { m.open = false; }); });
 document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener("click", () => {
   const view = btn.dataset.view;
-  for (const v of ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "favorites", "storms", "mountains", "cameras", "allstations", "map"]) document.getElementById(`view-${v}`).hidden = v !== view;
+  for (const v of ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "favorites", "storms", "mountains", "cameras", "allstations", "udot", "map", "skimap", "skilines"]) document.getElementById(`view-${v}`).hidden = v !== view;
   document.querySelectorAll(".tab[data-view]").forEach(b => {
     b.classList.toggle("active", b === btn);
     b.setAttribute("aria-pressed", b === btn);
@@ -4676,8 +6516,9 @@ document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener
   menus.forEach(m => { m.open = false; });
   infoMenu.querySelector("summary").classList.toggle("active", view === "guide" || view === "info");
   // Storm Results and Weather Cameras cover every resort, so the header shows their name instead
-  const global = { favorites: "Favorites", storms: "Storm Results", mountains: "Forecast Summaries", cameras: "Weather Cameras", allstations: "Weather Stations", map: "Map" }[view];
+  const global = { favorites: "Favorites", storms: "Storm Results", mountains: "Forecast Summaries", cameras: "Weather Cameras", allstations: "Weather Stations", udot: "UDOT", map: "Map", skimap: "Ski Line Map", skilines: "Ski Lines" }[view];
   document.body.classList.toggle("global-mode", !!global);
+  document.body.classList.toggle("map-mode", view === "map" || view === "skimap"); // nothing under the map
   document.getElementById("global-title").textContent = global || "";
   document.querySelector("#area-menu summary").classList.toggle("active", !!global);
   // "Resort Forecasts" in that menu is ticked while a resort's own page is showing
@@ -4693,6 +6534,14 @@ document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener
   showCameras(view === "cameras");
   showMountainCams(view === "cams");
   showMap(view === "map");
+  showUdot(view === "udot");
+  showSkiMap(view === "skimap");
+  if (view === "skilines") renderSkiLines().catch(err => console.warn("Ski lines unavailable", err));
+  // Beside the title on either ski page, a button to the other one
+  const jump = document.getElementById("ski-jump");
+  jump.hidden = view !== "skimap" && view !== "skilines";
+  jump.textContent = view === "skimap" ? "Ski Lines →" : "Ski Line Map →";
+  jump.dataset.to = view === "skimap" ? "skilines" : "skimap";
   // Keep the tab in the address, so a reload or a switch of resort comes back to it. Picking a
   // tab is a step in the browser's history, so Back returns to the tab before; a tab opened by
   // the address itself or by Back/Forward only rewrites the current step.
