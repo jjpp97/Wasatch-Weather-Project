@@ -230,7 +230,10 @@ td.ml-best { background: rgba(95, 211, 163, 0.16); color: var(--text); font-weig
    map's controls, side panel and point-picking bar start below it. The title and its shading let
    clicks and drags through to the map. */
 .corner-tools { display: none; }
-body.skimap-full { overflow: hidden; }
+/* Nothing scrolls or bounces behind the map: on an iPhone, and above all as a home-screen app, the
+   page still rubber-bands with overflow hidden alone, so the page itself is pinned in place */
+html:has(body.skimap-full) { height: 100%; overflow: hidden; overscroll-behavior: none; }
+body.skimap-full { position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none; }
 body.skimap-full header.top { display: none; }
 body.skimap-full main { padding: 0; }
 body.skimap-full .masthead { z-index: 1000; pointer-events: none; }
@@ -481,6 +484,13 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 .ski-line-chart .line-key { margin-bottom: 0; }
 /* The Daily Forecast and wind chart inside a line's card: a rule above each, a smaller heading */
 .line-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+/* A line's notes (drawLineNotes in app.js) */
+.line-notes {
+  display: block; width: 100%; box-sizing: border-box; min-height: 90px; resize: vertical; margin: 0 0 4px; padding: 8px 10px;
+  font: inherit; font-size: 0.9rem; line-height: 1.45; color: var(--text);
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+}
+.line-notes:focus { outline: none; border-color: var(--muted); }
 .line-section > h2 { font-size: 1.15rem; margin-bottom: 8px; }
 /* A line's links: the list, then a name box and an address box side by side with Add */
 .line-links { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; }

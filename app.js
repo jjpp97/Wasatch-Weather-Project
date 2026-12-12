@@ -1744,6 +1744,8 @@ function restoredSkiLines(photos = false) {
   if (!document.getElementById("view-skilines")?.hidden) renderSkiLines();
   if (LINE) {
     const links = document.getElementById("line-links-sec"), tracks = document.getElementById("line-tracks-sec");
+    const notes = document.getElementById("line-notes-sec");
+    if (notes && !notes.contains(document.activeElement)) drawLineNotes(notes); // not while typing in it
     if (links) drawLineLinks(links);
     if (tracks) drawLineTracks(tracks);
     const pics = document.getElementById("line-photos-sec");
@@ -1766,8 +1768,17 @@ let syncTimer = null, syncRunning = null, syncAgain = false, syncedAt = 0, syncP
 function skiSyncSoon(ms = 2000) {
   if (!syncConfig()) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(skiSync, ms);
+  syncTimer = setTimeout(() => { syncTimer = null; skiSync(); }, ms);
 }
+// A change still waiting its couple of seconds goes now, when the page is left (switching apps,
+// closing the tab, or opening another page of the site); whatever doesn't finish goes on the next visit
+function skiSyncNow() {
+  if (!syncTimer) return;
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  skiSync();
+}
+window.addEventListener("pagehide", skiSyncNow);
 function skiSync() {
   if (!syncConfig()) return Promise.resolve();
   if (syncRunning) { syncAgain = true; return syncRunning; }
@@ -1949,9 +1960,10 @@ function drawSyncState(doing = "") {
     skiSync();
   };
 }
-// Picks up changes from the other devices on coming back to the tab
+// Picks up changes from the other devices on coming back to the tab, and sends any waiting on leaving it
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && syncConfig() && Date.now() - syncedAt > 30000) skiSync();
+  if (document.visibilityState === "hidden") { skiSyncNow(); return; }
+  if (syncConfig() && Date.now() - syncedAt > 30000) skiSync();
 });
 // Asks the browser not to clear this site's storage on its own (to make room, or after a week
 // unvisited in Safari). Browsers decide; most say yes for a site that's used often or installed.
@@ -4478,11 +4490,17 @@ function setupLinePage() {
   windScroll.closest(".card").querySelector("h2").insertAdjacentHTML("beforeend",
     ' <span class="muted small">(14 days back, scroll left · forecast to the end)</span>');
 
-  // Photos of the line, after the avalanche forecast
+  // Notes about the line, after the avalanche forecast
+  const notes = document.createElement("div");
+  notes.className = "line-section";
+  notes.id = "line-notes-sec"; // these ids: redrawn after a sync brings changes (restoredSkiLines)
+  card.querySelector(".avy").after(notes);
+  drawLineNotes(notes);
+  // Photos of the line, after the notes
   const photos = document.createElement("div");
   photos.className = "line-section";
-  photos.id = "line-photos-sec"; // these three ids: redrawn after a sync brings changes (restoredSkiLines)
-  card.querySelector(".avy").after(photos);
+  photos.id = "line-photos-sec";
+  notes.after(photos);
   drawLinePhotos(photos);
   // Links about the line (blogs, trip reports…), after the photos
   const links = document.createElement("div");
@@ -4560,6 +4578,36 @@ function drawLineLinks(holder) {
     if (confirm(`Remove the link "${k.name}"?`)) save(links => links.filter((_, i) => i !== Number(btn.dataset.i)));
   }));
 }
+
+// ---------- Notes on a ski line's page ----------
+// Free text kept with the line (its `notes`), saved a moment after typing stops, on leaving the box,
+// and on leaving the page (lineNotesFlush, which then syncs at once rather than in a couple of seconds).
+let lineNotesFlush = null;
+function drawLineNotes(holder) {
+  const line = loadSkiLines().find(l => l.id === LINE.id);
+  holder.innerHTML = `<h2>Notes <span class="muted small">(saved as you type)</span></h2>
+    <textarea class="line-notes" rows="4" maxlength="5000" aria-label="Notes about this line"
+      placeholder="Conditions, approach, hazards, when you skied it…"></textarea>
+    <p class="muted small line-link-note" hidden></p>`;
+  const box = holder.querySelector("textarea"), note = holder.querySelector(".line-link-note");
+  const say = text => { note.hidden = !text; note.textContent = text || ""; };
+  box.value = line?.notes || "";
+  let timer = null;
+  const save = () => {
+    clearTimeout(timer);
+    timer = null;
+    const lines = loadSkiLines(), l = lines.find(x => x.id === LINE.id);
+    if (!l) { say("This line isn't saved in this browser any more."); return; }
+    if ((l.notes || "") === box.value) return;
+    l.notes = box.value || undefined;
+    say(saveSkiLines(lines) ? "Saved." : "The browser wouldn't save that, so it's only kept until this tab closes. Back up from the Ski Lines page.");
+  };
+  box.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(save, 800); say("Saving…"); });
+  box.addEventListener("blur", save);
+  lineNotesFlush = () => { if (timer) { save(); skiSyncNow(); } };
+}
+window.addEventListener("pagehide", () => lineNotesFlush?.());
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") lineNotesFlush?.(); });
 
 // ---------- Photos on a ski line's page ----------
 // Pictures uploaded for a line, kept in this browser's IndexedDB (photos are too big for
