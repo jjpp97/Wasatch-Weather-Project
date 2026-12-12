@@ -2082,22 +2082,33 @@ function setSkiDotMode(mode) {
   drawSkiLegend();
   drawSkiMarkers();
 }
-// The box: "Dots show" with one choice per mode (added between the layer switcher and + / −)
+// The box (added between the layer switcher and + / −): the mode in use on two short lines;
+// clicked, it lists both, and picking one switches to it and folds the list away
+const SKI_DOT_MODES = { avy: "Avalanche<br>risk", skied: "Skied /<br>not skied" };
 function skiDotsControl() {
   const box = L.control({ position: "bottomleft" });
   box.onAdd = () => {
     const div = L.DomUtil.create("div", "ski-dots-box");
-    div.innerHTML = `<b>Dots show</b>
-      <label><input type="radio" name="ski-dots" value="avy"${skiDotMode === "avy" ? " checked" : ""}> Avalanche risk</label>
-      <label><input type="radio" name="ski-dots" value="skied"${skiDotMode === "skied" ? " checked" : ""}> Skied / not skied</label>`;
+    const draw = (open = false) => {
+      div.innerHTML = `<button type="button" class="ski-dots-now" aria-expanded="${open}" title="What the dots show">${SKI_DOT_MODES[skiDotMode]}<span class="caret" aria-hidden="true">▾</span></button>
+        ${open ? `<div class="ski-dots-list">${Object.entries(SKI_DOT_MODES).map(([mode, label]) =>
+          `<button type="button" data-mode="${mode}"${mode === skiDotMode ? ' class="on"' : ""}>${label}</button>`).join("")}</div>` : ""}`;
+    };
+    draw();
+    div.addEventListener("click", e => {
+      e.stopPropagation(); // redrawn below, so Leaflet would no longer see the click as inside the box
+      const mode = e.target.closest("[data-mode]")?.dataset.mode;
+      if (mode) { if (mode !== skiDotMode) setSkiDotMode(mode); draw(); return; }
+      if (e.target.closest(".ski-dots-now")) draw(!div.querySelector(".ski-dots-list"));
+    });
     L.DomEvent.disableClickPropagation(div);
-    div.addEventListener("change", e => setSkiDotMode(e.target.value));
     return div;
   };
   return box;
 }
-// The key in the bottom right corner, for whichever mode is picked
-let skiLegend = null;
+// The key in the bottom right corner, for whichever mode is picked: folded to "Legend" when the
+// page opens, opened and folded again by clicking it (kept as it is while the mode changes)
+let skiLegend = null, skiLegendOpen = false;
 function drawSkiLegend() {
   if (!skiMap) return;
   skiLegend?.remove();
@@ -2105,10 +2116,15 @@ function drawSkiLegend() {
   skiLegend.onAdd = () => {
     const div = L.DomUtil.create("div", "ski-legend");
     const dot = (bg, pwl = false) => `<i class="ski-pin${pwl ? " pwl" : ""}" style="background:${bg}"></i>`;
-    div.innerHTML = skiDotMode === "skied"
-      ? `<b>Ski lines</b><span>${dot(SKIED_HEX)}Skied</span><span>${dot(UNSKIED_HEX)}Not skied yet</span>`
-      : `<b>Avalanche danger</b>${[1, 2, 3, 4, 5].map(n => `<span>${dot(avyFill(n))}${n} · ${AVY_LEVELS[n]}</span>`).join("")}
-        <span>${dot("#a3a5aa")}Not rated / loading</span><span>${dot("#a3a5aa", true)}Persistent weak layer</span>`;
+    const draw = () => {
+      div.innerHTML = `<button type="button" class="ski-legend-head" aria-expanded="${skiLegendOpen}">Legend<span class="caret" aria-hidden="true">▾</span></button>
+        ${!skiLegendOpen ? "" : skiDotMode === "skied"
+          ? `<b>Ski lines</b><span>${dot(SKIED_HEX)}Skied</span><span>${dot(UNSKIED_HEX)}Not skied yet</span>`
+          : `<b>Avalanche danger</b>${[1, 2, 3, 4, 5].map(n => `<span>${dot(avyFill(n))}${n} · ${AVY_LEVELS[n]}</span>`).join("")}
+            <span>${dot("#a3a5aa")}Not rated / loading</span><span>${dot("#a3a5aa", true)}Persistent weak layer</span>`}`;
+    };
+    draw();
+    div.addEventListener("click", e => { e.stopPropagation(); skiLegendOpen = !skiLegendOpen; draw(); }); // not a map click
     L.DomEvent.disableClickPropagation(div);
     return div;
   };
@@ -2403,6 +2419,8 @@ function skiSheet(content, onClose) {
   strip.append(content);
   L.DomEvent.disableClickPropagation(el); // clicks and scrolling in it don't reach the map
   L.DomEvent.disableScrollPropagation(el);
+  // ...even from a button its own click redraws, which Leaflet would no longer find inside it
+  el.addEventListener("click", e => e.stopPropagation());
   // The arrows show only where there is more to see that way
   const arrows = () => {
     const end = strip.scrollWidth - strip.clientWidth;
@@ -2457,7 +2475,7 @@ function newSkiLine(latlng, existing = null) {
   box.innerHTML = `<section class="ski-sheet-part">
       <b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
       <input class="fav-name" type="text" maxlength="60" placeholder="Name this line" aria-label="Name this line">
-      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button></div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button><span class="ski-pick-tools" hidden></span></div>
     </section>
     <section class="ski-sheet-part ski-extra">
       <span class="muted small">Main point <i>(the marker, and what the forecast is for)</i></span>
@@ -2481,7 +2499,7 @@ function newSkiLine(latlng, existing = null) {
     </section>`;
   const popup = skiSheet(box, () => { // saved or closed for good
     skiPointPicker = skiStopPicking = null;
-    bar.remove();
+    skiMap.getContainer().classList.remove("ski-picking");
     pointLayer.remove();
     choiceLayer.remove();
     if (skiEditingId) { skiEditingId = null; drawSkiMarkers(); } // the saved line shows again (changed, if saved)
@@ -2491,9 +2509,10 @@ function newSkiLine(latlng, existing = null) {
 
   // Clicking on the map for this line, in one of two ways: drawing the rest of the line (each click
   // adds a point joined to the last, Undo takes the last off), or adding extra avalanche spots
-  // (single dots, not joined; clicking a dot takes it off). Meanwhile the window is put away so the
-  // whole map can be clicked, and a bar across the top of the map says what's been added and has
-  // Done, which brings the window back as it was. Every point gets its own aspect and height looked up.
+  // (single dots, not joined; clicking a dot takes it off). The window stays open meanwhile, with
+  // pink buttons beside Save for the step in hand (Undo, Done; Cancel while moving the main point;
+  // "Choose Forecast Point" and Keep this one after drawing), shown only while picking.
+  // Every point gets its own aspect and height looked up.
   const route = [], spots = [], pointLayer = L.layerGroup().addTo(skiMap);
   let mainAt = existing?.mainAt ?? 0; // where the main point sits along the drawn line (see skiPath)
   const drawnLine = skiRoute([latlng], pointLayer, "#ff5c8a"); // pink while being drawn
@@ -2505,25 +2524,19 @@ function newSkiLine(latlng, existing = null) {
   // The line's start point, marked so it stays in sight while the window is put away
   const startMarker = L.marker(latlng, { icon: L.divIcon({ className: "", html: '<div class="ski-pin" aria-hidden="true"></div>', iconSize: [16, 16], iconAnchor: [8, 8] }),
     interactive: false }).addTo(pointLayer); // solid pink, unlike the hollow rings offered when choosing a main point
-  const bar = document.createElement("div");
-  bar.className = "ski-pick-bar";
-  bar.innerHTML = '<span class="ski-pick-text"></span><button type="button" class="fav-btn" data-go="undo">Undo</button><button type="button" class="fav-btn" data-go="done">Done</button>';
-  L.DomEvent.disableClickPropagation(bar); // clicks on the bar don't reach the map
+  const pickTools = box.querySelector(".ski-pick-tools");
   const describe = list => list.map(p => (p.ready ? `${aspect8(p.aspect) ?? "flat"} ${p.ft ? `${Math.round(p.ft).toLocaleString()} ft` : ""}`.trim() : "checking…")).join(" · ");
-  let mode = null; // "route" or "spots" while picking
+  let mode = null; // "route", "spots", "move" or "main" while picking
   const drawNotes = () => {
     const routeNote = box.querySelector('[data-note="route"]'), spotsNote = box.querySelector('[data-note="spots"]');
     routeNote.hidden = !route.length;
     routeNote.textContent = route.length ? `Line drawn with ${route.length + 1} points: ${describe(route)}.` : "";
     spotsNote.hidden = !spots.length;
     spotsNote.textContent = spots.length ? `${spots.length} spot${spots.length === 1 ? "" : "s"}: ${describe(spots)}.` : "";
-    bar.querySelector('[data-go="undo"]').hidden = mode !== "route" || !route.length;
-    bar.querySelector('[data-go="done"]').textContent = mode === "move" ? "Cancel" : mode === "main" ? "Keep this one" : "Done"; // moving takes one click
-    bar.querySelector(".ski-pick-text").textContent = mode === "main"
-      ? "Which point is the line's main point? Click a ring: the line's marker and its forecast go there (now the solid pink dot)"
-      : mode === "move" ? "Click the line's new main point (the rest of the line stays where it is)"
-      : mode === "route" ? `Click along the line to draw it, from the start point on${route.length ? ` · ${route.length + 1} points` : ""}`
-      : `Click spots with other avalanche risks to add them${spots.length ? ` · ${spots.length} added: ${describe(spots)} · click a dot to remove it` : ""}`;
+    pickTools.hidden = !mode;
+    pickTools.innerHTML = !mode ? "" : (mode === "main" ? '<span class="ski-pick-label">Choose Forecast Point</span>' : "") +
+      (mode === "route" && route.length ? '<button type="button" class="fav-btn ski-pick-btn" data-pick="undo">Undo</button>' : "") +
+      `<button type="button" class="fav-btn ski-pick-btn" data-pick="done">${mode === "move" ? "Cancel" : mode === "main" ? "Keep this one" : "Done"}</button>`;
   };
   // A point clicked now (its aspect and height looked up), or one already saved (`saved`)
   const point = (ll, saved = null) => {
@@ -2592,7 +2605,7 @@ function newSkiLine(latlng, existing = null) {
     latlng = L.latLng(p.lat, p.lon);
     lat = p.lat; lon = p.lon;
     startMarker.setLatLng(latlng);
-    terrain =lookUpStart(Promise.resolve({ ft: p.ft, aspect: p.aspect, slope: p.slope }));
+    terrain = lookUpStart(Promise.resolve({ ft: p.ft, aspect: p.aspect, slope: p.slope }));
     redrawRoute();
     picking(null);
   };
@@ -2602,26 +2615,23 @@ function newSkiLine(latlng, existing = null) {
     if (next === "main") showChoices(); else choiceLayer.remove();
     skiPointPicker = next === "route" ? addRoute : next === "spots" ? addSpot : next === "move" ? moveStart : next === "main" ? () => {} : null;
     skiStopPicking = next ? () => { mode = null; picking(null); popup.close(); } : null; // leaving the page: stop without choosing
-    if (next) {
-      popup.hide(); // put away while picking, not closed
-      skiMap.getContainer().appendChild(bar);
-      drawNotes();
-    } else {
-      bar.remove();
-      drawNotes();
-      popup.open();
-    }
+    skiMap.getContainer().classList.toggle("ski-picking", !!next); // crosshair over the map
+    if (next) box.closest(".ski-sheet-strip")?.scrollTo({ left: 0, behavior: "smooth" }); // the pink buttons, beside Save, in view
+    drawNotes();
   };
   box.querySelector('[data-go="move"]').onclick = () => picking("move");
   box.querySelector('[data-go="route"]').onclick = () => picking("route");
   box.querySelector('[data-go="spots"]').onclick = () => picking("spots");
-  bar.querySelector('[data-go="done"]').onclick = () => picking(null);
-  bar.querySelector('[data-go="undo"]').onclick = () => {
-    const p = route.pop();
-    if (!p) return;
-    pointLayer.removeLayer(p.dot);
-    redrawRoute();
-    drawNotes();
+  pickTools.onclick = e => {
+    const go = e.target.closest("[data-pick]")?.dataset.pick;
+    if (go === "done") picking(null);
+    if (go === "undo") {
+      const p = route.pop();
+      if (!p) return;
+      pointLayer.removeLayer(p.dot);
+      redrawRoute();
+      drawNotes();
+    }
   };
   box.querySelectorAll(".ski-chip").forEach(chip => {
     chip.onclick = () => { if (!chip.disabled) chip.setAttribute("aria-pressed", chip.getAttribute("aria-pressed") !== "true"); };
@@ -2647,7 +2657,7 @@ function newSkiLine(latlng, existing = null) {
     (existing.points || []).forEach(p => addSpot(L.latLng(p.lat, p.lon), p));
   }
   let terrain = lookUpStart(existing ? Promise.resolve({ ft: existing.ft, aspect: existing.aspect, slope: existing.slope }) : terrainAt(lat, lon));
-  input.focus();
+  if (matchMedia("(pointer: fine)").matches) input.focus(); // with a mouse; on a touch screen it would raise the keyboard over the map
   let saving = false;
   const save = async () => {
     if (saving) return;

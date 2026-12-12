@@ -271,12 +271,23 @@ body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-heigh
   display: flex; flex-direction: column; gap: 3px; padding: 7px 10px; font: 0.75rem/1.2 var(--body); color: #222;
   background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4);
 }
-.ski-dots-box label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
-.ski-dots-box input { margin: 0; accent-color: #3b82f6; }
+.ski-dots-box { padding: 5px 7px; align-items: flex-start; }
+.ski-dots-box button, .ski-legend-head {
+  display: flex; align-items: center; gap: 5px; padding: 2px 3px; font: inherit; line-height: 1.15; text-align: left;
+  color: #222; background: transparent; border: 0; border-radius: 4px; cursor: pointer;
+}
+.ski-dots-box button:hover, .ski-legend-head:hover { background: rgba(0, 0, 0, 0.07); }
+.ski-dots-now { font-weight: 600 !important; }
+.ski-dots-box .caret, .ski-legend-head .caret { font-size: 0.7rem; color: #666; transition: transform 0.15s; }
+.ski-dots-box [aria-expanded="true"] .caret, .ski-legend-head[aria-expanded="true"] .caret { transform: rotate(180deg); }
+.ski-dots-list { display: flex; flex-direction: column; gap: 2px; margin-top: 3px; padding-top: 4px; border-top: 1px solid rgba(0, 0, 0, 0.12); }
+.ski-dots-list .on { color: #1d4ed8; font-weight: 600; }
+.ski-legend { cursor: pointer; }
+.ski-legend-head { font-weight: 600; padding: 0; }
+.ski-legend:has(.ski-legend-head[aria-expanded="false"]) { padding: 5px 9px; }
 .ski-legend span { display: flex; align-items: center; gap: 6px; }
 .ski-legend .ski-pin { display: inline-block; width: 11px; height: 11px; flex: none; }
 .ski-legend .ski-pin.pwl::after { top: -2px; bottom: -2px; width: 2px; margin-left: -1px; }
-body.skimap-full .ski-pick-bar { top: calc(var(--map-top, 110px) + 12px); }
 body.skimap-full .save-warning { position: relative; z-index: 1001; margin: 10px 16px; }
 /* On the map pages there's nothing under the map (the footer shows on the other pages) */
 body.map-mode main { padding-bottom: 0; }
@@ -446,15 +457,13 @@ body.map-mode footer { display: none; }
 .ski-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
 .ski-chip { padding: 3px 8px; min-width: 36px; }
 .ski-chip[aria-pressed="true"] { color: var(--bg); background: var(--avy-on); border-color: var(--avy-on); }
-/* While adding points to a new line: a bar across the top of the map with the count and Done */
-.ski-pick-bar {
-  position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000;
-  display: flex; align-items: center; gap: 10px; max-width: calc(100% - 120px);
-  padding: 8px 10px 8px 14px; font-size: 0.84rem; color: var(--text);
-  background: var(--card); border: 2px solid var(--avy-spot); border-radius: 999px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-}
-.ski-pick-bar .fav-btn { flex: none; color: #fff; background: var(--avy-spot); border-color: var(--avy-spot); }
-.leaflet-container:has(.ski-pick-bar) { cursor: crosshair; }
+/* While adding points to a line: pink buttons beside Save in its window (Undo, Done, Cancel, Keep
+   this one, and "Choose Forecast Point" after drawing), and a crosshair over the map */
+.ski-pick-tools { display: contents; }
+.ski-pick-tools[hidden] { display: none; }
+.ski-pick-btn { flex: none; color: #fff !important; background: var(--avy-spot) !important; border-color: var(--avy-spot) !important; }
+.ski-pick-label { flex-basis: 100%; order: -1; font-weight: 600; color: var(--avy-spot); }
+.leaflet-container.ski-picking { cursor: crosshair; }
 .ski-chip.own:disabled { opacity: 1; cursor: default; background: var(--avy-spot); border-color: var(--avy-spot); color: #fff; }
 .ski-terrain-line { margin: 0 0 8px; }
 /* Hover box for the day-by-day charts, drawn over the page (htmlTooltip in app.js) */
