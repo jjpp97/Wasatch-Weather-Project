@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Wasatch Backcountry Ski Weather Forecast</title>
-  <meta name="theme-color" content="#10171e">
+  <title>WildTour</title>
+  <meta name="theme-color" content="#141517">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Wasatch Wx">
   <!-- Barlow Condensed for headings, Public Sans for everything else (style.css) -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
@@ -21,6 +21,8 @@
   <div class="masthead">
     <!-- The two drop-downs in the top right corner of the page, one under the other -->
     <div class="corner-menus">
+    <!-- On the full-window Ski Line Map, the back and refresh buttons move in here, left of the menu (app.js) -->
+    <div id="corner-tools" class="corner-tools"></div>
     <!-- Locations: app.js lists every resort in it -->
     <details id="area-menu" class="menu area-menu">
       <summary class="tab burger" aria-label="Locations menu" title="Locations">
@@ -32,21 +34,15 @@
         <button type="button" class="tab" data-view="skimap" aria-pressed="false">Ski Line Map</button>
         <button type="button" class="tab" data-view="skilines" aria-pressed="false">Ski Lines</button>
         <div class="menu-sep" role="separator"></div>
-        <!-- The lists of spots saved from the Map (Favorites first), then "+ New list" (renderListMenu in
-             app.js). Each opens the list page through the hidden button, which switches pages like any other. -->
-        <div id="list-menu"></div>
+        <!-- The saved-spot lists (Favorites, "+ New list") and Storm Results are off the menu for now; their
+             pages still work from an old link (#favorites, #storms). The hidden button below is how app.js opens a list. -->
         <button type="button" class="tab" id="lists-open" data-view="favorites" aria-pressed="false" hidden>Lists</button>
-        <!-- Every resort's measured snow on one page (renderStormResults in app.js) -->
-        <button type="button" class="tab" data-view="storms" aria-pressed="false">Storm Results</button>
-        <!-- Every resort's Snow Summary on one page (renderMountainForecasts in app.js) -->
-        <button type="button" class="tab" data-view="mountains" aria-pressed="false">Forecast Summaries</button>
-        <div class="menu-sep" role="separator"></div>
-        <!-- The resorts' own pages, opening on Alta; the tabs beside the resort name switch between them.
-             The arrow on its right opens a list of every resort (filled by showArea in app.js). -->
+        <!-- Forecast Summaries (every resort's Snow Summary, #mountains) is off the menu too -->
+        <!-- Alta's forecast; the arrow on its right opens the other resorts under it (filled by showArea in app.js) -->
         <div class="menu-split">
-          <a id="resort-forecasts" class="tab active" href="?area=alta">Resort Forecasts</a>
+          <a id="resort-forecasts" class="tab active" href="?area=alta">Alta Forecast</a>
           <button type="button" id="resort-toggle" class="sub-toggle" aria-expanded="false" aria-controls="resort-list"
-            aria-label="List the resorts" title="List the resorts"><span class="caret" aria-hidden="true">▾</span></button>
+            aria-label="Other resorts" title="Other resorts"><span class="caret" aria-hidden="true">▾</span></button>
         </div>
         <div id="resort-list" class="sub-list" hidden></div>
         <!-- Satellite map: click a spot for its snow forecast (showMap in app.js) -->
@@ -58,18 +54,29 @@
         <button type="button" class="tab" data-view="allstations" aria-pressed="false">Weather Stations</button>
         <!-- Signs, closures, road conditions, plows and cameras for the Cottonwoods (UDOT section in app.js) -->
         <button type="button" class="tab" data-view="udot" aria-pressed="false">UDOT</button>
-      </nav>
-    </details>
-    <!-- Drop-down menu holding the two "about this page" tabs; app.js closes it after a pick -->
-    <details id="info-menu" class="menu">
-      <summary class="tab" aria-label="Guide and info menu">Guide &amp; Info <span class="caret" aria-hidden="true">▾</span></summary>
-      <nav class="menu-list" aria-label="About this page">
-        <button type="button" class="tab" data-view="guide" aria-pressed="false">Quick Guide</button>
-        <button type="button" class="tab" data-view="info" aria-pressed="false">Detailed Info</button>
+        <div class="menu-sep" role="separator"></div>
+        <!-- Guide & Info: the "about this page" tabs, opened by its arrow (app.js opens it while one of them shows) -->
+        <div class="menu-split">
+          <button type="button" id="guide-toggle" class="tab" aria-expanded="false" aria-controls="guide-list">Guide &amp; Info</button>
+          <button type="button" class="sub-toggle" aria-expanded="false" aria-controls="guide-list"
+            aria-label="Guide and info pages" title="Guide and info pages"><span class="caret" aria-hidden="true">▾</span></button>
+        </div>
+        <div id="guide-list" class="sub-list" hidden>
+          <button type="button" class="tab" data-view="guide" aria-pressed="false">Quick Guide</button>
+          <button type="button" class="tab" data-view="info" aria-pressed="false">Detailed Info</button>
+          <button type="button" class="tab" data-view="mapguide" aria-pressed="false">Map Guide</button>
+        </div>
       </nav>
     </details>
     </div>
-    <h1>Wasatch Backcountry Ski Weather Forecast</h1>
+    <!-- The WildTour logo: mountain and wind lines, with the name in Space Grotesk -->
+    <h1 class="brand">
+      <svg class="brand-logo" viewBox="0 0 182 48" fill="none" role="img" aria-label="WildTour">
+        <path d="M3 42 L19 16 L27 28 L32 21 L45 42 Z" stroke="#E8EEF2" stroke-width="2.5" stroke-linejoin="round"/>
+        <path d="M24 8 H39 M29 13.5 H45" stroke="#7CC4E4" stroke-width="2.5" stroke-linecap="round"/>
+        <text x="58" y="34" fill="#FFFFFF" font-family="'Space Grotesk', Inter, system-ui, sans-serif" font-size="28" font-weight="500">WildTour</text>
+      </svg>
+    </h1>
   </div>
 
   <header class="top">
@@ -186,7 +193,7 @@
         <div id="ds-summary-inner" class="chart-wrap summary"><canvas id="chart-ds-summary"></canvas></div>
       </div>
       <div class="line-key">
-        <span><i class="box" style="background:#8b9bb0"></i>Already fallen (model estimate, not downscaled)</span>
+        <span><i class="box" style="background:#9a9ca1"></i>Already fallen (model estimate, not downscaled)</span>
         <span><i class="box" style="background:#9fd8ff"></i>Light snow, 14 to 1 or more</span>
         <span><i class="box" style="background:#6cc3ff"></i>Average, 9 to 14 to 1</span>
         <span><i class="box" style="background:#3f8cff"></i>Heavy, under 9 to 1</span>
@@ -234,7 +241,7 @@
         <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="2 3"/></svg>NAM</span>
         <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="8 3 2 3"/></svg>ECMWF AI</span>
         <span><i class="box" style="background:rgba(255, 226, 120, 0.35)"></i>Day</span>
-        <span><i class="box" style="background:#0b1119;border:1px solid #243246"></i>Night</span>
+        <span><i class="box" style="background:#0f1012;border:1px solid #313338"></i>Night</span>
       </div>
     </section>
 
@@ -291,18 +298,8 @@
 
    <!-- Map (from the Locations menu): satellite imagery; a click opens that spot's Snow Summary -->
    <div id="view-map" hidden>
-    <!-- The map sized to fill the window (fitMapHeight in app.js), with its notes in an Info box
-         above its top right corner; app.js copies the page's footer into each Info box -->
+    <!-- The map sized to fill the window (fitMapHeight in app.js); how to use it is on the Map Guide page -->
     <div class="map-frame">
-     <div class="map-bar">
-      <details class="map-info">
-       <summary class="tab">Info</summary>
-       <div class="map-info-body">
-        <p>Click a spot for its snow forecast, then click the forecast to open the full forecast for that spot. Forecasts come from model grids (HRRR about 3 km, GFS coarser) adjusted to the spot's height, so nearby spots give similar numbers.</p>
-        <p class="map-info-site"></p>
-       </div>
-      </details>
-     </div>
      <div id="map" class="map" aria-label="Satellite map. Click a spot for its snow forecast."></div>
     </div>
    </div>
@@ -315,15 +312,6 @@
    <!-- Ski Line Map (from the Locations menu): click a spot to name and save a ski line (showSkiMap in app.js) -->
    <div id="view-skimap" hidden>
     <div class="map-frame">
-     <div class="map-bar">
-      <details class="map-info">
-       <summary class="tab">Info</summary>
-       <div class="map-info-body">
-        <p>Click a spot to name it and save it as a ski line. Click a line's marker to see its forecast, open it or remove it. Saved in this browser only.</p>
-        <p class="map-info-site"></p>
-       </div>
-      </details>
-     </div>
      <div id="ski-map" class="map" aria-label="Map of your ski lines. Click a spot to add one."></div>
     </div>
    </div>
@@ -331,6 +319,17 @@
    <!-- Ski Lines (from the Locations menu): each saved line's forecast and avalanche forecast (renderSkiLines in app.js) -->
    <div id="view-skilines" hidden>
     <div id="ski-lines"></div>
+    <!-- Syncing between devices through a private GitHub repo (drawSyncState in app.js fills it) -->
+    <details class="card ski-sync">
+      <summary><b>Sync between devices</b> <span class="muted small" id="ski-sync-state"></span></summary>
+      <div id="ski-sync-body"></div>
+    </details>
+    <!-- A backup file carries the lines, links, tracks and photos anywhere, synced or not -->
+    <div class="ski-backup">
+      <button type="button" class="fav-btn" id="ski-backup">⬇ Back up lines</button>
+      <label class="fav-btn">⇪ Restore from a backup<input type="file" id="ski-restore" accept=".json,application/json" hidden></label>
+      <span class="muted small" id="ski-backup-note">A backup file is a copy of everything you can keep anywhere, and restore here or on another site.</span>
+    </div>
    </div>
 
    <!-- UDOT (from the Locations menu): filled from udot.json, written by scripts/fetch_udot.py -->
@@ -478,7 +477,7 @@
       </div>
       <!-- Key to the bar colours; keep in step with renderSummary() in app.js -->
       <div class="line-key">
-        <span><i class="box" style="background:#8b9bb0"></i>Already fallen (model estimate)</span>
+        <span><i class="box" style="background:#9a9ca1"></i>Already fallen (model estimate)</span>
         <span><i class="box" style="background:#9fd8ff"></i>Light snow, 14 to 1 or more</span>
         <span><i class="box" style="background:#6cc3ff"></i>Average, 9 to 14 to 1</span>
         <span><i class="box" style="background:#3f8cff"></i>Heavy, under 9 to 1</span>
@@ -521,7 +520,7 @@
         <span><i class="box" style="background:#5fd3a3"></i>Rain, forecast</span>
         <span><i class="box" style="background:#9fd8ff"></i>Snow water (SWE), forecast</span>
         <span><i class="box" style="background:#5b7f74"></i>Rain, already fallen (model estimate)</span>
-        <span><i class="box" style="background:#8b9bb0"></i>Snow water, already fallen (model estimate)</span>
+        <span><i class="box" style="background:#9a9ca1"></i>Snow water, already fallen (model estimate)</span>
       </div>
     </section>
 
@@ -568,7 +567,7 @@
       <h2>Quick Guide</h2>
       <p>A snow and weather forecast for <span data-fill="area">Alta</span>, built for planning ski days. This guide shows how to read each chart. For where the numbers come from and how they are worked out, see <b>Detailed Info</b>.</p>
       <ul class="legend">
-        <li><span class="sym"><span class="pill">Forecast</span></span><span>The resort tabs at the top (Alta, Solitude, Deer Valley) switch resort; the buttons under them switch between that resort's pages. The menu button with three lines in the top right corner holds the pages that cover every resort, and "Resort Forecasts" there brings you back to Alta.</span></li>
+        <li><span class="sym"><span class="pill">Forecast</span></span><span>The resort tabs at the top (Alta, Solitude, Deer Valley) switch resort; the buttons under them switch between that resort's pages. The menu button with three lines in the top right corner holds the pages that cover every resort, and "Alta Forecast" there brings you back to Alta, with Solitude and Deer Valley under its arrow. Guide &amp; Info at the bottom of that menu holds this guide, Detailed Info and the Map Guide.</span></li>
         <li><span class="sym">👆</span><span>Hover or tap any bar or line to see its exact values.</span></li>
         <li><span class="sym"><span class="now-demo"><i></i><b>NOW</b></span></span><span>Dimmed hours left of the dashed "Now" line have already passed today.</span></li>
         <li><span class="sym">🔮</span><span>Everything outside the Weather Stations tab is a model forecast, not a measurement. Trust it less beyond about five days.</span></li>
@@ -591,9 +590,9 @@
         <li><span class="sym"><i class="sw" style="background:#9fd8ff"></i></span><span>Light, fluffy snow</span></li>
         <li><span class="sym"><i class="sw" style="background:#6cc3ff"></i></span><span>Average snow</span></li>
         <li><span class="sym"><i class="sw" style="background:#3f8cff"></i></span><span>Heavy, wet snow</span></li>
-        <li><span class="sym"><i class="sw" style="background:#8b9bb0"></i></span><span>Snow that has already fallen</span></li>
+        <li><span class="sym"><i class="sw" style="background:#9a9ca1"></i></span><span>Snow that has already fallen</span></li>
         <li><span class="sym"><i class="sw moons" style="background:#6cc3ff"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M9.5 8.6A5 5 0 1 1 5.2 1a4 4 0 0 0 4.3 7.6z"/></svg></i></span><span>Little moons: that part of the bar falls at night</span></li>
-        <li><span class="sym"><svg class="bracket" viewBox="0 0 40 16" aria-hidden="true"><path d="M2 14V8h36v6" fill="none" stroke="#8b9bb0" stroke-width="1.5"/><text x="20" y="6" text-anchor="middle" font-size="7" font-weight="700" fill="#9fd8ff">20.7"</text></svg></span><span>A bracket spans each storm and gives its total</span></li>
+        <li><span class="sym"><svg class="bracket" viewBox="0 0 40 16" aria-hidden="true"><path d="M2 14V8h36v6" fill="none" stroke="#9a9ca1" stroke-width="1.5"/><text x="20" y="6" text-anchor="middle" font-size="7" font-weight="700" fill="#9fd8ff">20.7"</text></svg></span><span>A bracket spans each storm and gives its total</span></li>
         <li><span class="sym">⬅️</span><span>Scroll left to look back over the last four months</span></li>
       </ul>
 
@@ -627,9 +626,9 @@
 
       <h3>Temperature</h3>
       <ul class="legend">
-        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#c9d4e2" stroke-width="1.5" stroke-dasharray="7 4"/></svg></span><span><span data-fill="low">Base</span></span></li>
-        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#c9d4e2" stroke-width="3"/></svg></span><span><span data-fill="main">Mid-Collins</span></span></li>
-        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#c9d4e2" stroke-width="1.5" stroke-dasharray="2 3"/></svg></span><span><span data-fill="high">Top of Collins</span></span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="1.5" stroke-dasharray="7 4"/></svg></span><span><span data-fill="low">Base</span></span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="3"/></svg></span><span><span data-fill="main">Mid-Collins</span></span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="1.5" stroke-dasharray="2 3"/></svg></span><span><span data-fill="high">Top of Collins</span></span></li>
         <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="15" y2="5" stroke="#ff7a5c" stroke-width="3"/><line x1="19" y1="5" x2="34" y2="5" stroke="#7aa8ff" stroke-width="3"/></svg></span><span>Red above freezing, blue below</span></li>
       </ul>
 
@@ -638,7 +637,7 @@
       <ul class="legend">
         <li><span class="sym"><i class="sw" style="background:#5fd3a3"></i></span><span>Rain. A lot of green means a wet storm.</span></li>
         <li><span class="sym"><i class="sw" style="background:#9fd8ff"></i></span><span>Water that falls as snow</span></li>
-        <li><span class="sym"><i class="sw" style="background:#5b7f74"></i><i class="sw" style="background:#8b9bb0"></i></span><span>Dimmer shades have already fallen</span></li>
+        <li><span class="sym"><i class="sw" style="background:#5b7f74"></i><i class="sw" style="background:#9a9ca1"></i></span><span>Dimmer shades have already fallen</span></li>
       </ul>
 
       <h3>Wind</h3>
@@ -684,7 +683,7 @@
       <h3>Cloud cover by model</h3>
       <ul class="legend">
         <li><span class="sym"><i class="sw wide" style="background:linear-gradient(90deg,#38b6ff,#66707f)"></i></span><span>Thick average line: blue when clear, grey when cloudy</span></li>
-        <li><span class="sym"><i class="sw" style="background:rgba(255,226,120,0.45)"></i><i class="sw" style="background:#0b1119;border:1px solid #243246"></i></span><span>Yellow bands are day, dark bands are night</span></li>
+        <li><span class="sym"><i class="sw" style="background:rgba(255,226,120,0.45)"></i><i class="sw" style="background:#0f1012;border:1px solid #313338"></i></span><span>Yellow bands are day, dark bands are night</span></li>
         <li><span class="sym">☀️⛷️</span><span>Blue line over a yellow band: sunny skiing</span></li>
       </ul>
 
@@ -692,7 +691,7 @@
       <ul class="legend">
         <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="15" y2="5" stroke="#ff7a5c" stroke-width="3.5"/><line x1="19" y1="5" x2="34" y2="5" stroke="#7aa8ff" stroke-width="3.5"/></svg></span><span>Temperature: the thick average is red above freezing, blue below</span></li>
         <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#6cc3ff" stroke-width="3.5"/></svg></span><span>Wind: the thick blue line is the average</span></li>
-        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="2" x2="34" y2="2" stroke="#c9d4e2" stroke-width="1.2"/><line x1="0" y1="5" x2="34" y2="5" stroke="#c9d4e2" stroke-width="1.2" stroke-dasharray="6 3"/><line x1="0" y1="8" x2="34" y2="8" stroke="#c9d4e2" stroke-width="1.2" stroke-dasharray="2 3"/></svg></span><span>Thin lines: each model's forecast for mid-mountain</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="2" x2="34" y2="2" stroke="#d2d3d6" stroke-width="1.2"/><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="1.2" stroke-dasharray="6 3"/><line x1="0" y1="8" x2="34" y2="8" stroke="#d2d3d6" stroke-width="1.2" stroke-dasharray="2 3"/></svg></span><span>Thin lines: each model's forecast for mid-mountain</span></li>
       </ul>
     </section>
 
@@ -711,6 +710,26 @@
       <ul class="legend">
         <li><span class="sym">🚧</span><span>In development.</span></li>
         <li><span class="sym">⚠️</span><span>Nothing on this page is an avalanche forecast. Check the <a href="https://utahavalanchecenter.org/">Utah Avalanche Center</a> before going into avalanche terrain.</span></li>
+      </ul>
+    </section>
+   </div>
+
+   <!-- Map Guide (Guide & Info in the menu): how to use the Map and the Ski Line Map -->
+   <div id="view-mapguide" class="info guide" hidden>
+    <section class="card">
+      <h2>Map</h2>
+      <ul class="legend">
+        <li><span class="sym">👆</span><span>Click a spot for its snow forecast, then click the forecast to open the full forecast for that spot.</span></li>
+        <li><span class="sym">🗺️</span><span>Forecasts come from model grids (HRRR about 3 km, GFS coarser) adjusted to the spot's height, so nearby spots give similar numbers.</span></li>
+      </ul>
+    </section>
+    <section class="card">
+      <h2>Ski Line Map</h2>
+      <ul class="legend">
+        <li><span class="sym">📍</span><span>Click a spot to name it and save it as a ski line. You can draw the rest of the line, add avalanche-risk spots, and pick extra aspects and elevation bands before saving.</span></li>
+        <li><span class="sym">🎨</span><span>Each pin and drawn line is colored by the avalanche danger where it sits. A red slash marks a persistent weak layer problem.</span></li>
+        <li><span class="sym">👀</span><span>Click a line's marker to see its forecast and avalanche details at the side, then <b>Details</b> to open its own page, <b>Modify</b> to change it, or <b>Remove</b> to delete it.</span></li>
+        <li><span class="sym">💾</span><span>Lines are saved in this browser. Turn on <b>Sync between devices</b> on the Ski Lines page to see them on your phone and laptop, and use <b>Back up lines</b> to keep a copy.</span></li>
       </ul>
     </section>
    </div>

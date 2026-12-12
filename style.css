@@ -1,11 +1,15 @@
-/* A field-guide look: cool slate cards, condensed headings, small uppercase labels */
+/* A field-guide look: neutral gray cards, condensed headings, small uppercase labels.
+   To go back to the earlier blue-slate look, these were: --bg #10171e, --card #18222c, --border #2b3845,
+   --text #e4ebf1, --muted #93a2b1, --accent #6cc3ff (the same swap was made where style.css, app.js and
+   index.html write those shades out in full: #0b1119 map panels, #2f4058 scroll bars, #26333f / #3b4856 /
+   #cfe0ef rose cells, rgba(108, 195, 255, 0.12) selected rows and tabs). */
 :root {
-  --bg: #10171e;
-  --card: #18222c;
-  --border: #2b3845;
-  --text: #e4ebf1;
-  --muted: #93a2b1;
-  --accent: #6cc3ff;
+  --bg: #141517;
+  --card: #1d1e21;
+  --border: #313338;
+  --text: #ececed;
+  --muted: #a3a5aa;
+  --accent: #c9cbd0; /* rings and outlines around selected and focused things, and links */
   --snow: #9fd8ff;
   --rain: #3f8cff;
   --warm: #ff8a5c;
@@ -21,7 +25,7 @@
 :root { color-scheme: dark; }
 .summary-scroll, .table-wrap, .nws-row, .info .eq, .tabs[data-area-pages] {
   scrollbar-width: thin;
-  scrollbar-color: #2f4058 transparent;
+  scrollbar-color: #3a3c41 transparent;
 }
 .summary-scroll::-webkit-scrollbar, .table-wrap::-webkit-scrollbar,
 .nws-row::-webkit-scrollbar, .info .eq::-webkit-scrollbar,
@@ -31,10 +35,10 @@
 .tabs[data-area-pages]::-webkit-scrollbar-track { background: transparent; }
 .summary-scroll::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb,
 .nws-row::-webkit-scrollbar-thumb, .info .eq::-webkit-scrollbar-thumb,
-.tabs[data-area-pages]::-webkit-scrollbar-thumb { background: #2f4058; border-radius: 4px; }
+.tabs[data-area-pages]::-webkit-scrollbar-thumb { background: #3a3c41; border-radius: 4px; }
 .summary-scroll::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover,
 .nws-row::-webkit-scrollbar-thumb:hover, .info .eq::-webkit-scrollbar-thumb:hover,
-.tabs[data-area-pages]::-webkit-scrollbar-thumb:hover { background: #3f5573; }
+.tabs[data-area-pages]::-webkit-scrollbar-thumb:hover { background: #4f5258; }
 
 body {
   margin: 0;
@@ -58,6 +62,9 @@ a { color: var(--accent); }
   color: var(--text);
   text-wrap: balance;
 }
+/* The WildTour logo in place of a written title */
+.masthead h1.brand { line-height: 0; }
+.brand-logo { display: block; height: clamp(44px, 6vw, 60px); width: auto; overflow: visible; }
 /* A heavy rule under the title, like a section heading */
 .masthead::after {
   content: "";
@@ -80,7 +87,7 @@ a { color: var(--accent); }
   background: var(--card); border: 1px solid var(--border); border-radius: 999px; padding: 5px 14px;
 }
 .area-tab:hover { color: var(--text); border-color: var(--muted); }
-.area-tab.active { color: var(--text); border-color: var(--accent); background: rgba(108, 195, 255, 0.12); }
+.area-tab.active { color: var(--text); border-color: var(--accent); background: rgba(255, 255, 255, 0.08); }
 .area-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .loc-row .refresh, .global-row .refresh { flex: none; }
 /* Small round refresh button just right of the back button */
@@ -179,6 +186,18 @@ body.global-mode .loc-row, body.global-mode .tabs[data-area-pages], body.global-
 .card h3.sub-head { font-size: 0.85rem; font-weight: 600; color: var(--muted); margin: 16px 0 6px; }
 .ml-banner { margin: 0 0 10px; padding: 8px 12px; border: 1px solid #6b5a2a; border-left: 3px solid #ffd166;
   border-radius: 8px; background: rgba(255, 209, 102, 0.08); color: var(--text); font-size: 0.9rem; }
+.save-warning { margin: 10px 0; }
+.ski-backup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 4px 0 16px; }
+.ski-backup label { display: inline-block; }
+.ski-sync { margin: 4px 0 8px; }
+.ski-sync summary { cursor: pointer; }
+.ski-sync[open] summary { margin-bottom: 8px; }
+.ski-sync .fav-btn { margin: 0 6px 6px 0; }
+.sync-steps { margin: 0 0 8px; padding-left: 20px; color: var(--muted); }
+.sync-steps li { margin-bottom: 4px; }
+.sync-form input[name="repo"] { min-width: 15em; }
+.sync-bad { color: #ff8a80; }
+.sync-problem:empty { display: none; }
 .ml-lead-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 6px; }
 .ml-lead-pick .range-bar { margin: 0; }
 .ml-step { margin: 18px 0 2px; font-size: 1.1rem; }
@@ -195,30 +214,71 @@ td.ml-best { background: rgba(95, 211, 163, 0.16); color: var(--text); font-weig
 /* Map: the satellite map fills most of the screen; the window a click opens is in the page's colours */
 /* `isolation` keeps Leaflet's layers (z-index 400 and up) under the drop-down menus */
 /* The Map and Ski Line Map: wider than the page's content on a big screen (centred, up to 1300px),
-   an Info button above the map's top right corner, and the map as tall as the window allows, so
+   and the map as tall as the window allows, so
    the page doesn't scroll while the map is dragged (app.js sets the height, see fitMapHeight).
    The calc is only the starting height, before app.js measures. */
 .map-frame {
   --map-w: max(100%, min(1300px, calc(100vw - 96px)));
   width: var(--map-w); margin-left: calc((100% - var(--map-w)) / 2);
 }
-.map-bar { display: flex; justify-content: flex-end; margin: -38px 0 6px; min-height: 32px; } /* level with the page title */
 .map {
   height: calc(100vh - 170px); min-height: 320px;
-  border: 1px solid var(--border); border-radius: 12px; background: #0b1119; isolation: isolate;
+  border: 1px solid var(--border); border-radius: 12px; background: #0f1012; isolation: isolate;
 }
-.map-info { position: relative; z-index: 600; }
-.map-info summary { list-style: none; user-select: none; }
-.map-info summary::-webkit-details-marker { display: none; }
-.map-info[open] summary { color: var(--text); border-color: var(--muted); }
-.map-info-body {
-  position: absolute; right: 0; top: calc(100% + 6px); width: min(420px, 86vw);
-  padding: 12px 14px; font-size: 0.84rem; color: var(--text);
-  background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+/* Ski Line Map: the map fills the whole window, with the title and the menu over it (and the back
+   and refresh buttons beside the menu). --map-top is where the title ends (set by app.js); the
+   map's controls, side panel and point-picking bar start below it. The title and its shading let
+   clicks and drags through to the map. */
+.corner-tools { display: none; }
+body.skimap-full { overflow: hidden; }
+body.skimap-full header.top { display: none; }
+body.skimap-full main { padding: 0; }
+body.skimap-full .masthead { z-index: 1000; pointer-events: none; }
+body.skimap-full .corner-menus { pointer-events: auto; flex-direction: row; align-items: center; }
+body.skimap-full .corner-tools { display: flex; align-items: center; gap: 8px; }
+body.skimap-full .corner-tools .back, body.skimap-full .corner-tools .refresh { width: 34px; height: 34px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45); }
+/* The logo tucked into the top left corner, the rule only as wide as the logo, and a short shade
+   behind them */
+body.skimap-full .masthead { max-width: none; margin: 0; padding: 10px 14px 0; }
+body.skimap-full .corner-menus { top: 12px; right: 14px; }
+body.skimap-full .masthead::after { display: none; }
+body.skimap-full .masthead h1.brand {
+  display: inline-block; padding-bottom: 6px; border-bottom: 2px solid var(--text);
+  box-shadow: 0 2px 2px -1px rgba(0, 0, 0, 0.6);
 }
-.map-info-body p { margin: 0 0 8px; }
-.map-info-body p:last-child { margin: 0; color: var(--muted); }
-/* On the map pages there's nothing under the map: the footer is in the Info box */
+body.skimap-full .brand-logo { filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.9)) drop-shadow(0 0 8px rgba(0, 0, 0, 0.5)); }
+body.skimap-full #view-skimap::before {
+  content: ""; position: fixed; top: 0; left: 0; right: 0; height: calc(var(--map-top, 90px) - 14px); z-index: 1;
+  pointer-events: none; background: linear-gradient(rgba(20, 21, 23, 0.65), rgba(20, 21, 23, 0));
+}
+body.skimap-full #ski-map {
+  position: fixed; inset: 0; z-index: 0; width: 100%; height: 100vh !important; height: 100dvh !important; min-height: 0;
+  border: 0; border-radius: 0;
+}
+body.skimap-full #ski-map .leaflet-top { top: var(--map-top, 110px); }
+body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-height: calc(100% - var(--map-top, 110px) - 40px); }
+/* The slope shading's colour key (topoMap in app.js), above the layer switcher in the bottom left */
+.slope-key {
+  display: flex; flex-direction: column; gap: 3px; padding: 7px 10px; font: 0.75rem/1.2 var(--body); color: #222;
+  background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4);
+}
+.slope-key span { display: flex; align-items: center; gap: 6px; }
+.slope-key i { width: 14px; height: 10px; border-radius: 2px; opacity: 0.8; }
+.slope-zoom { color: #555; font-size: 0.7rem; }
+/* The Ski Line Map's "Dots show" box (between + / − and the layer switcher) and its key in the
+   bottom right corner (skiDotsControl, drawSkiLegend in app.js), in the slope key's style */
+.ski-dots-box, .ski-legend {
+  display: flex; flex-direction: column; gap: 3px; padding: 7px 10px; font: 0.75rem/1.2 var(--body); color: #222;
+  background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4);
+}
+.ski-dots-box label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.ski-dots-box input { margin: 0; accent-color: #3b82f6; }
+.ski-legend span { display: flex; align-items: center; gap: 6px; }
+.ski-legend .ski-pin { display: inline-block; width: 11px; height: 11px; flex: none; }
+.ski-legend .ski-pin.pwl::after { top: -2px; bottom: -2px; width: 2px; margin-left: -1px; }
+body.skimap-full .ski-pick-bar { top: calc(var(--map-top, 110px) + 12px); }
+body.skimap-full .save-warning { position: relative; z-index: 1001; margin: 10px 16px; }
+/* On the map pages there's nothing under the map (the footer shows on the other pages) */
 body.map-mode main { padding-bottom: 0; }
 body.map-mode footer { display: none; }
 .map-popup .leaflet-popup-content-wrapper, .map-popup .leaflet-popup-tip {
@@ -234,7 +294,7 @@ body.map-mode footer { display: none; }
 .camera-tabs { margin: 0 0 12px; }
 .camera-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .camera { margin: 0; background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-.camera img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #0b1119; }
+.camera img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #0f1012; }
 .camera figcaption { padding: 8px 12px 10px; font-size: 0.85rem; }
 .camera figcaption .muted { display: block; font-size: 0.75rem; margin-top: 2px; }
 /* The resort a cam's picture comes from, on its own line at the bottom of the caption */
@@ -280,24 +340,57 @@ body.map-mode footer { display: none; }
 .plow-last { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
 .plow-last-box { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
 .plow-last-box b { font-size: 1.05rem; }
-.udot-map { height: 400px; border: 1px solid var(--border); border-radius: 12px; background: #0b1119; isolation: isolate; }
+.udot-map { height: 400px; border: 1px solid var(--border); border-radius: 12px; background: #0f1012; isolation: isolate; }
 .plow-dot { display: grid; place-items: center; width: 26px; height: 26px; font-size: 15px; background: #ffb627; border: 2px solid #3a2a00; border-radius: 50%; }
 .plow-dot.old { opacity: 0.5; }
 @media (max-width: 600px) { .plow-last { grid-template-columns: 1fr; } }
 
 /* Ski lines: the markers and their windows on the Ski Line Map */
-.ski-pin { position: relative; box-sizing: border-box; width: 16px; height: 16px; border-radius: 50%; background: #ff5c8a; border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5); }
+/* Solid colour with only a thin dark edge, so pale colours (yellow) still stand out on the topo map */
+.ski-pin { position: relative; box-sizing: border-box; width: 16px; height: 16px; border-radius: 50%; background: #ff5c8a;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6), 0 1px 3px rgba(0, 0, 0, 0.45); }
 /* A persistent slab covers this spot: a red slash across the circle */
 .ski-pin.pwl::after {
-  content: ""; position: absolute; left: 50%; top: -4px; bottom: -4px; width: 3px; margin-left: -1.5px;
-  background: #d62828; border-radius: 2px; transform: rotate(45deg); box-shadow: 0 0 0 1px #fff;
+  content: ""; position: absolute; left: 50%; top: -3px; bottom: -3px; width: 3px; margin-left: -1.5px;
+  background: #d62828; border-radius: 2px; transform: rotate(45deg); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
 }
-.leaflet-tooltip.ski-label { font: 600 0.78rem/1.2 inherit; color: #fff; background: rgba(16, 23, 30, 0.85); border: 0; box-shadow: none; padding: 2px 6px; }
+.leaflet-tooltip.ski-label { font: 600 0.78rem/1.2 inherit; color: #fff; background: rgba(20, 21, 23, 0.85); border: 0; box-shadow: none; padding: 2px 6px; }
 .leaflet-tooltip.ski-label::before { display: none; }
+.ski-labels-off .leaflet-tooltip.ski-label { visibility: hidden; } /* names overlapping when zoomed out (layoutSkiPins) */
+.leaflet-marker-icon.ski-pin-hidden { display: none; } /* a marker grouped under another of the same condition */
 .ski-pop { display: grid; gap: 6px; min-width: 220px; }
+/* A new or changed line's window: a strip along the bottom of the map, at most a third of its height,
+   its sections side by side and scrolled sideways (skiSheet in app.js) */
+.ski-sheet {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 1000; display: flex; max-height: 33%;
+  color: var(--text); font-size: 0.84rem; background: var(--card); border-top: 1px solid var(--border);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45); cursor: auto;
+}
+.ski-sheet-strip { flex: 1; min-width: 0; overflow: auto; overscroll-behavior: contain; scroll-snap-type: x proximity; scroll-padding-inline: 40px; scrollbar-width: thin; }
+.ski-sheet-body.ski-pop { display: flex; align-items: flex-start; gap: 0; width: max-content; min-width: 100%; padding: 12px 40px 10px; box-sizing: border-box; }
+.ski-sheet-part { display: grid; gap: 6px; flex: none; width: 230px; padding: 0 14px; scroll-snap-align: start; border-left: 1px solid var(--border); }
+.ski-sheet-part:first-child { border-left: 0; padding-left: 0; }
+.ski-sheet-part .fav-name { width: 100%; box-sizing: border-box; }
+.ski-sheet-part .ski-chips { margin-bottom: 0; }
+.ski-sheet .ski-save { color: #fff; background: #3d8b5a; border-color: #3d8b5a; }
+.ski-sheet-scroll {
+  position: absolute; top: 50%; z-index: 2; width: 30px; height: 30px; margin-top: -15px; padding: 0; cursor: pointer;
+  font: 1.2rem/1 var(--body); color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 50%;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+.ski-sheet-scroll[data-dir="-1"] { left: 6px; }
+.ski-sheet-scroll[data-dir="1"] { right: 6px; }
+.ski-sheet-scroll[hidden] { display: none; }
+.ski-sheet-close {
+  position: absolute; top: 4px; right: 6px; z-index: 2; width: 28px; height: 28px; padding: 0; cursor: pointer;
+  font: 1.3rem/1 var(--body); color: var(--muted); background: transparent; border: 0; border-radius: 6px;
+}
+.ski-sheet-close:hover { color: var(--text); }
+/* The map's own buttons in the bottom corners are put away while the window is open */
+.leaflet-container:has(.ski-sheet) .leaflet-bottom { display: none; }
 /* A saved line's details down the right side of the map, below the layers button */
 .ski-panel {
-  position: absolute; top: 64px; right: 10px; max-height: calc(100% - 88px); z-index: 900; width: min(340px, calc(100% - 120px));
+  position: absolute; top: 10px; right: 10px; max-height: calc(100% - 40px); z-index: 900; width: min(340px, calc(100% - 120px));
   overflow-y: auto; overscroll-behavior: contain; padding: 12px 14px; color: var(--text);
   background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
@@ -324,6 +417,27 @@ body.map-mode footer { display: none; }
 .ski-pop-avy-row > svg:first-child { width: 64px; height: 50px; }
 .ski-pop-problem { display: flex; flex-direction: column; align-items: center; gap: 1px; font-size: 0.7rem; line-height: 1.1; text-align: center; max-width: 76px; }
 .ski-pop-tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* "Show on map": a small sliding switch for whether a line's marker shows (pinSwitch in app.js) */
+.pin-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 0.75rem; color: var(--muted); cursor: pointer; user-select: none; }
+.pin-switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.pin-track { position: relative; width: 28px; height: 16px; flex: none; border-radius: 999px; background: var(--border); transition: background 0.15s; }
+.pin-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: transform 0.15s, background 0.15s; }
+.pin-switch input:checked + .pin-track { background: #3d8b5a; }
+.pin-switch input:checked + .pin-track::after { transform: translateX(12px); background: #fff; }
+.pin-switch input:focus-visible + .pin-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pin-switch:has(input:disabled) { opacity: 0.45; cursor: default; }
+.fav-tools .pin-switch { margin-left: 4px; }
+/* "Skied": a little skier, very dark until clicked, then light with a green ✓ Skied beside it
+   (skiedToggle in app.js), always side by side with the Show on map switch (.line-marks) */
+.line-marks { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.fav-tools .line-marks { margin-left: 4px; }
+.skied-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 1px 3px; font: inherit; font-size: 0.75rem;
+  color: var(--muted); background: transparent; border: 0; border-radius: 6px; cursor: pointer; }
+.skis-icon { width: 20px; height: 20px; flex: none; color: #2a2c30; filter: drop-shadow(0 0 0.5px #5a5d63); transition: color 0.15s; }
+.skied-toggle:hover .skis-icon { color: #45484e; }
+.skied-toggle.on .skis-icon { color: #f1f2f4; filter: none; }
+.skied-toggle.on span { color: #5fd38a; font-weight: 600; }
+.skied-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .ski-pop-tools .fav-name { flex: 1; min-width: 0; }
 .ski-pop > .fav-name { width: 100%; }
 /* Optional other aspects and elevation bands in a new line's window */
@@ -347,7 +461,7 @@ body.map-mode footer { display: none; }
 .chart-tip {
   position: fixed; z-index: 2000; pointer-events: none; opacity: 0; transition: opacity 0.12s;
   max-width: 300px; padding: 8px 10px; font-size: 0.8rem; line-height: 1.35; color: var(--text);
-  background: rgba(16, 23, 30, 0.96); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+  background: rgba(20, 21, 23, 0.96); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
 }
 .chart-tip b { display: block; margin-bottom: 4px; font-size: 0.82rem; }
 .tip-row { display: flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; }
@@ -373,14 +487,14 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 /* A line's photos: a grid of thumbnails, each with × to remove; tapped, one opens full size */
 .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
 .photo { position: relative; margin: 0; min-width: 0; }
-.photo-open { display: block; width: 100%; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0b1119; cursor: zoom-in; }
+.photo-open { display: block; width: 100%; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0f1012; cursor: zoom-in; }
 .photo-open img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
 .photo-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .photo-remove {
   position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; padding: 0; cursor: pointer;
-  font: 1rem/1 var(--body); color: #fff; background: rgba(16, 23, 30, 0.75); border: 0; border-radius: 50%;
+  font: 1rem/1 var(--body); color: #fff; background: rgba(20, 21, 23, 0.75); border: 0; border-radius: 50%;
 }
-.photo-remove:hover { background: rgba(16, 23, 30, 0.95); }
+.photo-remove:hover { background: rgba(20, 21, 23, 0.95); }
 .photo figcaption { margin-top: 3px; }
 .photo-viewer {
   position: fixed; inset: 0; z-index: 3000; display: grid; place-items: center;
@@ -393,13 +507,13 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 .pv-close { top: 16px; right: 16px; }
 .pv-prev { left: 16px; top: 50%; transform: translateY(-50%); }
 .pv-next { right: 16px; top: 50%; transform: translateY(-50%); }
-.pv-count { position: absolute; bottom: 12px; left: 0; right: 0; text-align: center; color: #c9d4e2; }
+.pv-count { position: absolute; bottom: 12px; left: 0; right: 0; text-align: center; color: #d2d3d6; }
 /* A line's GPS tracks: the list, a map of them, and the ways to add one */
 .track-swatch { flex: none; width: 18px; height: 4px; border-radius: 2px; align-self: center; }
 .line-tracks [data-act="zoom"] { font-size: 0.85rem; }
 .track-vert { color: var(--text); font-variant-numeric: tabular-nums; }
 .line-tracks .track-download { padding: 2px 10px; }
-.track-map { height: 340px; margin: 4px 0 10px; border: 1px solid var(--border); border-radius: 10px; background: #0b1119; isolation: isolate; }
+.track-map { height: 340px; margin: 4px 0 10px; border: 1px solid var(--border); border-radius: 10px; background: #0f1012; isolation: isolate; }
 .track-map.drawing { cursor: crosshair; outline: 2px solid var(--avy-spot); outline-offset: 1px; }
 .track-map.drawing .leaflet-interactive { cursor: crosshair; }
 .track-tools, .track-draw { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
@@ -423,7 +537,7 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 /* The avalanche forecast on each ski line: North American Public Avalanche Danger Scale colors */
 :root {
   --d1: #50b848; --d2: #fff200; --d3: #f7941e; --d4: #ed1c24; --d5: #231f20;
-  --avy-nr: #3b4856; --avy-off: #26333f; --avy-on: #cfe0ef; --avy-spot: #ff5c8a;
+  --avy-nr: #45474c; --avy-off: #2b2d31; --avy-on: #d6d7da; --avy-spot: #ff5c8a;
 }
 .avy { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
 .avy-head { display: flex; justify-content: space-between; align-items: start; gap: 10px; }
@@ -440,7 +554,7 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 .avy .band .val { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .avy .sw { flex: none; width: 13px; height: 13px; border-radius: 3px; border: 1px solid var(--muted); }
 /* The forecaster's bottom line, then each problem: its rose beside its name and write-up */
-.avy-bottom { padding: 8px 12px; border-left: 3px solid var(--accent); background: rgba(108, 195, 255, 0.06); border-radius: 0 6px 6px 0; }
+.avy-bottom { padding: 8px 12px; border-left: 3px solid var(--accent); background: rgba(255, 255, 255, 0.05); border-radius: 0 6px 6px 0; }
 .avy-bottom p { margin: 2px 0 0; font-size: 0.9rem; line-height: 1.45; }
 .avy-label { font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 /* Each problem's rose beside the danger mountain, small, with its name under it */
@@ -536,21 +650,21 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 .guide .sw.mid { height: 16px; }
 .guide .sw.low { height: 9px; }
 .guide .sw.moons { width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; }
-.guide .sw.moons svg { width: 12px; height: 12px; fill: rgba(16, 23, 30, 0.5); }
+.guide .sw.moons svg { width: 12px; height: 12px; fill: rgba(20, 21, 23, 0.5); }
 .guide .sw.stack { width: 14px; height: 24px; display: inline-flex; flex-direction: column; overflow: hidden; }
 .guide .sw.stack i { flex: 1; }
 .guide .sw.stack i:first-child { flex: 0 0 9px; border-top: 2px solid #ff6b8b; }
 .guide svg.ln { width: 46px; height: 12px; }
 .guide svg.bracket { width: 52px; height: 22px; }
 .guide svg.wind-ic { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-.guide .mono { font-size: 0.68rem; font-weight: 600; color: #c9d4e2; white-space: nowrap; }
+.guide .mono { font-size: 0.68rem; font-weight: 600; color: #d2d3d6; white-space: nowrap; }
 .guide .pill { font-size: 0.66rem; color: var(--text); border: 1px solid var(--accent); border-radius: 999px; padding: 1px 7px; }
 .guide .tile-demo { font-size: 0.85rem; font-weight: 600; color: var(--snow); border: 1px solid var(--accent); border-radius: 7px; padding: 2px 7px; }
 .guide .tile-demo.measured-demo { color: var(--text); border-color: var(--border); border-left: 3px solid var(--snow); }
 /* A tiny picture of a chart's dimmed "earlier today" section and its Now line */
 .guide .now-demo { display: inline-flex; align-items: stretch; height: 22px; border-left: 0; font-size: 0.55rem; }
-.guide .now-demo i { width: 22px; background: rgba(139, 155, 176, 0.25); border-right: 1px dashed #e6edf5; }
-.guide .now-demo b { align-self: flex-start; padding-left: 3px; color: #e6edf5; }
+.guide .now-demo i { width: 22px; background: rgba(154, 156, 161, 0.25); border-right: 1px dashed #ececed; }
+.guide .now-demo b { align-self: flex-start; padding-left: 3px; color: #ececed; }
 
 /* Placeholder card for a tab that isn't built yet */
 /* Beta Snow Summary on the Backcountry Ski Metrics tab */
@@ -653,7 +767,7 @@ main { max-width: 1100px; margin: 0 auto; padding: 0 16px 32px; }
 /* The measured snow with the station's snow water (SWE) small beside it; the SWE drops below if there is no room */
 .snow-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 5px; }
 .snow-col .swe { color: #4f9dff; font-size: 0.68rem; font-weight: 600; white-space: nowrap; } /* darker blue than the snow number */
-.snow-col .model { color: #c9d4e2; font-size: 0.82rem; font-weight: 500; white-space: nowrap; }
+.snow-col .model { color: #d2d3d6; font-size: 0.82rem; font-weight: 500; white-space: nowrap; }
 .snow-col .model-word { color: var(--muted); font-size: 0.62rem; font-weight: 400; } /* the word, smaller than its number */
 .measured-note { margin: -8px 0 14px; }
 .measured-note:empty { display: none; }
@@ -667,7 +781,7 @@ button.tile { font: inherit; color: inherit; text-align: left; width: 100%; curs
 .day-row {
   display: grid; grid-auto-flow: column; grid-auto-columns: minmax(54px, 1fr); gap: 6px;
   overflow-x: auto; padding-bottom: 6px; margin-bottom: 10px;
-  scrollbar-width: thin; scrollbar-color: #2f4058 transparent;
+  scrollbar-width: thin; scrollbar-color: #3a3c41 transparent;
 }
 .day {
   font: inherit; color: inherit; cursor: pointer;
@@ -697,7 +811,7 @@ button.tile { font: inherit; color: inherit; text-align: left; width: 100%; curs
 .summary-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chart-wrap.summary { height: 225px; }
 .line-key .box { display: inline-block; width: 12px; height: 12px; border-radius: 2px; }
-.line-key svg.moon { width: 12px; height: 12px; fill: #c9d4e2; }
+.line-key svg.moon { width: 12px; height: 12px; fill: #d2d3d6; }
 
 /* Charts */
 .chart-wrap { position: relative; height: 260px; }
@@ -711,7 +825,7 @@ button.tile { font: inherit; color: inherit; text-align: left; width: 100%; curs
 }
 .line-key span { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .line-key svg { width: 34px; height: 10px; }
-.line-key line { stroke: #c9d4e2; }
+.line-key line { stroke: #d2d3d6; }
 .line-key line.sky { stroke: url(#sky-gradient); }
 .line-key line.wind { stroke: #6cc3ff; }
 .line-key line.warm { stroke: #ff7a5c; }
@@ -735,8 +849,8 @@ td.rain { color: var(--rain); }
 .arrow { display: inline-block; }
 /* Station rows are buttons that pick which station's detail shows below */
 .pick-row { cursor: pointer; }
-.pick-row:hover td { background: rgba(139, 155, 176, 0.08); }
-.pick-row.active td { background: rgba(108, 195, 255, 0.12); }
+.pick-row:hover td { background: rgba(154, 156, 161, 0.08); }
+.pick-row.active td { background: rgba(255, 255, 255, 0.08); }
 .pick-row.active td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .pick-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Weather Stations page: a station's charts and readings, opened in a row right under it. app.js

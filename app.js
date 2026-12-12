@@ -316,7 +316,7 @@ const track = (tabs, url) => { tabs.forEach(t => tabDownloads[t].add(new URL(url
 // one of its forecast points. In index.html, <span data-fill="main"> is filled with the text
 // for "main" below, and an element with data-area="solitude" only shows on the Solitude page.
 function showArea() {
-  document.title = `${LINE ? LINE.name : AREA.name} · Wasatch Backcountry Ski Weather Forecast`;
+  document.title = `${LINE ? LINE.name : AREA.name} · WildTour`;
   // A tab for every resort in AREAS beside the refresh button, the one being shown highlighted.
   // They scroll sideways when there is not room for them all.
   const nav = document.getElementById("loc-name");
@@ -329,12 +329,12 @@ function showArea() {
       `${POINT.lat.toFixed(4)}, ${POINT.lon.toFixed(4)} · ${locations[0].elevation_ft.toLocaleString()} ft</a>`
     : Object.entries(AREAS).map(([key, a]) =>
       `<a class="area-tab${key === AREA_KEY ? " active" : ""}" href="?area=${key}"${key === AREA_KEY ? ' aria-current="page"' : ""}>${a.name}</a>`).join("");
-  if (POINT) document.getElementById("resort-forecasts").classList.remove("active");
+  document.getElementById("resort-forecasts").classList.toggle("active", !POINT && AREA_KEY === "alta"); // ticked on Alta's page only
   nav.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  // The same resorts under "Resort Forecasts" in the three-line menu, each opening on its Forecast
-  // tab. The arrow beside "Resort Forecasts" shows and hides them.
+  // The other resorts under "Alta Forecast" in the three-line menu, each opening on its Forecast
+  // tab. The arrow beside "Alta Forecast" shows and hides them.
   const resortList = document.getElementById("resort-list");
-  resortList.innerHTML = Object.entries(AREAS).map(([key, a]) =>
+  resortList.innerHTML = Object.entries(AREAS).filter(([key]) => key !== "alta").map(([key, a]) =>
     `<a class="tab${key === AREA_KEY ? " active" : ""}" href="?area=${key}">${a.name}</a>`).join("");
   const toggle = document.getElementById("resort-toggle");
   toggle.onclick = () => {
@@ -345,7 +345,7 @@ function showArea() {
   nav.onclick = e => {
     const a = e.target.closest("a");
     if (!a || a.getAttribute("href") === "?#map" || a.getAttribute("href") === "?#skimap") return; // a map spot's or line's own tab goes back to its map
-    a.href = a.getAttribute("href").split("#")[0] + (["#favorites", "#storms", "#mountains", "#cameras", "#allstations", "#udot", "#map", "#skimap", "#skilines"].includes(location.hash) ? "" : location.hash);
+    a.href = a.getAttribute("href").split("#")[0] + (["#favorites", "#storms", "#mountains", "#cameras", "#allstations", "#udot", "#map", "#skimap", "#skilines", "#mapguide"].includes(location.hash) ? "" : location.hash);
   };
   document.querySelector(".tabs[data-area-pages]").setAttribute("aria-label", `${AREA.name} pages`);
 
@@ -404,6 +404,8 @@ async function getForecast(locs, quiet = false) {
     return "https://api.open-meteo.com/v1/forecast?" + p;
   };
 
+  // A western spot's snow climate (coastal ratio cap) is settled before its snow is worked out
+  await Promise.all(locs.map(l => knowSnowClimate(l.lat, l.lon)));
   let url = build(HOURLY_VARS), data;
   try {
     data = await apiJson(url, { cache: "no-store" });
@@ -432,10 +434,120 @@ const modelsUrl = locs => "https://api.open-meteo.com/v1/forecast?" + new URLSea
   temperature_unit: "fahrenheit",
   wind_speed_unit: "mph",
 });
+// ---------- Kept downloads (IndexedDB) ----------
+// Downloads worth keeping between visits (older model runs, avalanche forecasts and zones) are kept
+// in IndexedDB, which holds far more than localStorage. They used to sit in localStorage, where they
+// could fill its ~5 MB and leave no room to save a ski line, so any left there are cleared out on load.
+// Every call here is best-effort: if IndexedDB can't be used, nothing is kept and nothing breaks.
+const CACHE_DB = "wasatch-cache", CACHE_STORE = "kv";
+let cacheDbOpen = null;
+function cacheDb() {
+  cacheDbOpen ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open(CACHE_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(CACHE_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => { cacheDbOpen = null; reject(req.error); };
+  });
+  return cacheDbOpen;
+}
+async function cacheCall(mode, act) {
+  try {
+    const db = await cacheDb();
+    return await new Promise((resolve, reject) => {
+      const req = act(db.transaction(CACHE_STORE, mode).objectStore(CACHE_STORE));
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return undefined;
+  }
+}
+const cacheGet = key => cacheCall("readonly", s => s.get(key));
+const cacheSet = (key, value) => cacheCall("readwrite", s => s.put(value, key));
+const cacheDelete = key => cacheCall("readwrite", s => s.delete(key));
+const cacheKeys = async () => (await cacheCall("readonly", s => s.getAllKeys())) || [];
+// Downloads kept in localStorage by earlier versions of the page, cleared once
+try {
+  Object.keys(localStorage).filter(k => k.startsWith("wasatch-run-v1:") || k.startsWith("wasatch-avy-v1:")).forEach(k => localStorage.removeItem(k));
+} catch { /* storage blocked */ }
+
+// ---------- Recent runs blended ----------
+// A model's new run can swing a forecast a long way from its last one, near and far out. To steady
+// it, the GFS's and NBM's snow water at each hour is a weighted average of the latest run (50%), the
+// whole run from 00 UTC yesterday (30%) and the one from 00 UTC the day before (20%), counting only
+// the runs that reach that hour (older runs end sooner). Older runs come from Open-Meteo's Single
+// Runs API and never change, so each is downloaded once per spot and kept in this browser
+// (IndexedDB, see cacheGet) until it is too old to use. The models' average and every snow figure use the blend.
+const LAG_MODELS = ["gfs_seamless", "ncep_nbm_conus"];
+const LAG_WEIGHTS = [0.5, 0.3, 0.2]; // latest run, one day older, two days older
+const RUN_STORE = "wasatch-run-v1:", RUN_KEEP_DAYS = 4;
+const runsPending = new Map(); // downloads under way, so two asks for one run share a download
+// The two older runs, as Open-Meteo names them ("2026-12-11T00:00", UTC)
+function lagRuns() {
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+  return [1, 2].map(n => new Date(today.getTime() - n * 86400000).toISOString().slice(0, 16));
+}
+// Drops kept runs that are too old to be used any more
+async function pruneRuns() {
+  const oldest = new Date(Date.now() - RUN_KEEP_DAYS * 86400000).toISOString().slice(0, 16);
+  for (const k of await cacheKeys()) if (String(k).startsWith(RUN_STORE) && String(k).split("|")[1] < oldest) await cacheDelete(k);
+}
+pruneRuns();
+// One older run's snow water at `loc` for `model`: { t: [local times], v: [inches] }, from the
+// browser when it has it, otherwise downloaded once and kept
+async function olderRun(loc, model, run) {
+  const key = `${RUN_STORE}${model}|${run}|${loc.lat.toFixed(3)},${loc.lon.toFixed(3)},${Math.round(loc.elevation_ft)}`;
+  const saved = await cacheGet(key);
+  if (saved) return saved;
+  if (!runsPending.has(key)) {
+    runsPending.set(key, (async () => {
+      const url = "https://single-runs-api.open-meteo.com/v1/forecast?" + new URLSearchParams({
+        ...pointParams([loc]), hourly: "snowfall_water_equivalent", models: model, run, forecast_days: 16, precipitation_unit: "inch",
+      });
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const h = (await res.json()).hourly;
+      const kept = { t: h.time, v: h.snowfall_water_equivalent.map(x => (x == null ? null : Math.round(x * 1000) / 1000)) };
+      await cacheSet(key, kept);
+      return kept;
+    })().finally(() => runsPending.delete(key)));
+  }
+  return runsPending.get(key);
+}
+// Adds the older runs to a model download (`data`, one entry per location in `locs`) as
+// data[li].lagged = { model: [older run's Map(time -> inches), …] }. Only the first location is
+// blended on a page with several, since its figures are the ones shown everywhere but the
+// snowfall-by-model charts. A run that can't be had is left out of the blend.
+async function addOlderRuns(data, locs) {
+  if (!data?.[0] || !locs[0]) return data;
+  const runs = lagRuns();
+  const lagged = {};
+  await Promise.all(LAG_MODELS.map(async m => {
+    const got = await Promise.all(runs.map(run => olderRun(locs[0], m, run).catch(err => { console.warn(`Older ${m} run unavailable`, err); return null; })));
+    lagged[m] = got.map(g => (g ? new Map(g.t.map((t, i) => [t, g.v[i]])) : null));
+  }));
+  data[0].lagged = lagged;
+  return data;
+}
+// One hour's snow water from the latest run blended with the older runs (LAG_WEIGHTS), counting
+// only the runs that reach it; none where the latest run doesn't reach it
+function blendRuns(latest, older, time) {
+  if (latest == null) return null;
+  let sum = latest * LAG_WEIGHTS[0], weight = LAG_WEIGHTS[0];
+  older.forEach((run, k) => {
+    const v = run?.get(time);
+    if (v != null) { sum += v * LAG_WEIGHTS[k + 1]; weight += LAG_WEIGHTS[k + 1]; }
+  });
+  return sum / weight;
+}
+const modelsWithRuns = (loc, d) => addOlderRuns([].concat(d), [loc]);
+
 async function loadModels(locs) {
   try {
-    // The Forecast tab's averages come from these as well as the Spaghettis tab's lines
-    modelData = [].concat(await apiJson(track(["forecast", "models"], modelsUrl(locs)), { cache: "no-store" }));
+    // The Forecast tab's averages come from these as well as the Spaghettis tab's lines, with the
+    // first location's GFS and NBM blended with their older runs
+    modelData = await addOlderRuns([].concat(await apiJson(track(["forecast", "models"], modelsUrl(locs)), { cache: "no-store" })), locs);
     applyModelAverages();
     if (allRows.length) {
       renderNow(allRows, currentObs); // snow tiles switch to the model average
@@ -478,13 +590,56 @@ function applyModelAverages() {
 // ---------- Snow math ----------
 const fToK = f => (f - 32) * 5 / 9 + 273.15;
 
-// Kuchera snow-to-liquid ratio: based on the warmest temperature in the column.
-function kucheraSLR(tempsF) {
+// Kuchera snow-to-liquid ratio: based on the warmest temperature in the column. `cap` is the
+// highest ratio allowed where the spot is (see snowRatioCap).
+function kucheraSLR(tempsF, cap = SLR_MAX) {
   const valid = tempsF.filter(t => t != null && !Number.isNaN(t));
-  if (!valid.length) return 10;
+  if (!valid.length) return Math.min(10, cap);
   const tmaxK = fToK(Math.max(...valid));
   const slr = tmaxK > 271.16 ? 12 + 2 * (271.16 - tmaxK) : 12 + (271.16 - tmaxK);
-  return Math.min(Math.max(slr, 3), 30); // keep within a realistic range
+  return Math.min(Math.max(slr, 3), cap); // keep within a realistic range
+}
+
+// ---------- Snow climate: a lower ratio cap for the coastal ranges ----------
+// Pacific storms bring wet, heavy, rimed snow that stays dense even in cold air, so Kuchera's cold-air
+// ratios (up to 30:1) overstate it badly. Spots in a maritime avalanche zone are held to 12:1, and
+// the drier side of the coastal ranges to 15:1; everywhere else (Utah, Idaho, Wyoming, Colorado,
+// Montana…) keeps the full Kuchera ratio. Which is which comes from the avalanche forecast zone
+// the spot is in (the zones' outlines, from avalanche.org, see avyZoneAt); a spot outside every zone,
+// or checked before the outlines have loaded, is placed by the Cascade and Sierra crests instead.
+const SLR_MAX = 30, SLR_MARITIME = 12, SLR_COASTAL_DRY = 15;
+const PACIFIC_LON = -116.5; // spots east of this are never coastal, and are never looked up
+let avyZonesData = null;    // the zones' outlines once loaded, for looking spots up without waiting
+function snowRatioCap(lat, lon) {
+  if (lat == null || lon == null || lon > PACIFIC_LON) return SLR_MAX;
+  const zone = avyZonesData && zoneAt(avyZonesData, lat, lon);
+  if (zone) {
+    const { center_id: c, name } = zone.properties;
+    if (c === "NWAC") return /^East Slopes/.test(name) ? SLR_COASTAL_DRY : SLR_MARITIME;
+    if (["SAC", "MSAC", "COAA"].includes(c)) return SLR_MARITIME; // Tahoe Sierra, Mt Shasta, Central Oregon
+    if (["ESAC", "BAC"].includes(c)) return SLR_COASTAL_DRY;       // the Sierra's east side
+    return SLR_MAX;
+  }
+  // Outside every zone: west of the Cascade crest in Washington and Oregon, or of the Sierra crest
+  // (a straight line from Mt Shasta through Tahoe to Mt Whitney) in California, is maritime; the
+  // half degree or so east of either crest is the drier side
+  if (lat >= 42 && lat <= 49.5) return lon < -121.2 ? SLR_MARITIME : lon < -120.3 ? SLR_COASTAL_DRY : SLR_MAX;
+  if (lat >= 35.5 && lat < 42) {
+    const crest = -120.2 + (39 - lat) * 0.76;
+    return lon < crest ? SLR_MARITIME : lon < crest + 0.6 ? SLR_COASTAL_DRY : SLR_MAX;
+  }
+  return SLR_MAX;
+}
+// Makes sure a western spot's avalanche zone is known before its snow is worked out (the zones'
+// outlines are kept for a day, so this is usually instant). Never throws: the crest line stands in.
+async function knowSnowClimate(lat, lon) {
+  if (lat == null || lon == null || lon > PACIFIC_LON) return;
+  try { await avyZoneAt(lat, lon); } catch { /* the crest line is used instead */ }
+}
+// An Open-Meteo answer's hourly rows, after its spot's snow climate is known
+async function rowsOf(resp) {
+  await knowSnowClimate(resp.latitude, resp.longitude);
+  return hourRows(resp.hourly, resp);
 }
 
 function processForecast(data) {
@@ -493,7 +648,7 @@ function processForecast(data) {
   const nowKey = (data.current?.time || h.time[0]).slice(0, 13);
   let start = h.time.findIndex(t => t.slice(0, 13) >= nowKey);
   if (start < 0) start = 0;
-  const rows = hourRows(h);
+  const rows = hourRows(h, data);
   const forecast = rows.slice(start);
   // The response also covers today's hours before now. They ride along as `.earlier`: the
   // model's record of the day so far, which the daily forecast shows shaded.
@@ -503,8 +658,10 @@ function processForecast(data) {
 }
 
 // One row per hour of an Open-Meteo `hourly` block, with the snow calculation applied.
-// Fields the block doesn't include come out as null.
-function hourRows(h) {
+// Fields the block doesn't include come out as null. `at` is the whole answer, whose latitude and
+// longitude set the snow ratio's cap (snowRatioCap); without it there is no coastal cap.
+function hourRows(h, at = null) {
+  const cap = snowRatioCap(at?.latitude, at?.longitude);
   const get = (k, i) => (h[k] ? h[k][i] : null);
   const rows = [];
   for (let i = 0; i < h.time.length; i++) {
@@ -517,7 +674,7 @@ function hourRows(h) {
       get("temperature_700hPa", i), get("temperature_650hPa", i),
       get("temperature_600hPa", i), get("temperature_550hPa", i), get("temperature_500hPa", i),
     ];
-    const slr = kucheraSLR(columnTemps);
+    const slr = kucheraSLR(columnTemps, cap);
     const snow = swe * slr;
 
     rows.push({
@@ -860,7 +1017,7 @@ async function renderStormResults() {
       const [file, hist] = await Promise.all([apiJson(area.snow.file, { cache: "no-store" }),
         apiJson(histUrl, { cache: "no-store" })]);
       const m = parseMeasured(file, area.snow);
-      const rows = hourRows(hist.hourly);
+      const rows = await rowsOf(hist);
       const nowKey = hourKeyIn(loc.timezone)(Date.now());
       const daily = new Map();
       rows.forEach(r => daily.set(r.time.slice(0, 10), (daily.get(r.time.slice(0, 10)) || 0) + (r.snow || 0)));
@@ -1295,8 +1452,6 @@ window.addEventListener("resize", () => {
     m?.invalidateSize();
   }
 });
-// Each map's Info box ends with the page's footer, which the map pages hide
-document.querySelectorAll(".map-info-site").forEach(p => { p.innerHTML = document.querySelector("footer")?.innerHTML ?? ""; });
 
 function showMap(on) {
   if (!on) { map?.closePopup(); return; }
@@ -1319,11 +1474,27 @@ function showMap(on) {
 
 // A map in element `elId` with the base maps, contour lines and switcher described above, opening
 // where it was last left (saved under `viewKey`, in this browser only). Used by the Map and the Ski Line Map.
-function topoMap(elId, viewKey) {
+// The slope shading's colour bands (topoMap), and the 3DEP rendering rule that draws them: slope in
+// degrees, sorted into the bands (0 below 27°, see-through), then coloured
+const SLOPE_BANDS = [
+  { from: 27, to: 30, rgb: "255,235,0", label: "27–30°" },
+  { from: 30, to: 35, rgb: "255,150,0", label: "30–35°" },
+  { from: 35, to: 45, rgb: "230,20,20", label: "35–45°" },
+  { from: 45, to: 55, rgb: "140,0,160", label: "45–55°" },
+  { from: 55, to: 90, rgb: "40,60,200", label: "55°+" },
+];
+const SLOPE_RULE = JSON.stringify({ rasterFunction: "Colormap", rasterFunctionArguments: {
+  Colormap: SLOPE_BANDS.map((b, i) => [i + 1, ...b.rgb.split(",").map(Number)]),
+  Raster: { rasterFunction: "Remap", rasterFunctionArguments: {
+    InputRanges: [0, 27, ...SLOPE_BANDS.flatMap(b => [b.from, b.to])],
+    OutputValues: [0, ...SLOPE_BANDS.map((b, i) => i + 1)],
+    Raster: { rasterFunction: "Slope Degrees" } } } } });
+// `between`, if given, adds a control of the caller's between the layer switcher and + / −
+function topoMap(elId, viewKey, between = null) {
   let view = { lat: 40.595, lon: -111.62, zoom: 12 }; // the Cottonwoods
   try { Object.assign(view, JSON.parse(localStorage.getItem(viewKey)) || {}); } catch { /* first visit */ }
   // Popups are closed by hand, so a click that closes one does not open another
-  const map = L.map(elId, { closePopupOnClick: false }).setView([view.lat, view.lon], view.zoom);
+  const map = L.map(elId, { closePopupOnClick: false, zoomControl: false }).setView([view.lat, view.lon], view.zoom);
   // The National Map's base maps, picked with the switcher in the top right corner of the map.
   // Topo opens first. Hybrid is the imagery with roads, trails, place names and contour lines drawn over it. All
   // have detail down to zoom 16; one level more just enlarges it.
@@ -1350,19 +1521,51 @@ function topoMap(elId, viewKey) {
       });
     },
   }))("", { minZoom: 10, maxZoom: 17, opacity: 0.3, attribution: "Contours: USGS 3DEP" }); // faint, so the imagery shows through
-  const overlays = { "Contour lines": contours };
+  // Slope angle shading, the way avalanche maps show it: see-through below 27°, then yellow, orange,
+  // red, purple and blue as it steepens (SLOPE_BANDS). Drawn by the same 3DEP elevation service the
+  // ski lines' slope comes from (its "Slope Degrees", about 10 m detail), coloured on the server.
+  // Slope is worked out at the size of the picture asked for, so each square is asked for at twice
+  // its size, and the layer only shows from zoom 12 in, where that is 19 m or finer.
+  const slope = new (L.TileLayer.extend({
+    getTileUrl(c) {
+      const size = 40075016.68557849 / 2 ** c.z, edge = 20037508.342789244;
+      const xmin = -edge + c.x * size, ymax = edge - c.y * size;
+      return `${USGS_ELEVATION.replace(/identify$/, "exportImage")}?` + new URLSearchParams({
+        bbox: [xmin, ymax - size, xmin + size, ymax].join(","), bboxSR: 3857, imageSR: 3857,
+        size: "512,512", format: "png32", noData: 0, f: "image", renderingRule: SLOPE_RULE,
+      });
+    },
+  }))("", { minZoom: 12, maxZoom: 17, opacity: 0.45, attribution: "Slope: USGS 3DEP" });
+  const overlays = { "Contour lines": contours, "Slope angle": slope };
   if (view.contours !== false) contours.addTo(map);
-  L.control.layers(bases, overlays, { position: "topright" }).addTo(map);
+  if (view.slope) slope.addTo(map);
+  // The bottom left corner, from the bottom up: the layer switcher, + and − (added after it, so
+  // Leaflet stacks them above), and the slope key above those while it shows
+  L.control.layers(bases, overlays, { position: "bottomleft" }).addTo(map);
+  between?.(map);
+  L.control.zoom({ position: "bottomleft" }).addTo(map);
+  // The slope colours' key, above the layer switcher while the shading is on
+  const key = L.control({ position: "bottomleft" });
+  key.onAdd = () => {
+    const div = L.DomUtil.create("div", "slope-key");
+    div.innerHTML = `<b>Slope</b>${SLOPE_BANDS.map(b => `<span><i style="background:rgb(${b.rgb})"></i>${b.label}</span>`).join("")}
+      ${map.getZoom() < 12 ? '<em class="slope-zoom">Zoom in to see it</em>' : ""}`;
+    return div;
+  };
+  const showKey = () => { key.remove(); if (map.hasLayer(slope)) key.addTo(map); };
+  map.on("zoomend", () => { if (map.hasLayer(slope)) showKey(); });
   let base = bases[view.base] ? view.base : "Topo";
   const save = () => {
     const c = map.getCenter();
     try {
-      localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base, contours: map.hasLayer(contours) }));
+      localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
+        contours: map.hasLayer(contours), slope: map.hasLayer(slope) }));
     } catch { /* not saved */ }
   };
   map.on("moveend", save);
   map.on("baselayerchange", e => { base = e.name; save(); });
-  map.on("overlayadd overlayremove", save);
+  map.on("overlayadd overlayremove", () => { save(); showKey(); });
+  showKey();
   return map;
 }
 
@@ -1392,8 +1595,8 @@ async function openSpotForecast(latlng) {
     const loc = pointLoc(lat, lon, ft);
     const [[fc], md, hist] = await Promise.all([
       getForecast([loc], true),
-      apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => [].concat(d)).catch(() => null), // GFS alone if it fails
-      apiJson(historyUrl(loc), { cache: "no-store" }).then(h => hourRows(h.hourly)).catch(() => []),
+      apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => modelsWithRuns(loc, d)).catch(() => null), // GFS alone if it fails
+      apiJson(historyUrl(loc), { cache: "no-store" }).then(rowsOf).catch(() => []),
     ]);
     if (!map.hasLayer(popup)) return; // closed while it loaded
     const rows = processForecast(fc);
@@ -1410,7 +1613,7 @@ async function openSpotForecast(latlng) {
     box.addEventListener("click", () => {
       if (!scrolled) location.href = `?lat=${lat}&lon=${lon}&ft=${Math.round(ft)}`;
     });
-    spotSaveButton(box.querySelector(".map-spot-save"), lat, lon, ft);
+    // No "Save to a list" while the saved-spot lists are off the menu (spotSaveButton puts it back)
     box.classList.add("ready");
   } catch (err) {
     console.warn("Spot forecast unavailable", err);
@@ -1441,7 +1644,15 @@ let skiStopPicking = null; // ends that, for leaving the page mid-way
 const skiData = new Map(); // line id -> forecast (see spotForecast) or { failed: true }
 let skiUrls = []; // the downloads behind the page, for the refresh button
 
+// Saved lines (with their links and tracks) live in localStorage under SKI_LINES_KEY, with the time
+// of the last save under SKI_SAVED_AT_KEY. Every save is also copied into IndexedDB (SKI_LINES_COPY),
+// and on load that copy puts the lines back if localStorage lost them or missed a later save. If
+// localStorage refuses a save even after clearing room, the lines are kept in memory for this visit
+// (skiLinesUnsaved), the copy still holds them, and a warning says so. Lines only go when removed.
+const SKI_SAVED_AT_KEY = "wasatch-ski-lines-saved-v1", SKI_LINES_COPY = "keep:ski-lines";
+let skiLinesUnsaved = null;
 function loadSkiLines() {
+  if (skiLinesUnsaved) return structuredClone(skiLinesUnsaved);
   try {
     const lines = JSON.parse(localStorage.getItem(SKI_LINES_KEY));
     return Array.isArray(lines) ? lines : [];
@@ -1449,7 +1660,302 @@ function loadSkiLines() {
     return [];
   }
 }
-const saveSkiLines = lines => { try { localStorage.setItem(SKI_LINES_KEY, JSON.stringify(lines)); } catch { /* not saved */ } };
+// Removed lines and photos (id -> when), so syncing removes them on the other devices too
+const SKI_GONE_KEY = "wasatch-ski-gone-v1";
+const loadGone = () => { try { return JSON.parse(localStorage.getItem(SKI_GONE_KEY)) || {}; } catch { return {}; } };
+const saveGone = gone => { try { localStorage.setItem(SKI_GONE_KEY, JSON.stringify(gone)); } catch { /* not saved */ } };
+function noteGone(ids) {
+  const gone = loadGone(), now = Date.now();
+  ids.forEach(id => { gone[id] = now; });
+  saveGone(gone);
+}
+// Saves the lines; true when localStorage kept them. An edit (the default) stamps each changed or
+// new line with `updated` and notes removed ones, which is how syncing decides between two devices'
+// copies, then syncs; lines put back from a copy or from syncing itself are saved as they are.
+function saveSkiLines(lines, edited = true) {
+  if (edited) {
+    const now = Date.now(), before = new Map(loadSkiLines().map(l => [l.id, l]));
+    const plain = l => JSON.stringify({ ...l, updated: 0 });
+    lines.forEach(l => {
+      const was = before.get(l.id);
+      if (was ? plain(was) !== plain(l) : !l.updated) l.updated = now; // a line from a backup keeps its time
+    });
+    noteGone([...before.keys()].filter(id => !lines.some(l => l.id === id)));
+    skiSyncSoon();
+  }
+  const at = Date.now(), text = JSON.stringify(lines);
+  cacheSet(SKI_LINES_COPY, { at, lines: JSON.parse(text) });
+  const write = () => {
+    localStorage.setItem(SKI_LINES_KEY, text);
+    localStorage.setItem(SKI_SAVED_AT_KEY, String(at));
+  };
+  try {
+    write();
+  } catch {
+    // Full: clear out what can be rebuilt (map views, downloads left by old versions) and try once
+    // more. Only this site's own keys: other github.io pages of the same account share this storage.
+    try {
+      Object.keys(localStorage).filter(k => [MAP_VIEW_KEY, SKI_MAP_VIEW_KEY, LIST_OPEN_KEY].includes(k) ||
+        k.startsWith("wasatch-run-v1:") || k.startsWith("wasatch-avy-v1:")).forEach(k => localStorage.removeItem(k));
+      write();
+    } catch {
+      skiLinesUnsaved = JSON.parse(text);
+      skiSaveWarning(true);
+      return false;
+    }
+  }
+  skiLinesUnsaved = null;
+  skiSaveWarning(false);
+  return true;
+}
+// A bar across the top of the page while saves are failing
+function skiSaveWarning(show) {
+  let bar = document.getElementById("save-warning");
+  if (!show) { bar?.remove(); return; }
+  if (bar) return;
+  bar = document.createElement("p");
+  bar.id = "save-warning";
+  bar.className = "ml-banner save-warning";
+  bar.innerHTML = `This browser wouldn't save your ski lines, so changes are only kept until this tab closes.
+    Use <b>Back up</b> on the Ski Lines page to download a copy now.`;
+  document.querySelector("main")?.prepend(bar) ?? document.body.prepend(bar);
+}
+// On load: puts the lines back from the IndexedDB copy when it is newer than localStorage's, then syncs
+(async () => {
+  const copy = await cacheGet(SKI_LINES_COPY);
+  let savedAt = 0, hasLines = false;
+  try {
+    savedAt = Number(localStorage.getItem(SKI_SAVED_AT_KEY)) || 0;
+    hasLines = localStorage.getItem(SKI_LINES_KEY) != null;
+  } catch { /* storage blocked */ }
+  if (!copy || !Array.isArray(copy.lines)) {
+    if (hasLines) cacheSet(SKI_LINES_COPY, { at: savedAt, lines: loadSkiLines() }); // first visit with the copy
+  } else if (!hasLines || copy.at > savedAt) {
+    saveSkiLines(copy.lines, false);
+    restoredSkiLines();
+  }
+})().finally(() => { drawSyncState(); skiSync(); });
+// Redraws whatever shows the lines, after they were put back or synced. `photos` also redraws the
+// line page's photos.
+function restoredSkiLines(photos = false) {
+  const lineId = new URLSearchParams(location.search).get("line");
+  if (POINT && lineId && !LINE && loadSkiLines().some(l => l.id === lineId) && !skiLinesUnsaved) { location.reload(); return; }
+  if (skiMap) drawSkiMarkers();
+  if (!document.getElementById("view-skilines")?.hidden) renderSkiLines();
+  if (LINE) {
+    const links = document.getElementById("line-links-sec"), tracks = document.getElementById("line-tracks-sec");
+    if (links) drawLineLinks(links);
+    if (tracks) drawLineTracks(tracks);
+    const pics = document.getElementById("line-photos-sec");
+    if (photos && pics) drawLinePhotos(pics);
+  }
+}
+
+// ---------- Syncing between devices (a private GitHub repo) ----------
+// With a repo and a token connected (on the Ski Lines page; kept in this browser only), the lines,
+// with their links and tracks, go in SYNC_FILE in that repo, and photos in its photos/ folder as
+// <photo id>.jpg. Each sync reads the file, merges it with this browser's lines (for a line on both,
+// the later `updated` wins; anything in `gone` later than its last change is removed), saves the
+// result here and writes it back if it changed. Every write is a commit, so the repo's history
+// holds every version. It runs on load, a couple of seconds after each change, and on coming back
+// to the tab. The token should be a fine-grained one for that repo only, with Contents read/write.
+const SYNC_KEY = "wasatch-sync-v1", SYNC_FILE = "ski-lines.json", SYNC_DEFAULT_REPO = "jjpp97/Wasatch-Ski-Lines-Data";
+const syncConfig = () => { try { const c = JSON.parse(localStorage.getItem(SYNC_KEY)); return c?.repo && c?.token ? c : null; } catch { return null; } };
+let syncTimer = null, syncRunning = null, syncAgain = false, syncedAt = 0, syncProblem = "";
+
+function skiSyncSoon(ms = 2000) {
+  if (!syncConfig()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(skiSync, ms);
+}
+function skiSync() {
+  if (!syncConfig()) return Promise.resolve();
+  if (syncRunning) { syncAgain = true; return syncRunning; }
+  syncRunning = (async () => {
+    syncProblem = "";
+    drawSyncState("Syncing…");
+    try {
+      let done = false;
+      for (let tries = 0; tries < 4 && !done; tries++) done = await syncOnce(); // false: changed elsewhere meanwhile
+      if (!done) throw new Error("Another device kept saving at the same time. It will try again shortly.");
+      syncedAt = Date.now();
+    } catch (err) {
+      syncProblem = err.message || String(err);
+      console.warn("Sync failed", err);
+    } finally {
+      syncRunning = null;
+      drawSyncState();
+      if (syncAgain) { syncAgain = false; skiSync(); }
+    }
+  })();
+  return syncRunning;
+}
+// Syncs once; false when the file changed on GitHub between reading and writing it
+async function syncOnce() {
+  const file = await ghRead(SYNC_FILE);
+  const remote = file ? JSON.parse(new TextDecoder().decode(file.bytes)) : {};
+  const remoteLines = Array.isArray(remote.lines) ? remote.lines : [], remotePhotos = Array.isArray(remote.photos) ? remote.photos : [];
+  const gone = loadGone();
+  for (const [id, at] of Object.entries(remote.gone || {})) gone[id] = Math.max(gone[id] || 0, at);
+  saveGone(gone);
+
+  // Lines: the file's order, then any only here; the later version of each; none that were removed since
+  const local = loadSkiLines(), localById = new Map(local.map(l => [l.id, l]));
+  const lines = [...remoteLines.map(r => {
+    const l = localById.get(r.id);
+    return l && (l.updated || 0) > (r.updated || 0) ? l : r; // a tie goes to the file, so devices agree
+  }), ...local.filter(l => !remoteLines.some(r => r.id === l.id))].filter(l => !(gone[l.id] != null && gone[l.id] >= (l.updated || 0)));
+  const linesChanged = JSON.stringify(lines) !== JSON.stringify(local);
+  if (linesChanged) {
+    lines.forEach(l => { if (JSON.stringify(l) !== JSON.stringify(localById.get(l.id))) skiData.delete(l.id); }); // its forecast again
+    saveSkiLines(lines, false);
+  }
+
+  // Photos: upload new ones from here, download new ones from elsewhere, remove removed ones on both
+  let localPhotos = [];
+  try { localPhotos = await photoStore("readonly", s => s.getAll()); } catch { /* photos unavailable here */ }
+  const lineIds = new Set(lines.map(l => l.id)), keep = p => lineIds.has(p.lineId) && !gone[p.id];
+  let photosChanged = false;
+  for (const p of localPhotos.filter(p => !keep(p))) { await photoStore("readwrite", s => s.delete(p.id)); photosChanged = true; }
+  const listing = await gh("/contents/photos");
+  if (!listing.ok && listing.status !== 404) throw await syncError(listing);
+  const there = new Map(listing.ok ? (await listing.json()).map(f => [f.name, f.sha]) : []);
+  const index = new Map();
+  for (const p of localPhotos.filter(keep)) {
+    if (!there.has(`${p.id}.jpg`)) await ghWrite(`photos/${p.id}.jpg`, new Uint8Array(await p.blob.arrayBuffer()), null, `Photo ${p.name}`);
+    index.set(p.id, { id: p.id, lineId: p.lineId, name: p.name, added: p.added });
+  }
+  for (const p of remotePhotos.filter(p => keep(p) && !index.has(p.id))) {
+    const f = await ghRead(`photos/${p.id}.jpg`);
+    if (!f) continue; // its file is missing, so it drops off the list
+    await photoStore("readwrite", s => s.put({ id: p.id, lineId: p.lineId, name: p.name, added: p.added, blob: new Blob([f.bytes], { type: "image/jpeg" }) }));
+    index.set(p.id, p);
+    photosChanged = true;
+  }
+  for (const [name, sha] of there) {
+    if (gone[name.replace(/\.jpg$/, "")]) await gh(`/contents/photos/${name}`, { method: "DELETE", body: JSON.stringify({ message: "Remove photo", sha }) });
+  }
+  if (linesChanged || photosChanged) restoredSkiLines(photosChanged);
+
+  // The file, written back when it differs
+  const sorted = obj => Object.fromEntries(Object.entries(obj).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const doc = { version: 1, lines, photos: [...index.values()].sort((a, b) => a.added - b.added || (a.id < b.id ? -1 : 1)), gone: sorted(gone) };
+  const was = { version: 1, lines: remoteLines, photos: remotePhotos, gone: sorted(remote.gone || {}) };
+  if (file && JSON.stringify(doc) === JSON.stringify(was)) return true;
+  return (await ghWrite(SYNC_FILE, new TextEncoder().encode(JSON.stringify(doc, null, 1)), file?.sha, "Ski lines updated")) != null;
+}
+
+// GitHub's API for the connected repo
+function gh(path, opts = {}) {
+  const { repo, token } = syncConfig();
+  return fetch(`https://api.github.com/repos/${repo}${path}`, { cache: "no-store", ...opts,
+    headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, ...(opts.body ? { "Content-Type": "application/json" } : {}) } });
+}
+async function syncError(res) {
+  if (res.status === 401) return new Error("GitHub didn't accept the token. It may have expired: make a new one and connect again.");
+  if (res.status === 404) return new Error("Couldn't find the repo. Check its name, and that the token was given access to it.");
+  if (res.status === 403) return new Error("GitHub refused. The token needs Contents: Read and write on this repo (or GitHub is limiting requests; it will try again).");
+  return new Error(`GitHub answered ${res.status}.`);
+}
+const toBase64 = bytes => {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+};
+const fromBase64 = text => Uint8Array.from(atob((text || "").replace(/\s/g, "")), c => c.charCodeAt(0));
+// A file in the repo as { sha, bytes }, or null if there isn't one. Files over 1 MB come by their blob.
+async function ghRead(path) {
+  const res = await gh(`/contents/${path}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw await syncError(res);
+  const f = await res.json();
+  let content = f.content;
+  if (!content && f.size > 0) {
+    const blob = await gh(`/git/blobs/${f.sha}`);
+    if (!blob.ok) throw await syncError(blob);
+    content = (await blob.json()).content;
+  }
+  return { sha: f.sha, bytes: fromBase64(content) };
+}
+// Writes a file (`sha`: the version being replaced, null for a new one). Returns its new sha, or null
+// when GitHub has a different version (or, for a new file, already has one).
+async function ghWrite(path, bytes, sha, message) {
+  const res = await gh(`/contents/${path}`, { method: "PUT", body: JSON.stringify({ message, content: toBase64(bytes), ...(sha ? { sha } : {}) }) });
+  if (res.status === 409 || res.status === 422) return null;
+  if (!res.ok) throw await syncError(res);
+  return (await res.json()).content.sha;
+}
+
+// The sync box on the Ski Lines page: connect (repo and token), or its state with Sync now and Disconnect
+function drawSyncState(doing = "") {
+  const state = document.getElementById("ski-sync-state"), body = document.getElementById("ski-sync-body");
+  if (!state || !body) return;
+  const c = syncConfig();
+  const ago = syncedAt ? `synced ${new Date(syncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "not synced yet";
+  state.textContent = !c ? "Off: lines are in this browser only" : doing || (syncProblem ? "Not syncing, see below" : `On · ${ago}`);
+  state.classList.toggle("sync-bad", !!(c && syncProblem && !doing));
+  if (c) {
+    if (body.dataset.mode === "on") { body.querySelector(".sync-problem").textContent = syncProblem; return; }
+    body.dataset.mode = "on";
+    body.innerHTML = `<p class="small">Lines, links, tracks and photos sync with <b>${escHtml(c.repo)}</b> on GitHub.
+      Every change is kept in its history, so anything removed by mistake can be got back there.</p>
+      <p class="small sync-problem sync-bad"></p>
+      <button type="button" class="fav-btn" data-act="now">⟳ Sync now</button>
+      <button type="button" class="fav-btn" data-act="off">Disconnect this browser</button>`;
+    body.querySelector(".sync-problem").textContent = syncProblem;
+    body.querySelector('[data-act="now"]').onclick = () => skiSync();
+    body.querySelector('[data-act="off"]').onclick = () => {
+      if (!confirm("Stop syncing in this browser? Your lines stay here and on GitHub.")) return;
+      try { localStorage.removeItem(SYNC_KEY); } catch { /* storage blocked */ }
+      syncedAt = 0; syncProblem = "";
+      drawSyncState();
+    };
+    return;
+  }
+  if (body.dataset.mode === "off") return;
+  body.dataset.mode = "off";
+  body.innerHTML = `<ol class="small sync-steps">
+      <li>On GitHub, make a new <b>private</b> repository (tick "Add a README").</li>
+      <li>Settings → Developer settings → Personal access tokens → <b>Fine-grained tokens</b> → Generate new token.
+        Repository access: <b>only that repository</b>. Permissions → <b>Contents: Read and write</b>.</li>
+      <li>Paste the repo and the token here, on each device. The token is kept in this browser only.</li></ol>
+    <form class="line-link-form sync-form">
+      <input class="fav-name" name="repo" type="text" value="${SYNC_DEFAULT_REPO}" aria-label="Repository (owner/name)" autocomplete="off">
+      <input class="fav-name" name="token" type="password" placeholder="github_pat_…" aria-label="Token" autocomplete="off">
+      <button type="submit" class="fav-btn">Connect</button>
+    </form>
+    <p class="small sync-problem sync-bad"></p>`;
+  const form = body.querySelector("form"), problem = body.querySelector(".sync-problem");
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const repo = form.repo.value.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\/+$/, ""), token = form.token.value.trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !token) { problem.textContent = "Enter the repo as owner/name, and the token."; return; }
+    problem.textContent = "Checking…";
+    try { localStorage.setItem(SYNC_KEY, JSON.stringify({ repo, token })); } catch { problem.textContent = "This browser wouldn't save the token."; return; }
+    let msg = "";
+    try {
+      const res = await gh("");
+      if (!res.ok) msg = (await syncError(res)).message;
+      else if (!(await res.json()).private) msg = "That repo is public, so anyone could read your lines. Make it private (its Settings → Change visibility), then connect.";
+    } catch {
+      msg = "Couldn't reach GitHub. Check the connection and try again.";
+    }
+    if (msg) {
+      try { localStorage.removeItem(SYNC_KEY); } catch { /* storage blocked */ }
+      problem.textContent = msg;
+      return;
+    }
+    drawSyncState();
+    skiSync();
+  };
+}
+// Picks up changes from the other devices on coming back to the tab
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && syncConfig() && Date.now() - syncedAt > 30000) skiSync();
+});
+// Asks the browser not to clear this site's storage on its own (to make room, or after a week
+// unvisited in Safari). Browsers decide; most say yes for a site that's used often or installed.
+navigator.storage?.persist?.().catch(() => {});
 const aspect8 = deg => (deg == null ? null : COMPASS8[Math.round(deg / 45) % 8]);
 const skiTerrainText = l => [
   l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null,
@@ -1481,18 +1987,36 @@ async function terrainAt(lat, lon) {
   return { ft, aspect: Number.isFinite(aspect) && aspect >= 0 ? aspect : null, slope: Number.isFinite(slope) ? slope : null };
 }
 
+// The Ski Line Map fills the window (body.skimap-full in style.css), under the page title and menu:
+// --map-top is where the title ends, so the map's controls start below it, and the back and
+// refresh buttons sit beside the menu while it shows (back in the header row otherwise)
+const skiMapTop = () => Math.round(document.querySelector(".masthead").getBoundingClientRect().bottom);
+function skiMapFull(on) {
+  document.body.classList.toggle("skimap-full", on);
+  const row = document.querySelector(".global-row"), tools = document.getElementById("corner-tools");
+  const buttons = [row.querySelector(".back") ?? tools.querySelector(".back"), document.getElementById("global-refresh")];
+  if (on) tools.append(...buttons);
+  else row.prepend(...buttons);
+  if (on) document.documentElement.style.setProperty("--map-top", `${skiMapTop() + 8}px`);
+}
+window.addEventListener("resize", () => {
+  if (document.body.classList.contains("skimap-full")) document.documentElement.style.setProperty("--map-top", `${skiMapTop() + 8}px`);
+});
+
 function showSkiMap(on) {
-  if (!on) { skiStopPicking?.(); skiMap?.closePopup(); closeSkiPanel(); return; }
+  skiMapFull(on);
+  if (!on) { skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel(); return; }
   window.scrollTo(0, 0);
-  fitMapHeight(document.getElementById("ski-map"));
   if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); return; }
-  skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY);
+  skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY, map => skiDotsControl().addTo(map));
+  drawSkiLegend();
+  skiMap.on("zoomend", fitSkiLabels);
   skiMarkers = L.layerGroup().addTo(skiMap);
   skiMap.on("popupopen", () => { skiPopupOpen = true; });
   skiMap.on("popupclose", () => { skiPopupOpen = false; });
   skiMap.on("click", e => {
     if (skiPointPicker) { skiPointPicker(e.latlng.wrap()); return; }
-    if (skiPopupOpen) { skiMap.closePopup(); return; }
+    if (skiPopupOpen) { closeSkiSheet(); skiMap.closePopup(); return; }
     if (skiPanelLine) { closeSkiPanel(); return; }
     newSkiLine(e.latlng.wrap());
   });
@@ -1523,7 +2047,7 @@ function openSkiPanel(l, box, extras) {
   // Everything of the line, kept clear of the panel on the right (and of the controls in the corners)
   const where = L.latLngBounds([...skiPath(l), ...(l.points || []).map(p => [p.lat, p.lon])]);
   const panelW = Math.min(SKI_PANEL_W, skiMap.getSize().x - 120);
-  skiMap.fitBounds(where.pad(0.15), { paddingTopLeft: [60, 60], paddingBottomRight: [panelW + 40, 40], maxZoom: 16 });
+  skiMap.fitBounds(where.pad(0.15), { paddingTopLeft: [60, 60 + skiMapTop()], paddingBottomRight: [panelW + 40, 40], maxZoom: 16 });
   fillSkiPopup(l, box);
 }
 function closeSkiPanel() {
@@ -1534,11 +2058,62 @@ function closeSkiPanel() {
 
 // A circle for a spot on the map, filled with the danger color, with a red slash where a
 // persistent slab covers it; grey until the forecast has loaded
-const skiPinIcon = (size, level = null, pwl = false) => L.divIcon({
+// The line markers' size on the Ski Line Map, a little smaller as the map zooms out
+const skiPinSize = () => { const z = skiMap?.getZoom() ?? 14; return z >= 13 ? 16 : z >= 11 ? 13 : z >= 8 ? 10 : 8; };
+const skiPinIcon = (size, level = null, pwl = false, color = null) => L.divIcon({
   className: "",
-  html: `<div class="ski-pin${pwl ? " pwl" : ""}" style="width:${size}px;height:${size}px;background:${level == null ? "#93a2b1" : avyFill(level)}" aria-hidden="true"></div>`,
+  html: `<div class="ski-pin${pwl ? " pwl" : ""}" style="width:${size}px;height:${size}px;background:${color ?? (level == null ? "#a3a5aa" : avyFill(level))}" aria-hidden="true"></div>`,
   iconSize: [size, size], iconAnchor: [size / 2, size / 2],
 });
+
+// What the line markers (and drawn lines) are coloured by, picked in the box above the map's layer
+// switcher and kept in this browser: "avy", the line's avalanche danger with the red slash for a
+// persistent weak layer, or "skied", blue for lines marked skied and pink for the rest
+const SKI_DOTS_KEY = "wasatch-ski-dots-v1", SKIED_HEX = "#3b82f6", UNSKIED_HEX = "#ff5c9a";
+let skiDotMode = (() => { try { return localStorage.getItem(SKI_DOTS_KEY) === "skied" ? "skied" : "avy"; } catch { return "avy"; } })();
+const skiedHex = m => (m.skiSkied ? SKIED_HEX : UNSKIED_HEX);
+// A line marker's icon, its drawn line's colour, and its condition for grouping, in the mode picked
+const skiMarkIcon = (m, size) => (skiDotMode === "skied" ? skiPinIcon(size, null, false, skiedHex(m)) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
+const skiMarkHex = m => (skiDotMode === "skied" ? skiedHex(m) : avyHex(m.skiLevel));
+const skiCondOf = m => (skiDotMode === "skied" ? `skied|${!!m.skiSkied}` : m.skiCond ?? "");
+function setSkiDotMode(mode) {
+  skiDotMode = mode;
+  try { localStorage.setItem(SKI_DOTS_KEY, mode); } catch { /* this visit only */ }
+  drawSkiLegend();
+  drawSkiMarkers();
+}
+// The box: "Dots show" with one choice per mode (added between the layer switcher and + / −)
+function skiDotsControl() {
+  const box = L.control({ position: "bottomleft" });
+  box.onAdd = () => {
+    const div = L.DomUtil.create("div", "ski-dots-box");
+    div.innerHTML = `<b>Dots show</b>
+      <label><input type="radio" name="ski-dots" value="avy"${skiDotMode === "avy" ? " checked" : ""}> Avalanche risk</label>
+      <label><input type="radio" name="ski-dots" value="skied"${skiDotMode === "skied" ? " checked" : ""}> Skied / not skied</label>`;
+    L.DomEvent.disableClickPropagation(div);
+    div.addEventListener("change", e => setSkiDotMode(e.target.value));
+    return div;
+  };
+  return box;
+}
+// The key in the bottom right corner, for whichever mode is picked
+let skiLegend = null;
+function drawSkiLegend() {
+  if (!skiMap) return;
+  skiLegend?.remove();
+  skiLegend = L.control({ position: "bottomright" });
+  skiLegend.onAdd = () => {
+    const div = L.DomUtil.create("div", "ski-legend");
+    const dot = (bg, pwl = false) => `<i class="ski-pin${pwl ? " pwl" : ""}" style="background:${bg}"></i>`;
+    div.innerHTML = skiDotMode === "skied"
+      ? `<b>Ski lines</b><span>${dot(SKIED_HEX)}Skied</span><span>${dot(UNSKIED_HEX)}Not skied yet</span>`
+      : `<b>Avalanche danger</b>${[1, 2, 3, 4, 5].map(n => `<span>${dot(avyFill(n))}${n} · ${AVY_LEVELS[n]}</span>`).join("")}
+        <span>${dot("#a3a5aa")}Not rated / loading</span><span>${dot("#a3a5aa", true)}Persistent weak layer</span>`;
+    L.DomEvent.disableClickPropagation(div);
+    return div;
+  };
+  skiLegend.addTo(skiMap);
+}
 
 // The address of a saved line's own page (see LINE)
 const skiLineHref = l => `?lat=${l.lat}&lon=${l.lon}${l.ft ? `&ft=${l.ft}` : ""}&line=${encodeURIComponent(l.id)}`;
@@ -1552,18 +2127,54 @@ const skiPath = l => {
 
 // The danger colors as plain hex, for map lines (an SVG line can't take the page's CSS variables)
 const AVY_HEX = { 1: "#50b848", 2: "#fff200", 3: "#f7941e", 4: "#ed1c24", 5: "#231f20" };
-const avyHex = lvl => AVY_HEX[lvl] ?? "#93a2b1";
+const avyHex = lvl => AVY_HEX[lvl] ?? "#a3a5aa";
 
 // A drawn ski line on the map: a thin line in its danger color (grey until known) over a faint dark
-// edge, so it shows on imagery and topo alike. Returns { move(corners), color(hex) }.
-const skiRoute = (latlngs, layer, color = "#93a2b1") => {
-  const edge = L.polyline(latlngs, { color: "#10171e", weight: 4, opacity: 0.45, interactive: false }).addTo(layer);
+// edge, so it shows on imagery and topo alike. With `open`, a wider see-through line over it takes
+// clicks (opening the line; or, while points are being picked, adding one there) and shows `name` on
+// hover. Returns { move(corners), color(hex) }.
+const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "") => {
+  const edge = L.polyline(latlngs, { color: "#141517", weight: 4, opacity: 0.45, interactive: false }).addTo(layer);
   const line = L.polyline(latlngs, { color, weight: 2, opacity: 1, interactive: false }).addTo(layer);
+  const hit = open && L.polyline(latlngs, { color: "#000", weight: 16, opacity: 0, bubblingMouseEvents: false })
+    .on("click", e => (skiPointPicker ? skiPointPicker(e.latlng.wrap()) : open()))
+    .bindTooltip(name, { sticky: true, direction: "right", offset: [12, 0], className: "ski-label" })
+    .addTo(layer);
   return {
-    move: next => { edge.setLatLngs(next); line.setLatLngs(next); },
+    move: next => { edge.setLatLngs(next); line.setLatLngs(next); hit?.setLatLngs(next); },
     color: hex => line.setStyle({ color: hex }),
   };
 };
+// Each saved line's opener (its side panel), whether or not its marker is on the map
+const skiOpeners = new Map();
+// Whether a line's marker shows on the Ski Line Map (`hidePin` set: only its drawn line shows, still
+// in its danger color and clickable). Only a line with a drawn line can hide its marker.
+const skiPinShown = l => !(l.hidePin && l.route?.length);
+const pinSwitch = l => `<label class="pin-switch" title="${l.route?.length ? "Show this line's marker on the Ski Line Map. Off: only its drawn line shows, still clickable."
+    : "Draw the rest of the line (Modify) to be able to hide its marker"}">
+    <input type="checkbox" data-pin="${l.id}"${skiPinShown(l) ? " checked" : ""}${l.route?.length ? "" : " disabled"}><span class="pin-track" aria-hidden="true"></span>Show on map</label>`;
+function setPinShown(id, show) {
+  saveSkiLines(loadSkiLines().map(l => (l.id === id ? { ...l, hidePin: show ? undefined : true } : l)));
+  drawSkiMarkers();
+}
+// "Skied": a little skier heading downhill (head, crouched body, bent legs, a pole, skis with a
+// turned-up tip) left of the switch, dark until clicked, then light with a green ✓ Skied beside it.
+// Marking a line skied also takes its marker off the map (as the switch does), where it can be.
+// The two always sit together (skiLineMarks).
+const SKIS_ICON = `<svg class="skis-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="13.3" cy="3.2" r="1.8" fill="currentColor" stroke="none"/>
+    <path d="M12 5.9 9.1 9.8" stroke-width="2.4"/><path d="M11.8 6.6 14.6 8.5" stroke-width="1.5"/>
+    <path d="M14.6 8.5 17.2 15.4" stroke-width="0.9"/>
+    <path d="M9.1 9.8 12.4 11.5 10.7 15.4" stroke-width="1.8"/><path d="M9.1 9.8 8.5 12.7 7.1 14.8" stroke-width="1.7"/>
+    <path d="M2.4 13.4 16.4 17.2q1.6.45 2-.9" stroke-width="1.2"/></svg>`;
+const skiedToggle = l => `<button type="button" class="skied-toggle${l.skied ? " on" : ""}" data-skied="${l.id}" aria-pressed="${!!l.skied}"
+    title="${l.skied ? "Skied. Click to unmark it" : "Mark this line as skied"}" aria-label="Skied">${SKIS_ICON}${l.skied ? "<span>✓ Skied</span>" : ""}</button>`;
+const skiLineMarks = l => `<span class="line-marks">${skiedToggle(l)}${pinSwitch(l)}</span>`;
+function setSkied(id, skied) {
+  saveSkiLines(loadSkiLines().map(l => (l.id !== id ? l : { ...l, skied: skied || undefined,
+    hidePin: skied && l.route?.length ? true : l.hidePin })));
+  drawSkiMarkers();
+}
 
 // A marker with its name beside it for each saved line, colored by the line's avalanche danger
 // (all its aspects and bands, as on its Ski Lines card), with its drawn line in the same color.
@@ -1573,8 +2184,9 @@ function drawSkiMarkers() {
   if (!skiMarkers) return;
   skiMarkers.clearLayers();
   closeSkiPanel();
+  skiOpeners.clear();
   loadSkiLines().filter(l => l.id !== skiEditingId).forEach(l => {
-    const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers) : null;
+    const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers, undefined, () => main.skiOpen(), escHtml(l.name)) : null;
     const extras = L.layerGroup(); // shown only while the line's window is open
     const dots = (l.points || []).map(pt => L.marker([pt.lat, pt.lon], { icon: skiPinIcon(13), interactive: false, keyboard: false }).addTo(extras));
     const box = document.createElement("div");
@@ -1586,26 +2198,106 @@ function drawSkiMarkers() {
       <div class="ski-pop-avy"></div>
       <div class="ski-pop-tools"><a class="fav-btn" href="${skiLineHref(l)}">Details</a>
       <button type="button" class="fav-btn" data-go="edit">Modify</button>
-      <button type="button" class="fav-btn" data-go="remove">Remove</button></div>`;
+      <button type="button" class="fav-btn" data-go="remove">Remove</button>${skiLineMarks(l)}</div>`;
+    box.querySelector("[data-pin]").onchange = e => { setPinShown(l.id, e.target.checked); skiOpeners.get(l.id)?.(); };
+    box.querySelector("[data-skied]").onclick = () => { setSkied(l.id, !l.skied); skiOpeners.get(l.id)?.(); };
     box.onclick = e => {
+      // Never a click on the map: a button here may redraw the panel, and Leaflet, no longer finding
+      // the clicked button inside the panel, would take it for a map click and close what just opened
+      e.stopPropagation();
       const go = e.target.closest("[data-go]")?.dataset.go;
       if (go === "lines") openSkiLines(l.id);
       if (go === "edit") { closeSkiPanel(); newSkiLine(L.latLng(l.lat, l.lon), l); }
       if (go === "remove" && confirm(`Remove the ski line "${l.name}"?`)) removeSkiLine(l.id);
     };
-    const main = L.marker([l.lat, l.lon], { icon: skiPinIcon(18), title: l.name })
+    const look = { skiSkied: !!l.skied }; // until its danger comes in
+    const main = L.marker([l.lat, l.lon], { icon: skiMarkIcon(look, skiPinSize()), title: l.name })
       .bindTooltip(escHtml(l.name), { permanent: true, direction: "right", offset: [10, 0], className: "ski-label" })
-      .on("click", () => openSkiPanel(l, box, extras))
-      .addTo(skiMarkers);
+      .on("click", () => {
+        // In a group of markers (zoomed out), zoom in on the group; otherwise open the line
+        if (main.skiGroup && skiMap.getZoom() < skiMap.getMaxZoom()) {
+          skiMap.fitBounds(L.latLngBounds(main.skiGroup.map(m => m.skiHome)).pad(0.6), { maxZoom: 16 });
+        } else main.skiOpen();
+      });
+    if (skiPinShown(l)) main.addTo(skiMarkers); // otherwise kept off the map, for its danger and opener
+    Object.assign(main, look);
+    main.skiSize = skiPinSize();
+    if (skiDotMode === "skied") route?.color(skiMarkHex(main));
     main.skiLineId = l.id;
+    main.skiOpen = () => openSkiPanel(l, box, extras);
+    skiOpeners.set(l.id, main.skiOpen);
     lineRisk(l).then(r => {
-      if (!r) return;
+      main.skiZone = r ? r.zone.id : "none"; // markers are only grouped with others in the same forecast zone
+      if (!r) { fitSkiLabels(); return; }
       const line = r.risk(l);
-      main.setIcon(skiPinIcon(18, line.level, line.pwl));
-      route?.color(avyHex(line.level));
+      Object.assign(main, { skiLevel: line.level, skiPwl: !!line.pwl, skiCond: `${line.level}|${!!line.pwl}` }); // for grouping
+      main.setIcon(skiMarkIcon(main, skiPinSize()));
+      main.skiSize = skiPinSize();
+      fitSkiLabels();
+      route?.color(skiMarkHex(main));
       (l.points || []).forEach((pt, i) => { const one = r.risk(pt); dots[i].setIcon(skiPinIcon(13, one.level, one.pwl)); });
     }).catch(err => console.warn(`Avalanche forecast unavailable for ${l.name}`, err));
   });
+  fitSkiLabels();
+}
+// Zoomed out, the line markers are laid out again after each zoom (and as their danger comes in),
+// a frame later once Leaflet has moved them:
+// - Markers shrink a little as the map zooms out (skiPinSize). They never move: each always sits on
+//   its own line's main point.
+// - Once names would overlap, every name hides and only the markers show (the map gets
+//   .ski-labels-off; hidden names keep their place, visibility not display, so they can still be
+//   measured). Only then are markers combined, and only markers that overlap: a marker and the
+//   others less than a marker's width from it, in the same avalanche forecast zone (skiZone, from lineRisk), form a group;
+//   markers of different zones never do. A group keeps one marker for each different condition in
+//   it (danger level, and with or without the red persistent-weak-layer slash): the line nearest
+//   the middle of that condition's lines. The rest hide. Clicking a grouped marker zooms in on its group.
+let skiLayoutPending = false;
+function fitSkiLabels() {
+  if (skiLayoutPending) return;
+  skiLayoutPending = true;
+  requestAnimationFrame(() => { skiLayoutPending = false; layoutSkiPins(); });
+}
+function layoutSkiPins() {
+  if (!skiMap || !skiMarkers) return;
+  const size = skiPinSize(), gap = size; // closer than one marker's width: they overlap
+  const pins = [];
+  skiMarkers.eachLayer(m => {
+    if (!m.skiLineId) return;
+    m.skiHome ??= m.getLatLng();
+    if (m.skiSize !== size) { m.setIcon(skiMarkIcon(m, size)); m.skiSize = size; }
+    m.skiGroup = null;
+    m.getElement()?.classList.remove("ski-pin-hidden");
+    pins.push(m);
+  });
+  // Names first, every marker showing
+  const boxes = [];
+  skiMarkers.eachLayer(m => { const el = m.getTooltip?.()?.getElement(); if (el) boxes.push(el.getBoundingClientRect()); });
+  const overlap = boxes.some((a, i) => boxes.slice(i + 1).some(b =>
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+  skiMap.getContainer().classList.toggle("ski-labels-off", overlap);
+  if (!overlap) return;
+  // Groups: each marker not yet in one, with the markers of its forecast zone within the gap of it
+  const at = pins.map(m => skiMap.latLngToContainerPoint(m.skiHome));
+  const taken = new Array(pins.length).fill(false), groups = [];
+  pins.forEach((m, i) => {
+    if (taken[i]) return;
+    const group = pins.map((_, j) => j).filter(j => !taken[j] && pins[j].skiZone === m.skiZone && at[i].distanceTo(at[j]) < gap);
+    group.forEach(j => { taken[j] = true; });
+    groups.push(group);
+  });
+  for (const group of groups.filter(g => g.length > 1)) {
+    const members = group.map(i => pins[i]);
+    // For each condition, the line nearest the middle of that condition's lines stays; the rest hide
+    const byCond = new Map();
+    members.forEach(m => { const c = skiCondOf(m); byCond.set(c, [...(byCond.get(c) || []), m]); });
+    for (const same of byCond.values()) {
+      const pts = same.map(m => at[pins.indexOf(m)]);
+      const mid = pts.reduce((p, q) => p.add(q), L.point(0, 0)).divideBy(pts.length);
+      const keep = same[pts.reduce((best, p, k) => (p.distanceTo(mid) < pts[best].distanceTo(mid) ? k : best), 0)];
+      same.forEach(m => { if (m !== keep) m.getElement()?.classList.add("ski-pin-hidden"); });
+      keep.skiGroup = members;
+    }
+  }
 }
 
 // A saved line's forecast, the same downloads as its Ski Lines card, shared with it through skiData
@@ -1692,31 +2384,110 @@ async function fillSkiPopup(l, box) {
 // line), and a new start point. Then Save, which replaces a saved line in place. The start
 // point's own aspect is marked on its chip once it is known.
 let skiEditingId = null; // the saved line being changed, hidden on the map meanwhile
+
+// The window for a new or changed line is a strip along the bottom of the map, no taller than a
+// third of it, with its sections side by side; ‹ and › (and a sideways swipe or scroll) move along
+// them, and × closes it. Only one is open at a time (skiSheetNow). `onClose` runs when it is closed
+// for good, not when it is only put away (hide) while points are picked on the map.
+let skiSheetNow = null;
+const closeSkiSheet = () => skiSheetNow?.close();
+function skiSheet(content, onClose) {
+  closeSkiSheet();
+  const el = document.createElement("div");
+  el.className = "ski-sheet";
+  el.innerHTML = `<button type="button" class="ski-sheet-scroll" data-dir="-1" aria-label="Scroll left" title="Scroll left">‹</button>
+    <div class="ski-sheet-strip"></div>
+    <button type="button" class="ski-sheet-scroll" data-dir="1" aria-label="Scroll right" title="Scroll right">›</button>
+    <button type="button" class="ski-sheet-close" aria-label="Close" title="Close">×</button>`;
+  const strip = el.querySelector(".ski-sheet-strip");
+  strip.append(content);
+  L.DomEvent.disableClickPropagation(el); // clicks and scrolling in it don't reach the map
+  L.DomEvent.disableScrollPropagation(el);
+  // The arrows show only where there is more to see that way
+  const arrows = () => {
+    const end = strip.scrollWidth - strip.clientWidth;
+    el.querySelector('[data-dir="-1"]').hidden = strip.scrollLeft <= 2;
+    el.querySelector('[data-dir="1"]').hidden = strip.scrollLeft >= end - 2;
+  };
+  strip.addEventListener("scroll", arrows);
+  el.querySelectorAll(".ski-sheet-scroll").forEach(b => {
+    b.onclick = () => strip.scrollBy({ left: Number(b.dataset.dir) * strip.clientWidth * 0.8, behavior: "smooth" });
+  });
+  let closed = false;
+  const sheet = {
+    shown: false,
+    open() {
+      skiMap.getContainer().appendChild(el);
+      sheet.shown = skiPopupOpen = true;
+      skiSheetNow = sheet;
+      requestAnimationFrame(arrows);
+      window.addEventListener("resize", arrows);
+    },
+    hide() {
+      el.remove();
+      sheet.shown = skiPopupOpen = false;
+      window.removeEventListener("resize", arrows);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      if (skiSheetNow === sheet) skiSheetNow = null;
+      sheet.hide();
+      onClose();
+    },
+  };
+  el.querySelector(".ski-sheet-close").onclick = () => sheet.close();
+  return sheet;
+}
+// Moves the map so a spot sits in the middle of its top third (below the title over the map),
+// leaving the open map under it and the window along the bottom
+function skiSpotToTop(latlng) {
+  const size = skiMap.getSize(), top = document.body.classList.contains("skimap-full") ? skiMapTop() : 0;
+  const y = Math.max(top + 24, (top + size.y / 3) / 2);
+  skiMap.panBy(skiMap.latLngToContainerPoint(latlng).subtract(L.point(size.x / 2, y)));
+}
+
 function newSkiLine(latlng, existing = null) {
   let lat = Number(latlng.lat.toFixed(5)), lon = Number(latlng.lng.toFixed(5));
   if (existing) { skiEditingId = existing.id; drawSkiMarkers(); }
   const box = document.createElement("div");
-  box.className = "ski-pop";
+  box.className = "ski-pop ski-sheet-body";
   const chips = (kind, items) => `<div class="ski-chips" data-kind="${kind}">${items.map(([value, label]) =>
     `<button type="button" class="fav-btn ski-chip" data-value="${value}" aria-pressed="false">${label}</button>`).join("")}</div>`;
-  box.innerHTML = `<b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
-    <input class="fav-name" type="text" maxlength="60" placeholder="Name this line" aria-label="Name this line">
-    <div class="ski-extra">
+  box.innerHTML = `<section class="ski-sheet-part">
+      <b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
+      <input class="fav-name" type="text" maxlength="60" placeholder="Name this line" aria-label="Name this line">
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button></div>
+    </section>
+    <section class="ski-sheet-part ski-extra">
       <span class="muted small">Main point <i>(the marker, and what the forecast is for)</i></span>
       <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="move">⤧ Move main point</button></div>
       <span class="muted small">The rest of the line <i>(optional)</i></span>
       <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="route">✎ Draw the line</button></div>
       <span class="muted small ski-note" data-note="route" hidden></span>
+    </section>
+    <section class="ski-sheet-part ski-extra">
       <span class="muted small">Other aspects on this line <i>(optional)</i></span>
       ${chips("aspects", AVY_ASPECTS.map((a, i) => [a, COMPASS8[i]]))}
+    </section>
+    <section class="ski-sheet-part ski-extra">
       <span class="muted small">Other elevation bands <i>(optional)</i></span>
       ${chips("bands", AVY_BANDS.map(b => [b, b[0].toUpperCase() + b.slice(1)]))}
+    </section>
+    <section class="ski-sheet-part ski-extra">
       <span class="muted small">Extra avalanche spots <i>(optional)</i></span>
       <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="spots">+ Avy risk spots</button></div>
       <span class="muted small ski-note" data-note="spots" hidden></span>
-    </div>
-    <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="save">Save</button></div>`;
-  const popup = L.popup({ className: "map-popup", autoPanPadding: [16, 16] }).setLatLng(latlng).setContent(box).openOn(skiMap);
+    </section>`;
+  const popup = skiSheet(box, () => { // saved or closed for good
+    skiPointPicker = skiStopPicking = null;
+    bar.remove();
+    pointLayer.remove();
+    choiceLayer.remove();
+    if (skiEditingId) { skiEditingId = null; drawSkiMarkers(); } // the saved line shows again (changed, if saved)
+  });
+  popup.open();
+  skiSpotToTop(latlng);
 
   // Clicking on the map for this line, in one of two ways: drawing the rest of the line (each click
   // adds a point joined to the last, Undo takes the last off), or adding extra avalanche spots
@@ -1770,7 +2541,7 @@ function newSkiLine(latlng, existing = null) {
   };
   const addRoute = (ll, saved = null) => {
     const p = point(ll, saved);
-    p.dot = L.circleMarker(ll, { radius: 4, color: "#10171e", weight: 1.5, fillColor: "#e4ebf1", fillOpacity: 1, interactive: false }).addTo(pointLayer);
+    p.dot = L.circleMarker(ll, { radius: 4, color: "#141517", weight: 1.5, fillColor: "#ececed", fillOpacity: 1, interactive: false }).addTo(pointLayer);
     route.push(p);
     redrawRoute();
     drawNotes();
@@ -1792,7 +2563,6 @@ function newSkiLine(latlng, existing = null) {
     latlng = ll;
     lat = Number(ll.lat.toFixed(5)); lon = Number(ll.lng.toFixed(5));
     startMarker.setLatLng(ll);
-    popup.setLatLng(ll);
     redrawRoute();
     terrain = lookUpStart(terrainAt(lat, lon));
     picking(null);
@@ -1813,7 +2583,7 @@ function newSkiLine(latlng, existing = null) {
     const t = await terrain; // the current main point's slope, which it keeps as a corner
     await p.terrain;
     const old = point(latlng, { ft: t.ft, aspect: t.aspect, slope: t.slope });
-    old.dot = L.circleMarker(latlng, { radius: 4, color: "#10171e", weight: 1.5, fillColor: "#e4ebf1", fillOpacity: 1, interactive: false }).addTo(pointLayer);
+    old.dot = L.circleMarker(latlng, { radius: 4, color: "#141517", weight: 1.5, fillColor: "#ececed", fillOpacity: 1, interactive: false }).addTo(pointLayer);
     const corners = [...route.slice(0, mainAt), old, ...route.slice(mainAt)];
     corners.splice(k, 1); // the chosen corner leaves the list and becomes the main point
     pointLayer.removeLayer(p.dot);
@@ -1822,27 +2592,24 @@ function newSkiLine(latlng, existing = null) {
     latlng = L.latLng(p.lat, p.lon);
     lat = p.lat; lon = p.lon;
     startMarker.setLatLng(latlng);
-    popup.setLatLng(latlng);
-    terrain = lookUpStart(Promise.resolve({ ft: p.ft, aspect: p.aspect, slope: p.slope }));
+    terrain =lookUpStart(Promise.resolve({ ft: p.ft, aspect: p.aspect, slope: p.slope }));
     redrawRoute();
     picking(null);
   };
-  let parked = false; // the window is put away for picking, not closed for good
   const picking = next => {
     if (mode === "route" && next === null && route.length) next = "main"; // drawing done: choose the main point next
     mode = next;
     if (next === "main") showChoices(); else choiceLayer.remove();
     skiPointPicker = next === "route" ? addRoute : next === "spots" ? addSpot : next === "move" ? moveStart : next === "main" ? () => {} : null;
-    skiStopPicking = next ? () => { mode = null; picking(null); skiMap.closePopup(); } : null; // leaving the page: stop without choosing
-    parked = !!next;
+    skiStopPicking = next ? () => { mode = null; picking(null); popup.close(); } : null; // leaving the page: stop without choosing
     if (next) {
-      if (skiMap.hasLayer(popup)) skiMap.closePopup();
+      popup.hide(); // put away while picking, not closed
       skiMap.getContainer().appendChild(bar);
       drawNotes();
     } else {
       bar.remove();
       drawNotes();
-      popup.openOn(skiMap);
+      popup.open();
     }
   };
   box.querySelector('[data-go="move"]').onclick = () => picking("move");
@@ -1856,14 +2623,6 @@ function newSkiLine(latlng, existing = null) {
     redrawRoute();
     drawNotes();
   };
-  popup.on("remove", () => { // saved or closed, unless only put away for picking
-    if (parked) return;
-    skiPointPicker = skiStopPicking = null;
-    bar.remove();
-    pointLayer.remove();
-    choiceLayer.remove();
-    if (skiEditingId) { skiEditingId = null; drawSkiMarkers(); } // the saved line shows again (changed, if saved)
-  });
   box.querySelectorAll(".ski-chip").forEach(chip => {
     chip.onclick = () => { if (!chip.disabled) chip.setAttribute("aria-pressed", chip.getAttribute("aria-pressed") !== "true"); };
   });
@@ -1908,7 +2667,7 @@ function newSkiLine(latlng, existing = null) {
     else lines.push(line);
     saveSkiLines(lines);
     skiData.delete(line.id); // its forecast is fetched again, in case the start point moved
-    skiMap.closePopup();
+    popup.close();
     drawSkiMarkers();
   };
   box.querySelector('[data-go="save"]').onclick = save;
@@ -1920,9 +2679,67 @@ function removeSkiLine(id) {
   deletePhotosFor(id).catch(err => console.warn("Line's photos not removed", err)); // its photos go too
   skiData.delete(id);
   skiMap?.closePopup();
+  closeSkiSheet();
   drawSkiMarkers();
   if (!document.getElementById("view-skilines").hidden) drawSkiLines();
 }
+
+// Back up: one JSON file with every line (links and tracks included) and every line's photos.
+// Restore adds the backup's lines that aren't here and leaves the ones that are as they are, so
+// restoring never removes or overwrites anything.
+const SKI_BACKUP_KIND = "wasatch-ski-lines-backup";
+const skiBackupNote = text => { document.getElementById("ski-backup-note").textContent = text; };
+document.getElementById("ski-backup").addEventListener("click", async () => {
+  const lines = loadSkiLines();
+  let photos = [];
+  try {
+    const asText = blob => new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+    photos = await Promise.all((await photoStore("readonly", s => s.getAll())).filter(p => lines.some(l => l.id === p.lineId))
+      .map(async p => ({ id: p.id, lineId: p.lineId, name: p.name, added: p.added, data: await asText(p.blob) })));
+  } catch (err) {
+    console.warn("Photos left out of the backup", err);
+  }
+  const file = new Blob([JSON.stringify({ kind: SKI_BACKUP_KIND, version: 1, saved: new Date().toISOString(), lines, photos })], { type: "application/json" });
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: `ski-lines-${new Date().toISOString().slice(0, 10)}.json` });
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  skiBackupNote(`Backed up ${lines.length} line${lines.length === 1 ? "" : "s"} and ${photos.length} photo${photos.length === 1 ? "" : "s"}.`);
+});
+document.getElementById("ski-restore").addEventListener("change", async e => {
+  const input = e.currentTarget, file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  let backup;
+  try { backup = JSON.parse(await file.text()); } catch { backup = null; }
+  if (backup?.kind !== SKI_BACKUP_KIND || !Array.isArray(backup.lines)) { skiBackupNote("That file isn't a ski lines backup."); return; }
+  const lines = loadSkiLines(), have = new Set(lines.map(l => l.id));
+  const added = backup.lines.filter(l => l?.id && Number.isFinite(l.lat) && Number.isFinite(l.lon) && !have.has(l.id));
+  const kept = saveSkiLines([...lines, ...added]);
+  let photos = 0;
+  for (const p of backup.photos || []) {
+    if (!added.some(l => l.id === p.lineId) || typeof p.data !== "string") continue; // lines already here keep their own photos
+    try {
+      const blob = await (await fetch(p.data)).blob();
+      await photoStore("readwrite", s => s.put({ id: p.id, lineId: p.lineId, blob, name: p.name, added: p.added }));
+      photos++;
+    } catch (err) {
+      console.warn("Photo not restored", err);
+    }
+  }
+  const skipped = backup.lines.length - added.length;
+  skiBackupNote(`Restored ${added.length} line${added.length === 1 ? "" : "s"} and ${photos} photo${photos === 1 ? "" : "s"}${
+    skipped ? ` (${skipped} already here, left as they are)` : ""}.${kept ? "" : " The browser wouldn't save them, so they're only kept until this tab closes."}`);
+  added.forEach(l => skiData.delete(l.id));
+  if (skiMap) drawSkiMarkers();
+  renderSkiLines();
+  if (photos) skiSyncSoon();
+});
 
 document.getElementById("ski-jump").addEventListener("click", e =>
   document.querySelector(`.tab[data-view="${e.currentTarget.dataset.to}"]`)?.click());
@@ -1937,13 +2754,13 @@ function openSkiLines(id) {
 function showSkiLineOnMap(id) {
   document.querySelector('.tab[data-view="skimap"]').click();
   if (!skiMap) return;
-  skiMarkers.eachLayer(m => { if (m.skiLineId === id) m.fire("click"); });
+  skiOpeners.get(id)?.();
 }
 
 async function renderSkiLines(refresh = false) {
   const holder = document.getElementById("ski-lines");
   if (!holder) return;
-  if (refresh) { skiData.clear(); skiUrls = []; avyForecasts.clear(); avyZones = null; avyForget(); }
+  if (refresh) { skiData.clear(); skiUrls = []; avyForecasts.clear(); avyZones = null; await avyForget(); }
   const missing = loadSkiLines().filter(l => !skiData.has(l.id));
   if (missing.length) {
     holder.innerHTML = '<p class="muted">Loading your ski lines…</p>';
@@ -1974,6 +2791,7 @@ function drawSkiLines() {
             <button type="button" class="fav-btn" data-act="map">Map</button>
             <button type="button" class="fav-btn" data-act="rename">Rename</button>
             <button type="button" class="fav-btn" data-act="delete">Remove</button>
+            ${skiLineMarks(l)}
           </span>
         </div>
         <p class="muted small ski-terrain-line">${skiTerrainText(l)} · ${l.lat.toFixed(4)}, ${l.lon.toFixed(4)}${d?.ahead != null ? ` · next 16 days <b class="snow-total">${r1(d.ahead)}"</b>` : ""}${
@@ -2005,7 +2823,7 @@ function drawSkiLines() {
     card.querySelector(".summary-scroll")?.addEventListener("scroll", () => { scrolled = true; });
     card.addEventListener("pointerdown", () => { scrolled = false; });
     card.addEventListener("click", e => {
-      if (scrolled || e.target.closest("a, button, input")) return;
+      if (scrolled || e.target.closest("a, button, input, label")) return;
       const line = loadSkiLines().find(l => l.id === id);
       if (line) location.href = skiLineHref(line);
     });
@@ -2022,6 +2840,11 @@ function drawSkiLines() {
         }, drawSkiLines);
       }
       if (act === "delete" && confirm(`Remove the ski line "${line.name}"?`)) removeSkiLine(id);
+    };
+    card.querySelector("[data-pin]").onchange = e => setPinShown(id, e.target.checked);
+    card.querySelector("[data-skied]").onclick = () => {
+      setSkied(id, !loadSkiLines().find(l => l.id === id)?.skied);
+      drawSkiLines(); // the dot, ✓ and the switch, as now saved
     };
   });
   lines.forEach(l => {
@@ -2069,37 +2892,27 @@ const avyForecasts = new Map(); // zone id -> promise of its forecast
 const avyJson = url => fetch(url).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); });
 
 // Avalanche centers issue one forecast a day, so each download is kept in this browser
-// (localStorage) until it goes out of date, and reopening the page asks avalanche.org for nothing:
+// (IndexedDB, see cacheGet) until it goes out of date, and reopening the page asks avalanche.org for nothing:
 // a zone's forecast until it expires (an hour at a time once it has, until the new one is out),
 // the zones' outlines and overall danger until the first of them expires (at most a day), and each
 // center's settings for a week. The refresh button on Ski Lines throws the forecasts away.
 const AVY_STORE = "wasatch-avy-v1:";
 const HOUR_MS = 3600 * 1000;
 async function avyCached(key, url, keepUntil) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(AVY_STORE + key));
-    if (saved && Date.now() < saved.until) return saved.data;
-  } catch { /* nothing saved, or storage blocked */ }
+  const saved = await cacheGet(AVY_STORE + key);
+  if (saved && Date.now() < saved.until) return saved.data;
   const data = await avyJson(url);
-  const entry = JSON.stringify({ until: keepUntil(data), data });
-  try {
-    localStorage.setItem(AVY_STORE + key, entry);
-  } catch {
-    avyForget(true); // storage full: drop what has gone out of date and try once more
-    try { localStorage.setItem(AVY_STORE + key, entry); } catch { /* not kept this time */ }
-  }
+  await cacheSet(AVY_STORE + key, { until: keepUntil(data), data });
   return data;
 }
 // Removes kept downloads: with `onlyOld`, those out of date; without it, every forecast and the
 // zones' outlines (the refresh button), but not the centers' settings
-function avyForget(onlyOld = false) {
-  try {
-    Object.keys(localStorage).filter(k => k.startsWith(AVY_STORE)).forEach(k => {
-      if (!onlyOld && k.startsWith(`${AVY_STORE}center:`)) return; // settings barely change; kept on refresh
-      const until = (() => { try { return JSON.parse(localStorage.getItem(k)).until; } catch { return 0; } })();
-      if (!onlyOld || !(Date.now() < until)) localStorage.removeItem(k);
-    });
-  } catch { /* storage blocked */ }
+async function avyForget(onlyOld = false) {
+  for (const k of (await cacheKeys()).map(String).filter(k => k.startsWith(AVY_STORE))) {
+    if (!onlyOld && k.startsWith(`${AVY_STORE}center:`)) continue; // settings barely change; kept on refresh
+    const until = (await cacheGet(k))?.until ?? 0;
+    if (!onlyOld || !(Date.now() < until)) await cacheDelete(k);
+  }
 }
 avyForget(true); // tidy up once per visit
 // Keep until `iso`, but at least `min` and at most `max` milliseconds from now
@@ -2124,8 +2937,12 @@ async function avyZoneAt(lat, lon) {
   avyZones ??= avyCached("zones", `${AVY_API}/products/map-layer`, d => {
     const ends = d.features.map(f => new Date(f.properties.end_date).getTime()).filter(t => t > Date.now());
     return keepTill(ends.length ? new Date(Math.min(...ends)).toISOString() : null, 15 * 60 * 1000, 24 * HOUR_MS);
-  }).catch(err => { avyZones = null; throw err; });
-  const zones = await avyZones;
+  }).then(d => { avyZonesData = d; return d; }) // also kept for looking spots up without waiting (snowRatioCap)
+    .catch(err => { avyZones = null; throw err; });
+  return zoneAt(await avyZones, lat, lon);
+}
+// The zone (a feature of the zones' outlines) a spot is in, or null
+function zoneAt(zones, lat, lon) {
   return zones.features.find(f => {
     const g = f.geometry;
     if (!g) return false;
@@ -2325,7 +3142,7 @@ async function drawLineAvalanche(l) {
 //   Step 1   each model's precipitation times its correction for that lead day, then averaged
 // Days 8–11 of Step 1 are the uncorrected average; Days 12–16 the GFS ensemble (ML_ENSEMBLES), marked "outlook".
 const ML_STEPS = {
-  "0a": { name: "Plain average", line: "#c9d4e2" },
+  "0a": { name: "Plain average", line: "#d2d3d6" },
   "0b": { name: "NBM alone", line: "#ffd166" },
   "1": { name: "Corrected average", line: "#5fd3a3" },
 };
@@ -2536,7 +3353,7 @@ function drawMlUpcoming() {
         },
       },
       plugins: [valueLabels(v => r1(v), 0.05), mlBrackets("mlSources", sections, 38),
-        mlBrackets("mlStorms", storms, 10, { font: "700 11px", text: "#e6edf5", line: "rgba(159, 216, 255, 0.6)" })],
+        mlBrackets("mlStorms", storms, 10, { font: "700 11px", text: "#ececed", line: "rgba(159, 216, 255, 0.6)" })],
     });
     const week = vals.slice(0, 7).reduce((a, b) => a + b, 0);
     const later = vals.reduce((a, v, i) => a + (state[i] === "ensemble outlook" ? v : 0), 0);
@@ -2549,7 +3366,7 @@ function drawMlUpcoming() {
 // each run of days' snow comes from, a lower row gives each storm's total. Each bracket gets the
 // longest of its labels that fits (none if even the shortest doesn't; the tooltip still says).
 // `sections` are { from, to, labels: [long, short] } with from/to as bar positions.
-const mlBrackets = (id, sections, rise, { font = "600 10px", text = "#c9d4e2", line = "rgba(201, 212, 226, 0.45)" } = {}) => ({
+const mlBrackets = (id, sections, rise, { font = "600 10px", text = "#d2d3d6", line = "rgba(201, 212, 226, 0.45)" } = {}) => ({
   id,
   afterDatasetsDraw(chart) {
     const { ctx: g, chartArea: area, scales: { x } } = chart;
@@ -2611,7 +3428,7 @@ function drawMlTracks() {
         datasets: [
           { type: "line", label: `${ML_STEPS[step].name}, forecast ${mlLead} day${mlLead === 1 ? "" : "s"} ahead`, data: lead[step],
             borderColor: ML_STEPS[step].line, backgroundColor: ML_STEPS[step].line, borderWidth: 1.5, pointRadius: 0, spanGaps: false, order: 1 },
-          { label: "Measured at Mid Collins", data: t.observed, backgroundColor: "#8b9bb0", order: 2, barPercentage: 1, categoryPercentage: 0.9 },
+          { label: "Measured at Mid Collins", data: t.observed, backgroundColor: "#9a9ca1", order: 2, barPercentage: 1, categoryPercentage: 0.9 },
         ],
       },
       options: {
@@ -2751,8 +3568,8 @@ async function renderMountainForecasts() {
     try {
       const [[fc], md, hist] = await Promise.all([
         getForecast([loc], true),
-        apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => [].concat(d)).catch(() => null), // GFS alone if it fails
-        apiJson(historyUrl(loc), { cache: "no-store" }).then(h => hourRows(h.hourly)).catch(() => []),
+        apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => modelsWithRuns(loc, d)).catch(() => null), // GFS alone if it fails
+        apiJson(historyUrl(loc), { cache: "no-store" }).then(rowsOf).catch(() => []),
       ]);
       mountainUrls.push(...[modelsUrl([loc]), historyUrl(loc)].map(u => new URL(u).href));
       const rows = processForecast(fc);
@@ -2860,8 +3677,8 @@ async function spotForecast(f, history = {}) {
   const histUrl = historyUrl(loc, history.days, history.vars);
   const [[fc], md, hist] = await Promise.all([
     getForecast([loc], true),
-    apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => [].concat(d)).catch(() => null), // GFS alone if it fails
-    apiJson(histUrl, { cache: "no-store" }).then(h => hourRows(h.hourly)).catch(() => []),
+    apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => modelsWithRuns(loc, d)).catch(() => null), // GFS alone if it fails
+    apiJson(histUrl, { cache: "no-store" }).then(rowsOf).catch(() => []),
   ]);
   const rows = processForecast(fc), series = modelSeries(rows, 0, md);
   return { rows, series, hist, ahead: averageSnow(rows, series).snow.reduce((a, v) => a + (v || 0), 0),
@@ -3120,7 +3937,7 @@ const barTotals = (fmt = r1, min = 0.05) => ({
     g.font = "600 11px " + Chart.defaults.font.family;
     g.textAlign = "center";
     g.textBaseline = "bottom";
-    g.fillStyle = "#e6edf5";
+    g.fillStyle = "#ececed";
     chart.data.labels.forEach((_, i) => {
       // Datasets marked `isRain` (rain on the snow summary) are totalled apart from the rest and
       // get their own green label, one line below the main one
@@ -3136,7 +3953,7 @@ const barTotals = (fmt = r1, min = 0.05) => ({
       if (showRain) {
         g.fillStyle = PRECIP_COLORS.rain;
         g.fillText(`${r2(rain)}"`, bar.x, y);
-        g.fillStyle = "#e6edf5";
+        g.fillStyle = "#ececed";
       }
     });
     g.restore();
@@ -3186,7 +4003,7 @@ const nightMoons = {
       g.restore();
     };
     g.save();
-    g.fillStyle = "rgba(16, 23, 30, 0.4)";
+    g.fillStyle = "rgba(20, 21, 23, 0.4)";
     for (const bar of chart.getDatasetMeta(di).data) {
       const top = Math.min(bar.y, bar.base), height = Math.abs(bar.base - bar.y);
       if (height < R * 2 + 1) continue; // too thin to hold even one row
@@ -3230,7 +4047,7 @@ function periodTotals(sections, fmt = r1, scroller = null) {
         const seenLeft = Math.max(left, viewLeft), seenRight = Math.min(right, viewRight);
         let mid = seenRight > seenLeft ? (seenLeft + seenRight) / 2 : (left + right) / 2;
         // Bracket: a line over the bars with a short tick down at each end
-        g.strokeStyle = "rgba(139, 155, 176, 0.7)";
+        g.strokeStyle = "rgba(154, 156, 161, 0.7)";
         g.lineWidth = 1;
         g.beginPath();
         g.moveTo(left, y + 5); g.lineTo(left, y); g.lineTo(right, y); g.lineTo(right, y + 5);
@@ -3279,7 +4096,7 @@ function periodTotals(sections, fmt = r1, scroller = null) {
         if (s.split) {
           g.textAlign = "center";
           g.font = splitFont;
-          g.fillStyle = "#e6edf5";
+          g.fillStyle = "#ececed";
           g.fillText(s.split, mid, y - 3);
           up = 15;
         }
@@ -3287,7 +4104,7 @@ function periodTotals(sections, fmt = r1, scroller = null) {
         g.textAlign = "center";
         if (name) {
           g.font = "10px " + family;
-          g.fillStyle = "#8b9bb0";
+          g.fillStyle = "#9a9ca1";
           g.fillText(name, mid, y - 3 - up);
           up += 13;
         }
@@ -3295,7 +4112,7 @@ function periodTotals(sections, fmt = r1, scroller = null) {
         g.textAlign = "left";
         g.font = big;
         // Green (the page's rain colour) when more than half of the water is rain
-        g.fillStyle = s.rainy ? PRECIP_COLORS.rain : s.past ? "#8b9bb0" : "#9fd8ff";
+        g.fillStyle = s.rainy ? PRECIP_COLORS.rain : s.past ? "#9a9ca1" : "#9fd8ff";
         g.fillText(total, start, y - 3 - up);
         if (sweText) {
           g.font = small;
@@ -3320,7 +4137,7 @@ const SUMMARY_VISIBLE_BARS = 16; // today and the fifteen forecast days after it
 const SUMMARY_MIN_BAR_PX = 44;
 const SUMMARY_AXIS_PX = 50; // width given to the inches scale on the right of the chart
 const TEMP_AXIS_PX = 34;    // width of the temperature scale over the left edge, where a chart has one
-const CLOUD_LINE = "#c9d4e2", CLOUD_ALL_LINE = "#8b9bb0"; // the low and mid cloud and all cloud lines, where a chart has them
+const CLOUD_LINE = "#d2d3d6", CLOUD_ALL_LINE = "#9a9ca1"; // the low and mid cloud and all cloud lines, where a chart has them
 let snowHistory = [];       // hourly rows for the last HISTORY_DAYS days, filled by loadHistory()
 const dailyScrolled = new Set(); // charts already moved to "now"; after that they stay where the viewer puts them
 // A chart whose card is hidden (another tab is open) cannot measure how wide to be or where today
@@ -3353,7 +4170,7 @@ async function loadHistory(loc) {
   // direction for the wind chart's past days
   const url = LINE ? historyUrl(loc, SKI_PAST_DAYS + 1, [...HISTORY_VARS, "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "is_day",
     "wind_gusts_10m", "wind_direction_10m"]) : historyUrl(loc);
-  snowHistory = hourRows((await apiJson(track(["forecast"], url), { cache: "no-store" })).hourly);
+  snowHistory = await rowsOf(await apiJson(track(["forecast"], url), { cache: "no-store" }));
   renderSummary();
   renderWater();
   if (allRows.length) renderCharts(allRows.slice(0, activeHours ?? allRows.length)); // the drifting roses use the history
@@ -3436,7 +4253,7 @@ function htmlTooltip({ chart, tooltip }) {
   if (tooltip.opacity === 0) { el.style.opacity = 0; return; }
   const swatch = i => {
     const c = tooltip.labelColors[i] || {};
-    const fill = typeof c.backgroundColor === "string" ? c.backgroundColor : typeof c.borderColor === "string" ? c.borderColor : "#93a2b1";
+    const fill = typeof c.backgroundColor === "string" ? c.backgroundColor : typeof c.borderColor === "string" ? c.borderColor : "#a3a5aa";
     return `<i style="background:${fill}"></i>`;
   };
   el.innerHTML = `<b>${(tooltip.title || []).map(escHtml).join("<br>")}</b>` +
@@ -3654,16 +4471,19 @@ function setupLinePage() {
   // Photos of the line, after the avalanche forecast
   const photos = document.createElement("div");
   photos.className = "line-section";
+  photos.id = "line-photos-sec"; // these three ids: redrawn after a sync brings changes (restoredSkiLines)
   card.querySelector(".avy").after(photos);
   drawLinePhotos(photos);
   // Links about the line (blogs, trip reports…), after the photos
   const links = document.createElement("div");
   links.className = "line-section";
+  links.id = "line-links-sec";
   photos.after(links);
   drawLineLinks(links);
   // GPS tracks for the line (links, uploaded files, or drawn on a map), after the links
   const tracks = document.createElement("div");
   tracks.className = "line-section";
+  tracks.id = "line-tracks-sec";
   links.after(tracks);
   drawLineTracks(tracks);
 
@@ -3704,8 +4524,9 @@ function drawLineLinks(holder) {
     const lines = loadSkiLines(), line = lines.find(l => l.id === LINE.id);
     if (!line) { note.hidden = false; note.textContent = "This line isn't saved in this browser any more."; return; }
     line.links = change(line.links || []);
-    saveSkiLines(lines);
+    const kept = saveSkiLines(lines);
     drawLineLinks(holder);
+    if (!kept) { const n = holder.querySelector(".line-link-note"); n.hidden = false; n.textContent = "The browser wouldn't save that, so it's only kept until this tab closes. Back up from the Ski Lines page."; }
   };
   form.onsubmit = e => {
     e.preventDefault();
@@ -3756,7 +4577,9 @@ async function photoStore(mode, act) {
 }
 const photosFor = async lineId => (await photoStore("readonly", s => s.index("line").getAll(lineId))).sort((a, b) => a.added - b.added);
 async function deletePhotosFor(lineId) {
-  for (const p of await photosFor(lineId)) await photoStore("readwrite", s => s.delete(p.id));
+  const list = await photosFor(lineId);
+  noteGone(list.map(p => p.id)); // removed on the other devices too
+  for (const p of list) await photoStore("readwrite", s => s.delete(p.id));
 }
 // A picture file as a JPEG no bigger than PHOTO_MAX_PX on its longest side
 async function shrinkPhoto(file) {
@@ -3778,7 +4601,7 @@ async function drawLinePhotos(holder) {
   try { list = await photosFor(LINE.id); } catch (err) { console.warn("Photos unavailable", err); }
   const urls = list.map(p => URL.createObjectURL(p.blob));
   photoUrls = urls;
-  holder.innerHTML = `<h2>Photos <span class="muted small">(saved in this browser)</span></h2>
+  holder.innerHTML = `<h2>Photos <span class="muted small">(saved in this browser${syncConfig() ? " and synced" : ""})</span></h2>
     ${list.length ? `<div class="photo-grid">${list.map((p, i) => `<figure class="photo">
       <button type="button" class="photo-open" data-i="${i}" aria-label="Open ${escHtml(p.name)}"><img src="${urls[i]}" alt="${escHtml(p.name)}" loading="lazy"></button>
       <button type="button" class="photo-remove" data-i="${i}" title="Remove this photo" aria-label="Remove ${escHtml(p.name)}">×</button>
@@ -3801,6 +4624,7 @@ async function drawLinePhotos(holder) {
       }
     }
     await drawLinePhotos(holder);
+    skiSyncSoon();
     if (failed.length) {
       const n = holder.querySelector(".line-link-note");
       n.hidden = false;
@@ -3810,8 +4634,11 @@ async function drawLinePhotos(holder) {
   holder.querySelectorAll(".photo-open").forEach(b => b.addEventListener("click", () => openPhotoViewer(list, urls, Number(b.dataset.i))));
   holder.querySelectorAll(".photo-remove").forEach(b => b.addEventListener("click", async () => {
     if (!confirm("Remove this photo?")) return;
-    await photoStore("readwrite", s => s.delete(list[Number(b.dataset.i)].id));
+    const id = list[Number(b.dataset.i)].id;
+    noteGone([id]);
+    await photoStore("readwrite", s => s.delete(id));
     drawLinePhotos(holder);
+    skiSyncSoon();
   }));
 }
 
@@ -3940,7 +4767,7 @@ const vertTried = new Set(); // tracks whose vertical has been asked for on this
 // A track as a GPX file to save
 function downloadGpx(track) {
   const esc = s => String(s).replace(/[<&>"]/g, c => ({ "<": "&lt;", "&": "&amp;", ">": "&gt;", '"': "&quot;" })[c]);
-  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Wasatch Backcountry Ski Weather Forecast" xmlns="http://www.topografix.com/GPX/1/1">\n` +
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="WildTour" xmlns="http://www.topografix.com/GPX/1/1">\n` +
     `<trk><name>${esc(track.name)}</name><trkseg>\n${track.coords.map(([la, lo]) => `<trkpt lat="${la}" lon="${lo}"/>`).join("\n")}\n</trkseg></trk>\n</gpx>\n`;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
@@ -3991,8 +4818,9 @@ function drawLineTracks(holder) {
     const lines = loadSkiLines(), line = lines.find(l => l.id === LINE.id);
     if (!line) { say("This line isn't saved in this browser any more."); return; }
     line.tracks = change(line.tracks || []);
-    try { saveSkiLines(lines); } catch { say("The browser's storage is full, so that track couldn't be saved."); return; }
+    const kept = saveSkiLines(lines);
     drawLineTracks(holder);
+    if (!kept) { const n = holder.querySelector(".line-link-note"); n.hidden = false; n.textContent = "The browser wouldn't save that, so it's only kept until this tab closes. Back up from the Ski Lines page."; }
   };
 
   // The map: the line itself (its drawn line, or its main point) faint, and every track with points
@@ -4004,8 +4832,8 @@ function drawLineTracks(holder) {
   }).addTo(trackMap);
   trackLayer = L.layerGroup().addTo(trackMap);
   const linePath = skiPath(LINE);
-  if (linePath.length > 1) L.polyline(linePath, { color: "#e4ebf1", weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(trackLayer);
-  L.circleMarker([LINE.lat, LINE.lon], { radius: 6, color: "#fff", weight: 2, fillColor: "#93a2b1", fillOpacity: 1, interactive: false }).addTo(trackLayer);
+  if (linePath.length > 1) L.polyline(linePath, { color: "#ececed", weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(trackLayer);
+  L.circleMarker([LINE.lat, LINE.lon], { radius: 6, color: "#fff", weight: 2, fillColor: "#a3a5aa", fillOpacity: 1, interactive: false }).addTo(trackLayer);
   withPoints.forEach(t => L.polyline(t.coords, { color: colorOf(t), weight: 3, opacity: 0.95 }).bindTooltip(escHtml(t.name)).addTo(trackLayer));
   const fitAll = () => {
     const all = [...linePath, ...withPoints.flatMap(t => t.coords)];
@@ -4203,14 +5031,14 @@ function summaryChart({ id, rows, history, series, avg: given, pastDays, noRain 
     yTitle: noRain ? "inches of snow" : "inches of snow/rain",
     grace: noRain ? "15%" : "30%", // room for a rain label above the snow label
     datasets: keys => [
-      { label: "Already fallen (model estimate)", data: keys.map(k => days.get(k).fallen), backgroundColor: "#8b9bb0" },
+      { label: "Already fallen (model estimate)", data: keys.map(k => days.get(k).fallen), backgroundColor: "#9a9ca1" },
       // Forecast bars are coloured by snow-to-water ratio, the same scale as the snow ratio chart.
       // The night part sits on top with a hairline under it and moons drawn over it (nightMoons).
       { label: "Forecast, daytime", data: keys.map(k => days.get(k).day), ratio: keys.map(k => ratioOf(k, "day")),
         backgroundColor: keys.map(k => ratioColor(ratioOf(k, "day"))) },
       { label: "Forecast, night", data: keys.map(k => days.get(k).night), ratio: keys.map(k => ratioOf(k, "night")),
         backgroundColor: keys.map(k => ratioColor(ratioOf(k, "night"))), isNight: true,
-        borderColor: "#18222c", borderWidth: { top: 0, right: 0, bottom: 1, left: 0 }, borderSkipped: false },
+        borderColor: "#1d1e21", borderWidth: { top: 0, right: 0, bottom: 1, left: 0 }, borderSkipped: false },
       // Rain, in inches of water, stacked on top of the snow in the SWE chart's rain colours.
       // `isRain` keeps it out of the day's snow total (see barTotals).
       ...(noRain ? [] : [
@@ -4231,7 +5059,7 @@ function summaryChart({ id, rows, history, series, avg: given, pastDays, noRain 
 // The same chart for liquid: each day's rain and snow water (SWE), which together are all the
 // precipitation that fell. Past days are the model's estimate; forecast rain is the GFS and
 // forecast snow water is the model average, the figure behind the snow tiles.
-const WATER_COLORS = { rainPast: "#5b7f74", swePast: "#8b9bb0", rain: "#5fd3a3", swe: "#9fd8ff" };
+const WATER_COLORS = { rainPast: "#5b7f74", swePast: "#9a9ca1", rain: "#5fd3a3", swe: "#9fd8ff" };
 function renderWater() {
   const rows = allRows;
   if (!rows.length) return;
@@ -4275,7 +5103,7 @@ function renderWater() {
 // Colours shared with the rest of the page: temperature above and below freezing, snow water,
 // rain, and the wind and gust lines.
 const TEMP_WARM = "#ff7a5c", TEMP_COLD = "#7aa8ff";
-const PRECIP_COLORS = { snow: "#9fd8ff", rain: "#5fd3a3", none: "#8b9bb0" };
+const PRECIP_COLORS = { snow: "#9fd8ff", rain: "#5fd3a3", none: "#9a9ca1" };
 const WIND_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" ' +
   'stroke-linejoin="round" aria-hidden="true"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"/></svg>';
 const WINDY_MPH = 15; // a day's strongest wind must reach this to get the wind symbol
@@ -4306,7 +5134,7 @@ const valueLabels = (fmt, min) => ({
     g.font = "600 10px " + Chart.defaults.font.family;
     g.textAlign = "center";
     g.textBaseline = "bottom";
-    g.fillStyle = "#c9d4e2";
+    g.fillStyle = "#d2d3d6";
     const values = chart.data.datasets[0].data;
     // `fmt` may return several lines (top line first); they are stacked upward from the bar
     const linesFor = (v, i) => (v != null && v >= min ? [].concat(fmt(v, i)) : []);
@@ -4335,9 +5163,9 @@ const pastShade = (count, above = 30, label = "EARLIER TODAY") => ({
     const edge = count >= total ? area.right : (x.getPixelForValue(count - 1) + x.getPixelForValue(count)) / 2;
     const top = area.top - above;
     g.save();
-    g.fillStyle = "rgba(22, 33, 47, 0.62)"; // the card colour, so what is underneath fades toward it
+    g.fillStyle = "rgba(29, 30, 33, 0.62)"; // the card colour, so what is underneath fades toward it (was rgba(22, 33, 47) in the blue-slate look)
     g.fillRect(area.left, top, edge - area.left, area.bottom - top);
-    g.strokeStyle = "#e6edf5";
+    g.strokeStyle = "#ececed";
     g.lineWidth = 1;
     g.setLineDash([4, 3]);
     g.beginPath();
@@ -4347,9 +5175,9 @@ const pastShade = (count, above = 30, label = "EARLIER TODAY") => ({
     g.setLineDash([]);
     g.font = "600 10px " + Chart.defaults.font.family;
     g.textBaseline = "top";
-    g.fillStyle = "#e6edf5";
+    g.fillStyle = "#ececed";
     if (count < total) { g.textAlign = "left"; g.fillText("NOW", edge + 4, top + 2); }
-    if (edge - area.left > 90) { g.textAlign = "right"; g.fillStyle = "#8b9bb0"; g.fillText(label, edge - 5, top + 1); }
+    if (edge - area.left > 90) { g.textAlign = "right"; g.fillStyle = "#9a9ca1"; g.fillText(label, edge - 5, top + 1); }
     g.restore();
   },
 });
@@ -4523,7 +5351,7 @@ function drawHourly() {
     };
     key = `<span><i class="box" style="width:34px;background:linear-gradient(90deg, ${SKY_CLEAR}, ${SKY_OVERCAST})"></i>` +
       "Model average: blue when clear, grey when cloudy</span>" +
-      `<span>${box("rgba(255, 226, 120, 0.35)")}Day</span><span>${box("#0b1119")}Night</span>`;
+      `<span>${box("rgba(255, 226, 120, 0.35)")}Day</span><span>${box("#0f1012")}Night</span>`;
   } else if (dailyParam === "temp" || dailyParam === "feels") {
     // Bars rise from the bottom of the chart (not from zero), red above freezing and blue at or below
     const name = dailyParam === "temp" ? "Temperature" : "Feels like";
@@ -4584,7 +5412,7 @@ function drawHourly() {
     config.options.layout = { padding: { top: 32 } }; // room for the "Now" caption above the labels
     config.options.plugins.tooltip.callbacks.footer = items =>
       (items.length && hrs[items[0].dataIndex].past ? "Already passed (the model's record)" : "");
-    key += `<span>${box("rgba(139, 155, 176, 0.35)")}Dimmed: hours already passed (the model's record)</span>`;
+    key += `<span>${box("rgba(154, 156, 161, 0.35)")}Dimmed: hours already passed (the model's record)</span>`;
   }
   makeChart("chart-hourly", config);
   document.getElementById("hourly-key").innerHTML = key;
@@ -4635,8 +5463,8 @@ function setSource(canvasId, text) {
 Object.entries(CHART_SOURCES).forEach(([id, text]) => setSource(id, text));
 
 // ---------- Charts ----------
-Chart.defaults.color = "#93a2b1"; // --muted in style.css
-Chart.defaults.borderColor = "rgba(147,162,177,0.15)";
+Chart.defaults.color = "#a3a5aa"; // --muted in style.css
+Chart.defaults.borderColor = "rgba(163,165,170,0.15)";
 Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
 
 // On a touch screen there is no "mouse out", so a tapped point's info box would stay up for good.
@@ -4700,7 +5528,7 @@ function arrowImage() {
   const c = document.createElement("canvas");
   c.width = c.height = 18;
   const g = c.getContext("2d");
-  g.fillStyle = "#e6edf5";
+  g.fillStyle = "#ececed";
   g.beginPath();
   g.moveTo(9, 1); g.lineTo(15, 13); g.lineTo(9, 10); g.lineTo(3, 13); g.closePath();
   g.fill();
@@ -4727,11 +5555,14 @@ function modelSeries(rows, li = 0, data = modelData) {
     // so the lines differ only in precipitation. The GFS line uses the page's own figures, worked
     // out the same way, so it matches the tiles.
     const isMain = m.id === MODELS[0].id;
-    const swe = isMain ? rows.map(r => r.swe) : rows.map(r => pick(water, r));
+    // The GFS and NBM are blended with their older runs where those have been added (addOlderRuns)
+    const lag = data[li].lagged?.[m.id];
+    let swe = isMain ? rows.map(r => r.swe) : rows.map(r => pick(water, r));
+    if (lag) swe = swe.map((w, i) => blendRuns(w, lag, rows[i].time));
     return {
       ...m,
       swe,
-      snow: isMain ? rows.map(r => r.snow) : swe.map((w, i) => (w == null ? null : w * rows[i].kuchera)),
+      snow: isMain && !lag ? rows.map(r => r.snow) : swe.map((w, i) => (w == null ? null : w * rows[i].kuchera)),
       cloud: m.snowOnly ? none : rows.map(r => pick(cloud, r)), // a snow-only model is on no other chart
       pop: m.snowOnly ? none : rows.map(r => pick(h[`precipitation_probability_${m.id}`], r)), // chance of precipitation, %
       // Temperature and wind for the Spaghettis charts; the GFS line uses the page's own values
@@ -4871,7 +5702,7 @@ function makeWindRose(id, rows, unit = "hours") {
     label: s.label,
     data: bins[b].map((v, i) => (running[i] += v)),
     own: bins[b], // this band's own share, for the tooltip
-    backgroundColor: s.color, borderColor: "#18222c", borderWidth: 1, order: b,
+    backgroundColor: s.color, borderColor: "#1d1e21", borderWidth: 1, order: b,
   }));
   const pct = v => `${+v.toFixed(1)}%`;
   makeChart(id, {
@@ -4907,7 +5738,7 @@ function makeLoadingRose(id, rows, drift) {
       datasets: [{
         data: sectors.map(s => s.score),
         backgroundColor: sectors.map(s => loadingLevel(s.score).color),
-        borderColor: "#18222c", borderWidth: 1,
+        borderColor: "#1d1e21", borderWidth: 1,
       }],
     },
     // The scale is the index itself, so the rings carry plain numbers with no unit
@@ -4981,7 +5812,7 @@ const plateauLabels = {
     g.textAlign = "center";
     g.textBaseline = "middle";
     g.lineWidth = 3;
-    g.strokeStyle = "#18222c"; // card background, so the text stays readable over other lines
+    g.strokeStyle = "#1d1e21"; // card background, so the text stays readable over other lines
 
     // 1. Collect every label with the point on its line it belongs to
     const wanted = [];
@@ -5231,8 +6062,8 @@ function renderCharts(ahead) {
       g.textAlign = "center";
       g.textBaseline = "bottom";
       g.lineWidth = 3;
-      g.strokeStyle = "#18222c"; // card background, so the letters stay readable over the lines
-      g.fillStyle = "#e6edf5";
+      g.strokeStyle = "#1d1e21"; // card background, so the letters stay readable over the lines
+      g.fillStyle = "#ececed";
       wrows.forEach((r, i) => {
         if (i % step !== 0 || r.dir == null) return;
         const px = x.getPixelForValue(i);
@@ -5676,7 +6507,7 @@ function drawStationWind() {
       g.font = "600 10px " + Chart.defaults.font.family;
       g.textAlign = "center";
       g.textBaseline = "bottom";
-      g.fillStyle = "#c9d4e2";
+      g.fillStyle = "#d2d3d6";
       chart.getDatasetMeta(2).data.forEach((pt, i) => {
         if (chart.data.datasets[2].data[i] != null) g.fillText(compass(dir[i]), pt.x, pt.y - 10);
       });
@@ -5748,13 +6579,13 @@ function makeArrowRose(id, sectors) {
 
     // Rings: grey rim, green and orange inside it, a red dot at the centre
     const ring = (r, color, width) => { g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.strokeStyle = color; g.lineWidth = width; g.stroke(); };
-    ring(R, "#8b9bb0", 2);
+    ring(R, "#9a9ca1", 2);
     ring(R * 0.62, "#4caf6a", 2);
     ring(R * 0.3, "#e08a3c", 2);
     ring(2.5, "#ff5c5c", 2);
 
     // Compass letters: the four main points large, the four between them small
-    g.fillStyle = "#e6edf5";
+    g.fillStyle = "#ececed";
     g.textAlign = "center";
     g.textBaseline = "middle";
     DIRS.forEach((name, i) => {
@@ -5814,7 +6645,7 @@ function loadStationHistory(s) {
       wind_speed_unit: "mph",
     });
     stationHistory[s.id] = apiJson("https://historical-forecast-api.open-meteo.com/v1/forecast?" + p, { cache: "no-store" })
-      .then(j => hourRows(j.hourly));
+      .then(rowsOf);
     stationHistory[s.id].catch(() => { delete stationHistory[s.id]; }); // let a later click try again
   }
   return stationHistory[s.id];
@@ -5895,7 +6726,7 @@ const STATION_EXTRAS = [
   { head: "Precipitation, Last Hour", key: "precipitationLastHour", unit: "inches of water", color: "#6cc3ff", zero: true, bars: true,
     convert: v => v / 25.4, fmt: v => `${v.toFixed(2)}"` },
   { head: "Pressure", key: "barometricPressure", unit: "inHg", color: "#c9a6ff", convert: v => v / 3386.39, fmt: v => `${v.toFixed(2)} inHg` },
-  { head: "Visibility", key: "visibility", unit: "miles", color: "#c9d4e2", zero: true, convert: v => v / 1609.34, fmt: v => `${r1(v)} mi` },
+  { head: "Visibility", key: "visibility", unit: "miles", color: "#d2d3d6", zero: true, convert: v => v / 1609.34, fmt: v => `${r1(v)} mi` },
   // Snow only comes from the stations read from a saved file (see loadStations), already in inches
   { head: "New-Snow Board", key: "snowBoard", unit: "inches", color: "#9fd8ff", zero: true, convert: v => v, fmt: v => `${r1(v)}"` },
   { head: "Snow Depth", key: "snowDepth", unit: "inches", color: "#6cc3ff", zero: true, convert: v => v, fmt: v => `${r1(v)}"` },
@@ -6124,7 +6955,7 @@ async function showDownscale() {
         // The past days on the Snow Summary chart: the page's own record for its main point, and
         // the same record fetched for any other (none if it fails)
         li === 0 && snowHistory.length ? snowHistory
-          : apiJson(historyUrl(loc), { cache: "no-store" }).then(j => hourRows(j.hourly)).catch(() => []),
+          : apiJson(historyUrl(loc), { cache: "no-store" }).then(rowsOf).catch(() => []),
       ]);
       m = { det, ens, ratios: dsRatios(levels, loc), history };
       dsModels.set(loc.id, m);
@@ -6224,7 +7055,7 @@ function dsRatios(data, loc) {
       if (z != null && z * toM < ground) { skipped++; continue; } // below the point's ground
       temps.push(h[`temperature_${l}hPa`]?.[i]);
     }
-    return [t, { ratio: kucheraSLR(temps), skipped }];
+    return [t, { ratio: kucheraSLR(temps, snowRatioCap(data.latitude, data.longitude)), skipped }];
   }));
 }
 
@@ -6238,7 +7069,7 @@ const dsEndLabels = {
     g.font = "600 11px " + Chart.defaults.font.family;
     g.textBaseline = "middle";
     g.lineWidth = 3;
-    g.strokeStyle = "#18222c"; // card background, so the text stays readable over other lines
+    g.strokeStyle = "#1d1e21"; // card background, so the text stays readable over other lines
     const wanted = [];
     chart.data.datasets.forEach((d, idx) => {
       if (!d.endLabel || !chart.isDatasetVisible(idx)) return;
@@ -6428,7 +7259,7 @@ document.getElementById("refresh").addEventListener("click", () => {
     clearTimeout(note.timer);
     note.timer = setTimeout(() => { note.textContent = ""; }, 5000);
   };
-  const view = ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info"]
+  const view = ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "mapguide"]
     .find(v => !document.getElementById(`view-${v}`).hidden);
   if (view === "cams") { drawMountainCams(); say("Pictures reloaded."); return; }
   if (!TAB_REFRESH[view]) { say("Nothing on this tab to refresh."); return; }
@@ -6500,29 +7331,39 @@ document.getElementById("global-refresh").addEventListener("click", () => {
 });
 
 // ---------- Forecast / Info tabs ----------
-// The drop-down menus (Switch resort, Guide & Info) also close on a click anywhere else, or on Escape
-const infoMenu = document.getElementById("info-menu");
+// The drop-down menu also closes on a click anywhere else, or on Escape
 const menus = [...document.querySelectorAll("details.menu")];
+// Guide & Info in the menu: its name or its arrow opens and closes its pages under it
+const GUIDE_VIEWS = ["guide", "info", "mapguide"];
+const guideList = document.getElementById("guide-list");
+const guideToggles = [document.getElementById("guide-toggle"), guideList.previousElementSibling.querySelector(".sub-toggle")];
+const showGuideList = open => {
+  guideList.hidden = !open;
+  guideToggles.forEach(b => b.setAttribute("aria-expanded", open));
+};
+guideToggles.forEach(b => b.addEventListener("click", () => showGuideList(guideList.hidden)));
 document.addEventListener("click", e => menus.forEach(m => { if (!m.contains(e.target)) m.open = false; }));
 document.addEventListener("keydown", e => { if (e.key === "Escape") menus.forEach(m => { m.open = false; }); });
 document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener("click", () => {
   const view = btn.dataset.view;
-  for (const v of ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "favorites", "storms", "mountains", "cameras", "allstations", "udot", "map", "skimap", "skilines"]) document.getElementById(`view-${v}`).hidden = v !== view;
+  for (const v of ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "favorites", "storms", "mountains", "cameras", "allstations", "udot", "map", "skimap", "skilines", "mapguide"]) document.getElementById(`view-${v}`).hidden = v !== view;
   document.querySelectorAll(".tab[data-view]").forEach(b => {
     b.classList.toggle("active", b === btn);
     b.setAttribute("aria-pressed", b === btn);
   });
-  // The Guide & Info menu closes after a pick, and its button lights up while one of its pages is showing
+  // The menu closes after a pick; Guide & Info lights up, and stays open, while one of its pages is showing
   menus.forEach(m => { m.open = false; });
-  infoMenu.querySelector("summary").classList.toggle("active", view === "guide" || view === "info");
+  const inGuide = GUIDE_VIEWS.includes(view);
+  document.getElementById("guide-toggle").classList.toggle("active", inGuide);
+  if (inGuide) showGuideList(true);
   // Storm Results and Weather Cameras cover every resort, so the header shows their name instead
-  const global = { favorites: "Favorites", storms: "Storm Results", mountains: "Forecast Summaries", cameras: "Weather Cameras", allstations: "Weather Stations", udot: "UDOT", map: "Map", skimap: "Ski Line Map", skilines: "Ski Lines" }[view];
+  const global = { favorites: "Favorites", storms: "Storm Results", mountains: "Forecast Summaries", cameras: "Weather Cameras", allstations: "Weather Stations", udot: "UDOT", map: "Map", skimap: "Ski Line Map", skilines: "Ski Lines", mapguide: "Map Guide" }[view];
   document.body.classList.toggle("global-mode", !!global);
   document.body.classList.toggle("map-mode", view === "map" || view === "skimap"); // nothing under the map
   document.getElementById("global-title").textContent = global || "";
   document.querySelector("#area-menu summary").classList.toggle("active", !!global);
-  // "Resort Forecasts" in that menu is ticked while a resort's own page is showing
-  document.getElementById("resort-forecasts").classList.toggle("active", !global && !POINT);
+  // "Alta Forecast" in that menu is ticked while Alta's own page is showing
+  document.getElementById("resort-forecasts").classList.toggle("active", !global && !POINT && AREA_KEY === "alta");
   renderListMenu(); // the open list is highlighted in the menu only while its page shows
   if (view === "favorites") renderFavorites().catch(err => console.warn("List unavailable", err));
   if (view === "storms") renderStormResults().catch(err => console.warn("Storm results unavailable", err));
