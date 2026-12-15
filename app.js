@@ -1523,12 +1523,20 @@ function topoMap(elId, viewKey, between = null) {
     maxNativeZoom: 16, maxZoom: 17,
     attribution: `${credit}: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>`,
   });
+  // Hi-res satellite: Esri's World Imagery, much sharper than the National Map's in places (the
+  // Wasatch among them), with detail to zoom 19. Free to load; Esri's terms ask for its credit shown.
   const bases = {
     Hybrid: usgs("USGSImageryTopo", "Imagery and topo"),
     Satellite: usgs("USGSImageryOnly", "Imagery"),
+    "Hi-res satellite": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+      maxNativeZoom: 19, maxZoom: 19, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics',
+    }),
     Topo: usgs("USGSTopo", "Topo"),
   };
-  (bases[view.base] ?? bases.Topo).addTo(map);
+  // Hi-res satellite opens first; a map left on another base before it existed moves to it once
+  // (`hires` marks the views saved since), then keeps whatever is picked
+  if (!view.hires) view.base = "Hi-res satellite";
+  (bases[view.base] ?? bases["Hi-res satellite"]).addTo(map);
   // Contour lines drawn over whichever map is picked: the National Map's contours (40-foot steps
   // with height labels close in, 50 and 100 feet further out), on a clear background. The
   // service has no ready-made tiles, so each square is drawn on request, which can take a few seconds.
@@ -1612,13 +1620,13 @@ function topoMap(elId, viewKey, between = null) {
     if (map.hasLayer(snotel)) snotelKey.addTo(map);
   };
   map.on("zoomend", () => { if (shaded()) showKey(); });
-  let base = bases[view.base] ? view.base : "Topo";
+  let base = bases[view.base] ? view.base : "Hi-res satellite";
   const save = () => {
     const c = map.getCenter();
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
-        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel) }));
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), hires: true }));
     } catch { /* not saved */ }
   };
   map.on("moveend", save);
@@ -1635,6 +1643,7 @@ function topoMap(elId, viewKey, between = null) {
   map.layers3d = () => ({
     base,
     bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l._url])),
+    baseMax: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.options.maxNativeZoom ?? 16])), // how far each has detail
     overlays: [
       { id: "sat", name: "Recent satellite", tiles: sat.template3d(), maxzoom: 12, opacity: 1 },
       { id: "contours", name: "Contour lines", opacity: 0.3, minzoom: 10,
@@ -3505,7 +3514,8 @@ async function showSki3d(on, opts = {}) {
     style: {
       version: 8,
       sources: {
-        ...Object.fromEntries(Object.entries(info.bases).map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: 16, attribution: "USGS The National Map" })])),
+        ...Object.fromEntries(Object.entries(info.bases).map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: info.baseMax?.[n] ?? 16,
+          attribution: /arcgisonline/.test(url) ? "Imagery: Esri, Maxar, Earthstar Geographics" : "USGS The National Map" })])),
         dem: { type: "raster-dem", tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
           encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
         ...Object.fromEntries(tiled.map(o => [o.id, raster(o.tiles, { minzoom: o.minzoom ?? 0, maxzoom: o.maxzoom ?? 17 })])),
@@ -6981,7 +6991,7 @@ function skiLine3d(l, button) {
   // Already in 3D (the panel opened there): fly to the line, facing it, on satellite pictures, with its tracks
   if (ski3d && ski3dCtx?.from === skiMap) {
     const cam = line3dCamera(line, path, tracks, skiMap);
-    ski3dBase("Satellite");
+    ski3dBase("Hi-res satellite");
     ski3dCtx.lines = lines;
     ski3d.getSource("ski-lines")?.setData(lines());
     ski3d.easeTo({ ...cam, padding: { top: 0, left: 0, bottom: 0, right: Math.min(skiPanel?.offsetWidth ?? 0, ski3d.getContainer().clientWidth / 2) + 20 }, duration: 1200 });
@@ -6992,7 +7002,7 @@ function skiLine3d(l, button) {
   const phone = matchMedia("(max-width: 700px)").matches;
   const was = { center: skiMap.getCenter(), zoom: skiMap.getZoom() };
   showSki3d(true, {
-    button, base: "Satellite", camera: line3dCamera(line, path, tracks, skiMap), keepPanel: true, lines, preview: was,
+    button, base: "Hi-res satellite", camera: line3dCamera(line, path, tracks, skiMap), keepPanel: true, lines, preview: was,
     panelOver: !phone,
     info: phone ? div => {
       const f = lineFacts(line);
@@ -7007,7 +7017,7 @@ function skiLine3d(l, button) {
 function lineBig3d(l, button) {
   const { path, tracks } = lineTrackShapes(l);
   showSki3d(true, {
-    from: lineBig.map, button, base: "Satellite", open: () => !!lineBig,
+    from: lineBig.map, button, base: "Hi-res satellite", open: () => !!lineBig,
     camera: line3dCamera(l, path, tracks, lineBig.map),
     lines: () => ({ type: "FeatureCollection", features: [
       ...(path.length > 1 ? [{ type: "Feature", properties: { color: TRACK_TRACE }, geometry: { type: "LineString", coordinates: path.map(([la, lo]) => [lo, la]) } }] : []),
