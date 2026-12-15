@@ -2282,6 +2282,7 @@ const USGS_ELEVATION = "https://elevation.nationalmap.gov/arcgis/rest/services/3
 const COMPASS8 = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 let skiMap = null, skiMarkers = null, skiPopupOpen = false;
 let skiPointPicker = null; // while a new line is collecting extra points, map clicks go here
+let skiDraft = null, skiDraftChoose = null; // a new line's shape so far, and its main-point choosing, for the 3D view (newSkiLine)
 let skiStopPicking = null; // ends that, for leaving the page mid-way
 const skiData = new Map(); // line id -> forecast (see spotForecast) or { failed: true }
 let skiUrls = []; // the downloads behind the page, for the refresh button
@@ -2715,10 +2716,20 @@ function openSkiPanel(l, box, extras) {
     box.querySelector(".ski-panel-close").onclick = closeSkiPanel;
   }
   skiPanel.hidden = false;
-  // Everything of the line, kept clear of the panel on the right (and of the controls in the corners)
+  // Everything of the line, kept clear of the panel on the right (and of the controls in the corners).
+  // In 3D, the panel goes over the 3D view and the 3D view moves, keeping its tilt and turn.
   const where = L.latLngBounds([...skiPath(l), ...(l.points || []).map(p => [p.lat, p.lon])]);
-  const panelW = Math.min(SKI_PANEL_W, skiMap.getSize().x - 120);
-  skiMap.fitBounds(where.pad(0.15), { paddingTopLeft: [60, 60 + skiMapTop()], paddingBottomRight: [panelW + 40, 40], maxZoom: 16 });
+  const host = skiOverlayHost();
+  if (host !== skiMap.getContainer()) {
+    host.appendChild(skiPanel);
+    const w = host.clientWidth, panelW = Math.min(SKI_PANEL_W, w - 120), b = where.pad(0.15);
+    ski3d.fitBounds([[b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()]], { padding: { top: 60 + skiMapTop(), left: 60, right: panelW + 40, bottom: 40 },
+      maxZoom: 15, bearing: ski3d.getBearing(), pitch: ski3d.getPitch(), duration: 700 });
+  } else {
+    if (skiPanel.parentElement !== skiMap.getContainer()) skiMap.getContainer().appendChild(skiPanel);
+    const panelW = Math.min(SKI_PANEL_W, skiMap.getSize().x - 120);
+    skiMap.fitBounds(where.pad(0.15), { paddingTopLeft: [60, 60 + skiMapTop()], paddingBottomRight: [panelW + 40, 40], maxZoom: 16 });
+  }
   fillSkiPopup(l, box);
 }
 function closeSkiPanel() {
@@ -3087,22 +3098,8 @@ function ski3dLines() {
     geometry: { type: "LineString", coordinates: skiPath(line).map(([lat, lon]) => [lon, lat]) },
   })) };
 }
-// A small window for a line in 3D: its name, height and aspect, Details, and Open in 2D
-function ski3dPopup(id, lngLat) {
-  const { line } = skiMains.get(id) || {};
-  if (!line || !ski3d) return;
-  const box = document.createElement("div");
-  box.className = "ski3d-pop";
-  box.innerHTML = `<b>${escHtml(line.name)}</b><div class="muted small">${escHtml(skiTerrainText(line))}</div>
-    <div class="ski3d-pop-tools"><a class="fav-btn" href="${skiLineHref(line)}">Details</a>
-    <button type="button" class="fav-btn">Open in 2D</button></div>`;
-  box.querySelector("button").onclick = () => {
-    showSki3d(false);
-    skiMap.setView([line.lat, line.lon], Math.max(skiMap.getZoom(), 14), { animate: false });
-    skiOpeners.get(id)?.();
-  };
-  new maplibregl.Popup({ offset: 12, maxWidth: "260px" }).setLngLat(lngLat).setDOMContent(box).addTo(ski3d);
-}
+// A line clicked in 3D: its panel, as in 2D (openSkiPanel puts it over the 3D view)
+const ski3dOpenLine = id => skiOpeners.get(id)?.();
 function ski3dDraw() {
   if (!ski3d) return;
   ski3d.getSource("ski-lines")?.setData((ski3dCtx?.lines ?? ski3dLines)()); // made with the lines, so only changes need this
@@ -3112,7 +3109,7 @@ function ski3dDraw() {
     el.className = "ski3d-pin";
     const icon = skiMarkIcon(main, 16).options;
     el.innerHTML = `${icon.html}<span class="ski3d-label">${escHtml(line.name)}</span>`;
-    el.addEventListener("click", e => { e.stopPropagation(); ski3dPopup(line.id, [line.lon, line.lat]); });
+    el.addEventListener("click", e => { e.stopPropagation(); if (!skiPointPicker) ski3dOpenLine(line.id); });
     // Anchored at the dot's middle (below the weekend symbols, in that mode), the name hanging off to its right
     return new maplibregl.Marker({ element: el, anchor: "left", offset: [-icon.iconAnchor[0], icon.iconSize[1] / 2 - icon.iconAnchor[1]] })
       .setLngLat([line.lon, line.lat]).addTo(ski3d);
@@ -3204,6 +3201,20 @@ function ski3dShiftDrag(holder) {
     window.removeEventListener("mouseup", up, true);
     ski3dUnhook = null;
   };
+}
+// A new line being made (newSkiLine's skiDraft), in 3D: the line so far in pink, its main point,
+// its extra spots, and while the main point is being chosen, rings on the corners to choose from
+function ski3dDraftGeo() {
+  const d = skiDraft?.(), ll = ([la, lo]) => [lo, la];
+  if (!d) return { type: "FeatureCollection", features: [] };
+  const pt = (c, kind) => ({ type: "Feature", properties: { kind }, geometry: { type: "Point", coordinates: ll(c) } });
+  return { type: "FeatureCollection", features: [
+    ...(d.line.length > 1 ? [{ type: "Feature", properties: { kind: "line" }, geometry: { type: "LineString", coordinates: d.line.map(ll) } }] : []),
+    ...d.choices.map(c => pt(c, "choice")), ...d.spots.map(c => pt(c, "spot")), pt(d.start, "start"),
+  ] };
+}
+function ski3dDraftDraw() {
+  if (ski3d && ski3dCtx?.from === skiMap) ski3d.getSource("ski-draft")?.setData(ski3dDraftGeo());
 }
 // Redrawn as the lines' dangers come in, or they change, while 3D shows the Ski Line Map
 function ski3dSoon() {
@@ -3441,9 +3452,12 @@ async function showSki3d(on, opts = {}) {
     // with the layers as they were left in 3D; from Preview line, back just as it was before, the
     // line's panel (moved over the 3D view) put back on the 2D map
     const { from, layers, preview } = ski3dCtx;
+    // A new line's window open over 3D goes back onto the 2D map, still open
+    const sheetEl = holder?.querySelector(".ski-sheet");
+    if (sheetEl) from.getContainer().appendChild(sheetEl);
+    if (skiPanel && holder?.contains(skiPanel)) from.getContainer().appendChild(skiPanel); // a line's panel too
     if (preview) {
       from.setView(preview.center, preview.zoom, { animate: false });
-      if (skiPanel && holder?.contains(skiPanel)) from.getContainer().appendChild(skiPanel);
     } else {
       const c = ski3d.getCenter();
       from.setView([c.lat, c.lng], Math.round(ski3d.getZoom() + 1), { animate: false });
@@ -3496,6 +3510,7 @@ async function showSki3d(on, opts = {}) {
           encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
         ...Object.fromEntries(tiled.map(o => [o.id, raster(o.tiles, { minzoom: o.minzoom ?? 0, maxzoom: o.maxzoom ?? 17 })])),
         "ski-lines": { type: "geojson", data: ski3dCtx.lines() },
+        "ski-draft": { type: "geojson", data: { type: "FeatureCollection", features: [] } }, // a new line being made
       },
       layers: [
         { id: "sky", type: "background", paint: { "background-color": "#c9dcec" } },
@@ -3507,6 +3522,14 @@ async function showSki3d(on, opts = {}) {
           paint: { "line-color": ["get", "color"], "line-width": 2.5 } },
         // Wide and see-through, so a line is easy to click
         { id: "ski-hit", type: "line", source: "ski-lines", paint: { "line-color": "#000", "line-width": 16, "line-opacity": 0 } },
+        // A new line being made, as in 2D: pink line and main point, pink spots, rings to choose the main point from
+        { id: "draft-line", type: "line", source: "ski-draft", filter: ["==", ["get", "kind"], "line"], layout: { "line-join": "round", "line-cap": "round" },
+          paint: { "line-color": "#ff5c8a", "line-width": 3 } },
+        { id: "draft-choice", type: "circle", source: "ski-draft", filter: ["==", ["get", "kind"], "choice"],
+          paint: { "circle-radius": 11, "circle-color": "rgba(255,92,138,0.25)", "circle-stroke-color": "#ff5c8a", "circle-stroke-width": 3 } },
+        { id: "draft-points", type: "circle", source: "ski-draft", filter: ["!=", ["get", "kind"], "line"],
+          paint: { "circle-radius": ["match", ["get", "kind"], "start", 8, "spot", 6, 0], "circle-color": "#ff5c8a",
+            "circle-stroke-color": ["match", ["get", "kind"], "spot", "#ffffff", "#141517"], "circle-stroke-width": 2 } },
       ],
       terrain: { source: "dem", exaggeration: 1.2 },
     },
@@ -3544,13 +3567,27 @@ async function showSki3d(on, opts = {}) {
   // Preview line: the line's panel over the 3D view, the line centred in the part left of it, and a
   // click anywhere on the map going back
   if (opts.preview) {
-    if (skiPanel && skiPanelLine) {
+    if (opts.panelOver !== false && skiPanel && skiPanelLine) {
       div.appendChild(skiPanel);
       ski3d.setPadding({ top: 0, bottom: 0, left: 0, right: Math.min(skiPanel.offsetWidth + 20, div.clientWidth / 2) });
     }
     ski3d.on("click", () => showSki3d(false));
   } else if (ofSkiMap) {
-    ski3d.on("click", "ski-hit", e => ski3dPopup(e.features[0].properties.id, e.lngLat));
+    // Clicking in 3D works as in 2D: while a new line is picking points, the click is its point (or,
+    // choosing the main point, the corner nearest it); a click on a line opens it; with a new line's
+    // window open, a click elsewhere closes it; anywhere else starts a new line there
+    ski3d.on("click", e => {
+      const ll = L.latLng(e.lngLat.lat, e.lngLat.lng).wrap();
+      if (skiPointPicker) { if (!skiDraftChoose?.(e.point)) skiPointPicker(ll); return; }
+      // A line or a SNOTEL station opens its own window; an open window just closes (by itself)
+      const clickable = ["ski-hit", "snotel"].filter(id => ski3d.getLayer(id));
+      if (ski3d.queryRenderedFeatures(e.point, { layers: clickable }).length) return;
+      if (ski3d.getContainer().querySelector(".maplibregl-popup")) return;
+      if (skiSheetNow?.shown) { closeSkiSheet(); return; }
+      if (skiPanelLine) { closeSkiPanel(); return; } // a line's panel open: the click closes it, as in 2D
+      newSkiLine(ll);
+    });
+    ski3d.on("click", "ski-hit", e => { if (!skiPointPicker) ski3dOpenLine(e.features[0].properties.id); });
     ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
     ski3d.on("mouseleave", "ski-hit", () => { ski3d.getCanvas().style.cursor = ""; });
   }
@@ -3941,6 +3978,8 @@ let skiEditingId = null; // the saved line being changed, hidden on the map mean
 // for good, not when it is only put away (hide) while points are picked on the map.
 let skiSheetNow = null;
 const closeSkiSheet = () => skiSheetNow?.close();
+// Where a new line's window goes: over the 3D view while it shows the Ski Line Map, else on the 2D map
+const skiOverlayHost = () => (ski3d && ski3dCtx?.from === skiMap && !ski3dCtx.preview ? document.getElementById("ski-map-3d") : skiMap.getContainer());
 function skiSheet(content, onClose) {
   closeSkiSheet();
   const el = document.createElement("div");
@@ -3969,7 +4008,7 @@ function skiSheet(content, onClose) {
   const sheet = {
     shown: false,
     open() {
-      skiMap.getContainer().appendChild(el);
+      skiOverlayHost().appendChild(el);
       sheet.shown = skiPopupOpen = true;
       skiSheetNow = sheet;
       requestAnimationFrame(arrows);
@@ -3994,6 +4033,11 @@ function skiSheet(content, onClose) {
 // Moves the map so a spot sits in the middle of its top third (below the title over the map),
 // leaving the open map under it and the window along the bottom
 function skiSpotToTop(latlng) {
+  // In 3D, the spot eased to the upper part of the view
+  if (skiOverlayHost() !== skiMap.getContainer()) {
+    ski3d.easeTo({ center: [latlng.lng, latlng.lat], offset: [0, -ski3d.getContainer().clientHeight * 0.2], duration: 500 });
+    return;
+  }
   const size = skiMap.getSize(), top = document.body.classList.contains("skimap-full") ? skiMapTop() : 0;
   const y = Math.max(top + 24, (top + size.y / 3) / 2);
   skiMap.panBy(skiMap.latLngToContainerPoint(latlng).subtract(L.point(size.x / 2, y)));
@@ -4034,6 +4078,9 @@ function newSkiLine(latlng, existing = null) {
     </section>`;
   const popup = skiSheet(box, () => { // saved or closed for good
     skiPointPicker = skiStopPicking = null;
+    skiDraft = skiDraftChoose = null;
+    ski3dDraftDraw();
+    document.getElementById("ski-map-3d")?.classList.remove("ski-picking");
     skiMap.getContainer().classList.remove("ski-picking");
     pointLayer.remove();
     choiceLayer.remove();
@@ -4073,7 +4120,29 @@ function newSkiLine(latlng, existing = null) {
       (mode === "route" && route.length ? '<button type="button" class="fav-btn ski-pick-btn" data-pick="undo">Undo</button>' : "") +
       `<button type="button" class="fav-btn ski-pick-btn" data-pick="done">${mode === "move" ? "Cancel" : mode === "main" ? "Keep this one" : "Done"}</button>`;
     drawJustForecast();
+    ski3dDraftDraw(); // the line so far, in 3D too
   };
+  // For the 3D view: the line so far (its corners with the main point in its place, the extra
+  // spots, the main point, and while choosing the main point the corners to choose from), and
+  // choosing the main point by clicking near a corner (3D has no rings to click)
+  skiDraft = () => {
+    const corners = route.map(q => [q.lat, q.lon]), at = Math.min(mainAt, route.length);
+    return { line: [...corners.slice(0, at), [lat, lon], ...corners.slice(at)], spots: spots.map(p => [p.lat, p.lon]),
+      start: [lat, lon], choices: mode === "main" ? route.map(q => [q.lat, q.lon]) : [] };
+  };
+  skiDraftChoose = point => {
+    if (mode !== "main") return false;
+    const corners = [...route.slice(0, mainAt), null, ...route.slice(mainAt)];
+    let best = null, bestPx = 24;
+    corners.forEach((p, k) => {
+      if (!p) return;
+      const px = ski3d.project([p.lon, p.lat]), d = Math.hypot(px.x - point.x, px.y - point.y);
+      if (d < bestPx) { best = [p, k]; bestPx = d; }
+    });
+    if (best) chooseMain(...best);
+    return true;
+  };
+  ski3dDraftDraw(); // the start point shows in 3D at once
   // "Just forecast point", beside Save, only while nothing's been started: no name, no line drawn,
   // no avalanche spots or picked aspects or bands, and not picking on the map
   const justForecast = box.querySelector('[data-go="forecast"]');
@@ -4166,6 +4235,7 @@ function newSkiLine(latlng, existing = null) {
     skiPointPicker = next === "route" ? addRoute : next === "spots" ? addSpot : next === "move" ? moveStart : next === "main" ? () => {} : null;
     skiStopPicking = next ? () => { mode = null; picking(null); popup.close(); } : null; // leaving the page: stop without choosing
     skiMap.getContainer().classList.toggle("ski-picking", !!next); // crosshair over the map
+    document.getElementById("ski-map-3d")?.classList.toggle("ski-picking", !!next); // and over 3D
     if (next) box.closest(".ski-sheet-strip")?.scrollTo({ left: 0, behavior: "smooth" }); // the pink buttons, beside Save, in view
     drawNotes();
   };
@@ -6907,11 +6977,30 @@ const trackFeature = (coords, color) => ({ type: "Feature", properties: { color 
 function skiLine3d(l, button) {
   const line = loadSkiLines().find(x => x.id === l.id) ?? l;
   const { path, tracks } = lineTrackShapes(line);
+  const lines = () => { const fc = ski3dLines(); fc.features.push(...tracks.map(({ t, color }) => trackFeature(t.coords, color))); return fc; };
+  // Already in 3D (the panel opened there): fly to the line, facing it, on satellite pictures, with its tracks
+  if (ski3d && ski3dCtx?.from === skiMap) {
+    const cam = line3dCamera(line, path, tracks, skiMap);
+    ski3dBase("Satellite");
+    ski3dCtx.lines = lines;
+    ski3d.getSource("ski-lines")?.setData(lines());
+    ski3d.easeTo({ ...cam, padding: { top: 0, left: 0, bottom: 0, right: Math.min(skiPanel?.offsetWidth ?? 0, ski3d.getContainer().clientWidth / 2) + 20 }, duration: 1200 });
+    return;
+  }
+  // On a phone the panel would cover the view, so it stays on the 2D map and a small box shows
+  // instead: the line's name, vertical and aspect, Details (its page) and Open in 2D (back)
+  const phone = matchMedia("(max-width: 700px)").matches;
   const was = { center: skiMap.getCenter(), zoom: skiMap.getZoom() };
   showSki3d(true, {
-    button, base: "Satellite", camera: line3dCamera(line, path, tracks, skiMap), keepPanel: true,
-    lines: () => { const fc = ski3dLines(); fc.features.push(...tracks.map(({ t, color }) => trackFeature(t.coords, color))); return fc; },
-    preview: was,
+    button, base: "Satellite", camera: line3dCamera(line, path, tracks, skiMap), keepPanel: true, lines, preview: was,
+    panelOver: !phone,
+    info: phone ? div => {
+      const f = lineFacts(line);
+      div.innerHTML = `<b>${escHtml(line.name)}</b><span>${escHtml(f.vert)}</span><span>${escHtml(f.aspect)}</span>
+        <div class="line-big-tools"><a class="fav-btn" href="${skiLineHref(line)}">Details</a>
+        <button type="button" class="fav-btn" data-act="2d">Open in 2D</button></div>`;
+      div.querySelector('[data-act="2d"]').onclick = e => { e.stopPropagation(); showSki3d(false); };
+    } : null,
   });
 }
 // The line in 3D on satellite pictures, looking straight at the slope (the way opposite to where it faces), tilted

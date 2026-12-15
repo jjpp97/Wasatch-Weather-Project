@@ -275,6 +275,9 @@ body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-heigh
 .ski-3d-btn a, .ski-3d-back button { display: flex; align-items: center; justify-content: center; color: #333; font: 800 0.78rem/1 var(--body); letter-spacing: 0.02em; }
 #ski-map-3d { position: fixed; inset: 0; z-index: 0; width: 100%; height: 100vh; height: 100dvh; background: #c9dcec; }
 #ski-map-3d .maplibregl-ctrl-bottom-left { padding-bottom: 6px; }
+/* Making a new line in 3D: a crosshair while picking points, and the corner controls out of the window's way, as in 2D */
+#ski-map-3d.ski-picking .maplibregl-canvas { cursor: crosshair; }
+#ski-map-3d:has(.ski-sheet) .maplibregl-ctrl-bottom-left, #ski-map-3d:has(.ski-sheet) .maplibregl-ctrl-bottom-right { display: none; }
 #ski-map-3d .maplibregl-ctrl-group button { width: 34px; height: 34px; }
 /* The 3D moving buttons, two across: the compass, turn left / right, tilt up / down, zoom in / out */
 #ski-map-3d .ski-3d-move { display: grid; grid-template-columns: 34px 34px; }
