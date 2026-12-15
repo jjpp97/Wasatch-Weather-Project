@@ -33,6 +33,8 @@
              forecast (Ski lines section in app.js) -->
         <button type="button" class="tab" data-view="skimap" aria-pressed="false">Ski Line Map</button>
         <button type="button" class="tab" data-view="skilines" aria-pressed="false">Ski Lines</button>
+        <!-- Spots saved from the Ski Line Map's "Just forecast point", on the list page (forecastPointsList in app.js) -->
+        <button type="button" class="tab" id="forecast-points-open">Forecast Points</button>
         <div class="menu-sep" role="separator"></div>
         <!-- The saved-spot lists (Favorites, "+ New list") and Storm Results are off the menu for now; their
              pages still work from an old link (#favorites, #storms). The hidden button below is how app.js opens a list. -->
@@ -45,8 +47,9 @@
             aria-label="Other resorts" title="Other resorts"><span class="caret" aria-hidden="true">▾</span></button>
         </div>
         <div id="resort-list" class="sub-list" hidden></div>
-        <!-- Satellite map: click a spot for its snow forecast (showMap in app.js) -->
-        <button type="button" class="tab" data-view="map" aria-pressed="false">Map</button>
+        <!-- The Map (click a spot for its snow forecast, showMap in app.js) is off the menu: the Ski Line Map's
+             "Just forecast point" does that now. The hidden button keeps an old #map link working. -->
+        <button type="button" class="tab" data-view="map" aria-pressed="false" hidden>Map</button>
         <div class="menu-sep" role="separator"></div>
         <!-- Alta's mountain cams and UDOT's canyon road cameras (CAMERA_GROUPS in app.js) -->
         <button type="button" class="tab" data-view="cameras" aria-pressed="false">Weather Cameras</button>
@@ -318,12 +321,13 @@
 
    <!-- Ski Lines (from the Locations menu): each saved line's forecast and avalanche forecast (renderSkiLines in app.js) -->
    <div id="view-skilines" hidden>
-    <div id="ski-lines"></div>
     <!-- Syncing between devices through a private GitHub repo (drawSyncState in app.js fills it) -->
     <details class="card ski-sync">
-      <summary><b>Sync between devices</b> <span class="muted small" id="ski-sync-state"></span></summary>
+      <summary><b>Sync between devices</b> <span class="muted small" id="ski-sync-state"></span>
+        <button type="button" class="fav-btn ski-sync-now" id="ski-sync-now" hidden>⟳ Sync now</button></summary>
       <div id="ski-sync-body"></div>
     </details>
+    <div id="ski-lines"></div>
     <!-- A backup file carries the lines, links, tracks and photos anywhere, synced or not -->
     <div class="ski-backup">
       <button type="button" class="fav-btn" id="ski-backup">⬇ Back up lines</button>

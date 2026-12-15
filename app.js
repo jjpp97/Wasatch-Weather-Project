@@ -320,12 +320,12 @@ function showArea() {
   // A tab for every resort in AREAS beside the refresh button, the one being shown highlighted.
   // They scroll sideways when there is not room for them all.
   const nav = document.getElementById("loc-name");
-  // A spot from the Map gets just one tab, in place of the resorts': its position and height,
-  // linking back to the Map
+  // A spot (a forecast point from the Ski Line Map, or a saved line) gets just one tab, in place of
+  // the resorts': its position and height, linking back to the Ski Line Map
   nav.innerHTML = LINE
     ? `<a class="area-tab active" href="?#skimap" aria-current="page" title="Back to the Ski Line Map">${escHtml(LINE.name)} · ${locations[0].elevation_ft.toLocaleString()} ft</a>`
     : POINT
-    ? `<a class="area-tab active" href="?#map" aria-current="page" title="Back to the map">📍 ` +
+    ? `<a class="area-tab active" href="?#skimap" aria-current="page" title="Back to the Ski Line Map">📍 ` +
       `${POINT.lat.toFixed(4)}, ${POINT.lon.toFixed(4)} · ${locations[0].elevation_ft.toLocaleString()} ft</a>`
     : Object.entries(AREAS).map(([key, a]) =>
       `<a class="area-tab${key === AREA_KEY ? " active" : ""}" href="?area=${key}"${key === AREA_KEY ? ' aria-current="page"' : ""}>${a.name}</a>`).join("");
@@ -1489,6 +1489,27 @@ const SLOPE_RULE = JSON.stringify({ rasterFunction: "Colormap", rasterFunctionAr
     InputRanges: [0, 27, ...SLOPE_BANDS.flatMap(b => [b.from, b.to])],
     OutputValues: [0, ...SLOPE_BANDS.map((b, i) => i + 1)],
     Raster: { rasterFunction: "Slope Degrees" } } } } });
+// The aspect shading's colours, FATMAP's: which way each slope faces, in eight 45° sectors from north.
+// Flat ground (aspect −1) is left see-through; north spans 337.5–360° and 0–22.5°, so it is remapped twice
+const ASPECT_BANDS = [
+  { dir: "N", rgb: "0,90,255" }, { dir: "NE", rgb: "130,195,255" }, { dir: "E", rgb: "255,255,255" },
+  { dir: "SE", rgb: "255,200,130" }, { dir: "S", rgb: "255,140,0" }, { dir: "SW", rgb: "140,80,30" },
+  { dir: "W", rgb: "0,0,0" }, { dir: "NW", rgb: "0,30,130" },
+];
+const ASPECT_RULE = JSON.stringify({ rasterFunction: "Colormap", rasterFunctionArguments: {
+  Colormap: ASPECT_BANDS.map((b, i) => [i + 1, ...b.rgb.split(",").map(Number)]),
+  Raster: { rasterFunction: "Remap", rasterFunctionArguments: {
+    InputRanges: [-2, 0, ...ASPECT_BANDS.flatMap((b, i) => i ? [i * 45 - 22.5, i * 45 + 22.5] : [0, 22.5]), 337.5, 361],
+    OutputValues: [0, ...ASPECT_BANDS.map((b, i) => i + 1), 1],
+    Raster: { rasterFunction: "Aspect Degrees" } } } } });
+// The slope and aspect colours' key (the 2D map's bottom left corner, and the 3D view's bottom right);
+// `far`: zoomed out past where the shading shows
+function slopeKeyHtml(slopeOn, aspectOn, far) {
+  const swatch = (rgb, label) => `<span><i style="background:rgb(${rgb})"></i>${label}</span>`;
+  return (slopeOn ? `<b>Slope</b>${SLOPE_BANDS.map(b => swatch(b.rgb, b.label)).join("")}` : "") +
+    (aspectOn ? `<b>Aspect</b><div class="aspect-key">${ASPECT_BANDS.map(b => swatch(b.rgb, b.dir)).join("")}</div>` : "") +
+    (far ? '<em class="slope-zoom">Zoom in to see it</em>' : "");
+}
 // `between`, if given, adds a control of the caller's between the layer switcher and + / −
 function topoMap(elId, viewKey, between = null) {
   let view = { lat: 40.595, lon: -111.62, zoom: 12 }; // the Cottonwoods
@@ -1526,51 +1547,516 @@ function topoMap(elId, viewKey, between = null) {
   // ski lines' slope comes from (its "Slope Degrees", about 10 m detail), coloured on the server.
   // Slope is worked out at the size of the picture asked for, so each square is asked for at twice
   // its size, and the layer only shows from zoom 12 in, where that is 19 m or finer.
-  const slope = new (L.TileLayer.extend({
+  const shading = (rule, credit) => new (L.TileLayer.extend({
     getTileUrl(c) {
       const size = 40075016.68557849 / 2 ** c.z, edge = 20037508.342789244;
       const xmin = -edge + c.x * size, ymax = edge - c.y * size;
       return `${USGS_ELEVATION.replace(/identify$/, "exportImage")}?` + new URLSearchParams({
         bbox: [xmin, ymax - size, xmin + size, ymax].join(","), bboxSR: 3857, imageSR: 3857,
-        size: "512,512", format: "png32", noData: 0, f: "image", renderingRule: SLOPE_RULE,
+        size: "512,512", format: "png32", noData: 0, f: "image", renderingRule: rule,
       });
     },
-  }))("", { minZoom: 12, maxZoom: 17, opacity: 0.45, attribution: "Slope: USGS 3DEP" });
-  const overlays = { "Contour lines": contours, "Slope angle": slope };
+  }))("", { minZoom: 12, maxZoom: 17, opacity: 0.45, attribution: `${credit}: USGS 3DEP` });
+  const slope = shading(SLOPE_RULE, "Slope");
+  // Aspect shading, the same way: which way each slope faces, in FATMAP's colours (ASPECT_BANDS)
+  const aspect = shading(ASPECT_RULE, "Aspect");
+  // A recent Sentinel-2 or Landsat picture, ~30 m detail (satLayer below), listed first so the
+  // switcher stacks it under the contours and shading
+  const sat = satLayer(map);
+  // Each avalanche zone in today's danger colour, for the view from far out (avyDangerLayer)
+  const avy = avyDangerLayer(map);
+  // Where the sun reaches at a time, with the terrain's own shadows, and the hours of sun in a day (sunLayer)
+  const sun = sunLayer(map, "sun"), sunHours = sunLayer(map, "hours");
+  const overlays = { "Recent satellite": sat, "Contour lines": contours, "Slope angle": slope, "Slope aspect": aspect,
+    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy };
+  if (view.avy) avy.addTo(map);
+  if (view.sun) sun.addTo(map);
+  if (view.sunHours) sunHours.addTo(map);
+  if (view.sat) sat.addTo(map);
   if (view.contours !== false) contours.addTo(map);
   if (view.slope) slope.addTo(map);
+  if (view.aspect) aspect.addTo(map);
   // The bottom left corner, from the bottom up: the layer switcher, + and − (added after it, so
   // Leaflet stacks them above), and the slope key above those while it shows
   L.control.layers(bases, overlays, { position: "bottomleft" }).addTo(map);
   between?.(map);
   L.control.zoom({ position: "bottomleft" }).addTo(map);
-  // The slope colours' key, above the layer switcher while the shading is on
+  // The slope and aspect colours' key, above the layer switcher while either shading is on
   const key = L.control({ position: "bottomleft" });
   key.onAdd = () => {
     const div = L.DomUtil.create("div", "slope-key");
-    div.innerHTML = `<b>Slope</b>${SLOPE_BANDS.map(b => `<span><i style="background:rgb(${b.rgb})"></i>${b.label}</span>`).join("")}
-      ${map.getZoom() < 12 ? '<em class="slope-zoom">Zoom in to see it</em>' : ""}`;
+    div.innerHTML = slopeKeyHtml(map.hasLayer(slope), map.hasLayer(aspect), map.getZoom() < 12);
     return div;
   };
-  const showKey = () => { key.remove(); if (map.hasLayer(slope)) key.addTo(map); };
-  map.on("zoomend", () => { if (map.hasLayer(slope)) showKey(); });
+  // The avalanche danger layer's key, small, in the bottom right corner (above the Ski Line Map's legend)
+  const avyKey = L.control({ position: "bottomright" });
+  avyKey.onAdd = () => {
+    const div = L.DomUtil.create("div", "avy-key");
+    div.innerHTML = avyKeyHtml();
+    div.title = AVY_KEY_TITLE;
+    return div;
+  };
+  const shaded = () => map.hasLayer(slope) || map.hasLayer(aspect);
+  const showKey = () => {
+    key.remove();
+    if (shaded()) key.addTo(map);
+    avyKey.remove();
+    if (map.hasLayer(avy)) avyKey.addTo(map);
+  };
+  map.on("zoomend", () => { if (shaded()) showKey(); });
   let base = bases[view.base] ? view.base : "Topo";
   const save = () => {
     const c = map.getCenter();
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
-        contours: map.hasLayer(contours), slope: map.hasLayer(slope) }));
+        contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours) }));
     } catch { /* not saved */ }
   };
   map.on("moveend", save);
   map.on("baselayerchange", e => { base = e.name; save(); });
   map.on("overlayadd overlayremove", () => { save(); showKey(); });
   showKey();
+  // The same base map and layers for the 3D view (showSki3d), as MapLibre tile addresses: the
+  // drawn-on-request ones take MapLibre's {bbox-epsg-3857} for the square's corners
+  const exportTiles = (url, params) => `${url}?bbox={bbox-epsg-3857}&${new URLSearchParams({ bboxSR: 3857, imageSR: 3857, f: "image", ...params })}`;
+  const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
+  // Every layer, in the 2D order (bottom to top), whether it's on, and how 3D draws it: raster tiles,
+  // or "sun" / "hours" / "avy", which the 3D view draws itself. Recent satellite only once a pass is picked.
+  const byId = { sat, contours, slope, aspect, sun, hours: sunHours, avy };
+  map.layers3d = () => ({
+    base,
+    bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l._url])),
+    overlays: [
+      { id: "sat", name: "Recent satellite", tiles: sat.template3d(), maxzoom: 12, opacity: 1 },
+      { id: "contours", name: "Contour lines", opacity: 0.3, minzoom: 10,
+        tiles: exportTiles("https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export", { size: "256,256", format: "png32", transparent: true }) },
+      ...[[SLOPE_RULE, "slope", "Slope angle"], [ASPECT_RULE, "aspect", "Slope aspect"]].map(([rule, id, name]) => ({
+        id, name, opacity: 0.45, minzoom: 12, tiles: exportTiles(elevation, { size: "512,512", format: "png32", noData: 0, renderingRule: rule }) })),
+      { id: "sun", name: "Sun and shade", kind: "sun", opacity: 0.6 },
+      { id: "hours", name: "Sun hours", kind: "hours", opacity: 0.62 },
+      { id: "avy", name: "Avalanche danger", kind: "avy" },
+    ].map(o => ({ ...o, on: map.hasLayer(byId[o.id]) })).filter(o => o.kind || o.tiles),
+  });
+  // Back from 3D: its base map and layers, as they were left there, and the sun layers drawn for
+  // the day and time picked there
+  map.apply3d = (baseName, on) => {
+    if (baseName !== base && bases[baseName]) { map.removeLayer(bases[base]); bases[baseName].addTo(map); base = baseName; }
+    Object.entries(on).forEach(([id, yes]) => { const l = byId[id]; if (l && yes !== map.hasLayer(l)) (yes ? l.addTo(map) : map.removeLayer(l)); });
+    sun.refresh();
+    sunHours.refresh();
+    save();
+    showKey();
+  };
   return map;
 }
 
+// Recent satellite pictures for topoMap: NASA's Harmonized Landsat Sentinel-2 (HLS) true colour, from
+// its GIBS tile service (30 m, so enlarged past zoom 12). Each date only has the strips a satellite
+// passed over, so NASA's catalog (CMR) is asked which passes cover the middle of the map, with each
+// pass's cloud cover, and the newest clear one is shown. A box above the layer switcher steps
+// through the others. Neither needs an account.
+const HLS = {
+  HLSS30: { layer: "HLS_S30_Nadir_BRDF_Adjusted_Reflectance", name: "Sentinel-2" },
+  HLSL30: { layer: "HLS_L30_Nadir_BRDF_Adjusted_Reflectance", name: "Landsat" },
+};
+const HLS_CLEAR = 30; // % cloud or less counts as clear
+const NO_TILE = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+// The passes over a point in the last 90 days, newest first: [{ date: "2026-12-10", prod, cloud }].
+// A pass can be several catalog pieces; the least cloudy one counts.
+async function satPasses(lat, lon) {
+  const since = new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10);
+  const lists = await Promise.all(Object.keys(HLS).map(async prod => {
+    const res = await fetch("https://cmr.earthdata.nasa.gov/search/granules.json?" + new URLSearchParams({
+      short_name: prod, point: `${lon.toFixed(4)},${lat.toFixed(4)}`, temporal: `${since}T00:00:00Z,`,
+      sort_key: "-start_date", page_size: 100,
+    }));
+    if (!res.ok) throw new Error(`CMR ${res.status}`);
+    return (await res.json()).feed.entry.map(e => ({ date: e.time_start.slice(0, 10), prod, cloud: Number(e.cloud_cover) }));
+  }));
+  const best = new Map();
+  for (const p of lists.flat()) {
+    const k = `${p.date} ${p.prod}`, had = best.get(k);
+    if (!had || p.cloud < had.cloud) best.set(k, p);
+  }
+  return [...best.values()].sort((a, b) => b.date.localeCompare(a.date) || a.prod.localeCompare(b.prod));
+}
+function satLayer(map) {
+  let passes = [], pick = null, asked = null, asking = false, seq = 0;
+  const layer = new (L.TileLayer.extend({
+    getTileUrl(c) {
+      return pick ? `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/${HLS[pick.prod].layer}/default/${pick.date}/GoogleMapsCompatible_Level12/${c.z}/${c.y}/${c.x}.png` : NO_TILE;
+    },
+  }))("", { maxNativeZoom: 12, maxZoom: 17,
+    attribution: 'Satellite: <a href="https://www.earthdata.nasa.gov/data/projects/hls" target="_blank" rel="noopener">NASA HLS</a> (Landsat, Copernicus Sentinel-2)' });
+  const label = p => `${new Date(p.date + "T12:00").toLocaleDateString([], { month: "short", day: "numeric" })} · ${HLS[p.prod].name} · ${Math.round(p.cloud)}% cloud`;
+  // The box: the pass shown, ‹ older and newer ›, and every pass to pick from
+  const box = L.control({ position: "bottomleft" });
+  let div = null;
+  box.onAdd = () => {
+    div = L.DomUtil.create("div", "slope-key sat-box");
+    L.DomEvent.disableClickPropagation(div);
+    L.DomEvent.disableScrollPropagation(div);
+    draw();
+    return div;
+  };
+  const show = p => { pick = p; layer.redraw(); draw(); };
+  function draw() {
+    if (!div) return;
+    if (!passes.length) {
+      div.innerHTML = `<b>Satellite</b><em class="slope-zoom">${asking ? "Finding recent passes…" : asked ? "No passes found here" : ""}</em>`;
+      return;
+    }
+    const i = passes.indexOf(pick);
+    div.innerHTML = `<b>Satellite</b>
+      <div class="sat-row">
+        <button type="button" class="sat-step" data-step="1" aria-label="Older pass" ${i >= passes.length - 1 ? "disabled" : ""}>‹</button>
+        <select aria-label="Satellite pass">${passes.map((p, j) =>
+          `<option value="${j}" ${j === i ? "selected" : ""}>${label(p)}${p.cloud <= HLS_CLEAR ? "" : " ☁"}</option>`).join("")}</select>
+        <button type="button" class="sat-step" data-step="-1" aria-label="Newer pass" ${i <= 0 ? "disabled" : ""}>›</button>
+      </div>
+      <em class="slope-zoom">Clouds hide the ground, and look like snow</em>`;
+    div.querySelector("select").onchange = e => { e.stopPropagation(); show(passes[Number(e.target.value)]); };
+    div.querySelectorAll(".sat-step").forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      const next = passes[passes.indexOf(pick) + Number(b.dataset.step)];
+      if (next) show(next);
+    });
+  }
+  // Asks again when the map has moved far enough to be over other satellite tiles (about 30 km),
+  // keeping the pass shown if it covers the new place too
+  async function ask() {
+    const c = map.getCenter();
+    if (asked && map.distance(asked, c) < 30000) return;
+    asked = c;
+    const n = ++seq;
+    asking = true;
+    draw();
+    let found = [];
+    try { found = await satPasses(c.lat, c.lng); } catch { asked = null; }
+    if (n !== seq) return;
+    asking = false;
+    passes = found;
+    const same = pick && passes.find(p => p.date === pick.date && p.prod === pick.prod);
+    show(same || passes.find(p => p.cloud <= HLS_CLEAR) || passes[0] || null);
+  }
+  // The pass shown, as a tile address for the 3D view
+  layer.template3d = () => pick && `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/${HLS[pick.prod].layer}/default/${pick.date}/GoogleMapsCompatible_Level12/{z}/{y}/{x}.png`;
+  layer.on("add", () => { box.addTo(map); ask(); map.on("moveend", ask); });
+  layer.on("remove", () => { box.remove(); div = null; map.off("moveend", ask); });
+  return layer;
+}
+
+// ---------- Sun and shade, and sun hours (topoMap layers) ----------
+// Where the sun reaches, with the shadows the terrain itself casts: a spot is in sun when it faces
+// the sun and nothing between it and the sun stands higher than the line to the sun. Worked out
+// in this browser from AWS's free elevation tiles (Mapzen's "terrarium" set, the 3D view's), at
+// most zoom 12 (about 30 m here), with the tiles all around each square so shadows from ridges up
+// to a tile away (7 km and more) are seen. Clear sky only, and bare ground: no clouds, no trees.
+// "Sun and shade" shows one moment (a date and a time slider); "Sun hours" the hours of direct sun
+// over a whole day (a date, stepped day by day), worked out every 15 minutes. The work runs in a
+// few background threads (sunWorker), so the page stays smooth.
+const TERRARIUM = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+const SUN_DEM_Z = 12;
+const demTiles = new Map(); // "z/x/y" -> promise of 256×256 heights (m), or null
+function demTile(z, x, y) {
+  const n = 2 ** z;
+  if (y < 0 || y >= n) return Promise.resolve(null);
+  const k = `${z}/${((x % n) + n) % n}/${y}`;
+  if (!demTiles.has(k)) {
+    if (demTiles.size > 300) demTiles.delete(demTiles.keys().next().value); // the oldest
+    demTiles.set(k, fetch(`${TERRARIUM}/${k}.png`).then(r => (r.ok ? r.blob() : null)).then(b => b && createImageBitmap(b)).then(img => {
+      if (!img) return null;
+      const c = document.createElement("canvas");
+      c.width = c.height = 256;
+      const g = c.getContext("2d", { willReadFrequently: true });
+      g.drawImage(img, 0, 0);
+      const px = g.getImageData(0, 0, 256, 256).data, h = new Float32Array(65536);
+      for (let i = 0; i < 65536; i++) h[i] = px[i * 4] * 256 + px[i * 4 + 1] + px[i * 4 + 2] / 256 - 32768;
+      return h;
+    }).catch(() => { demTiles.delete(k); return null; }));
+  }
+  return demTiles.get(k);
+}
+// The 3×3 tiles around one, as one 768×768 grid
+async function demMosaic(z, cx, cy) {
+  const tiles = await Promise.all([-1, 0, 1].flatMap(dy => [-1, 0, 1].map(dx => demTile(z, cx + dx, cy + dy))));
+  const W = 768, out = new Float32Array(W * W);
+  tiles.forEach((t, i) => {
+    if (!t) return;
+    const ox = (i % 3) * 256, oy = Math.floor(i / 3) * 256;
+    for (let r = 0; r < 256; r++) out.set(t.subarray(r * 256, r * 256 + 256), (oy + r) * W + ox);
+  });
+  return out;
+}
+// Where the sun is: azimuth (degrees clockwise from north) and height above the horizon (degrees),
+// at a time (ms) and place (the usual low-precision solar formulas, good to a fraction of a degree)
+function sunAt(ms, lat, lon) {
+  const rad = Math.PI / 180, d = ms / 864e5 - 0.5 + 2440588 - 2451545;
+  const M = rad * (357.5291 + 0.98560028 * d);
+  const L = M + rad * (1.9148 * Math.sin(M) + 0.02 * Math.sin(2 * M) + 0.0003 * Math.sin(3 * M)) + rad * 102.9372 + Math.PI;
+  const e = rad * 23.4397, dec = Math.asin(Math.sin(e) * Math.sin(L)), ra = Math.atan2(Math.sin(L) * Math.cos(e), Math.cos(L));
+  const H = rad * (280.16 + 360.9856235 * d) + rad * lon - ra, phi = rad * lat;
+  const alt = Math.asin(Math.sin(phi) * Math.sin(dec) + Math.cos(phi) * Math.cos(dec) * Math.cos(H));
+  const az = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(dec) * Math.cos(phi)) + Math.PI;
+  return { az: az / rad, alt: alt / rad };
+}
+// The sun every `step` minutes of a day (from local midnight `day`) while it's up, each worth `step` minutes
+function daySuns(day, lat, lon, step = 15) {
+  const out = [];
+  for (let m = step / 2; m < 1440; m += step) {
+    const s = sunAt(day.getTime() + m * 60000, lat, lon);
+    if (s.alt > 0.3) out.push({ ...s, m, w: step / 60 });
+  }
+  return out;
+}
+// The background thread: for each spot of a square, whether the sun reaches it (one sun, "sun":
+// how squarely it faces the sun, 0–1, or −1 for shade) or for how many hours ("hours")
+function sunWorker() {
+  self.onmessage = ({ data: j }) => {
+    const { dem, W, N, ox, oy, scale, mpp, suns, mode, id } = j;
+    let top = -1e9;
+    for (let k = 0; k < dem.length; k++) if (dem[k] > top) top = dem[k];
+    const at = (x, y) => {
+      x = Math.max(0, Math.min(W - 1.001, x)); y = Math.max(0, Math.min(W - 1.001, y));
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * W + x0;
+      return (dem[i] * (1 - fx) + dem[i + 1] * fx) * (1 - fy) + (dem[i + W] * (1 - fx) + dem[i + W + 1] * fx) * fy;
+    };
+    const rays = suns.map(s => {
+      const az = s.az * Math.PI / 180, alt = s.alt * Math.PI / 180;
+      return { dx: Math.sin(az), dy: -Math.cos(az), rise: Math.tan(alt) * mpp, w: s.w ?? 1,
+        e: Math.sin(az) * Math.cos(alt), n: Math.cos(az) * Math.cos(alt), u: Math.sin(alt) };
+    });
+    const vals = new Float32Array(N * N);
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        const x = ox + (c + 0.5) * scale, y = oy + (r + 0.5) * scale, h0 = at(x, y);
+        // The ground's tilt, from the heights a grid step either side
+        const ge = (at(x + 1, y) - at(x - 1, y)) / (2 * mpp), gs = (at(x, y + 1) - at(x, y - 1)) / (2 * mpp);
+        const len = Math.sqrt(ge * ge + gs * gs + 1);
+        let sum = 0, one = -1;
+        for (const ray of rays) {
+          const facing = (-ge * ray.e + gs * ray.n + ray.u) / len;
+          if (facing <= 0) continue; // facing away
+          // Toward the sun, a step at a time (longer steps further out), until the line to the sun
+          // is higher than anything in the grid, or it leaves the grid
+          let lit = true;
+          for (let d = 1; ; d += d < 16 ? 1 : d * 0.06) {
+            const above = h0 + d * ray.rise;
+            if (above > top) break;
+            const px = x + ray.dx * d, py = y + ray.dy * d;
+            if (px < 0 || py < 0 || px > W - 1 || py > W - 1) break;
+            if (at(px, py) > above + 1) { lit = false; break; }
+          }
+          if (lit) { sum += ray.w; one = facing; }
+        }
+        vals[r * N + c] = mode === "sun" ? one : sum;
+      }
+    }
+    self.postMessage({ id, vals }, [vals.buffer]);
+  };
+}
+let sunWorkers = null, sunJobId = 0;
+function sunJob(msg) {
+  sunWorkers ??= Array.from({ length: Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)) }, () => {
+    const w = new Worker(URL.createObjectURL(new Blob([`(${sunWorker})()`], { type: "text/javascript" })));
+    w.pending = new Map();
+    w.onmessage = e => { w.pending.get(e.data.id)?.(e.data.vals); w.pending.delete(e.data.id); };
+    return w;
+  });
+  const id = ++sunJobId, w = sunWorkers.reduce((a, b) => (a.pending.size <= b.pending.size ? a : b));
+  return new Promise(ok => { w.pending.set(id, ok); w.postMessage({ ...msg, id }, [msg.dem.buffer]); });
+}
+// The sun hours' colours, from none to the most the day allows
+const SUN_RAMP = [[0, [27, 42, 107]], [0.25, [106, 61, 154]], [0.5, [217, 95, 95]], [0.75, [243, 156, 50]], [1, [255, 225, 77]]];
+const sunRamp = t => {
+  t = Math.max(0, Math.min(1, t));
+  const i = SUN_RAMP.findIndex(([k]) => k >= t), [k1, c1] = SUN_RAMP[Math.max(1, i)], [k0, c0] = SUN_RAMP[Math.max(1, i) - 1];
+  const f = (t - k0) / (k1 - k0 || 1);
+  return c0.map((v, j) => Math.round(v + (c1[j] - v) * f));
+};
+const localDay = (d = new Date()) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+const dayInput = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const clockText = m => new Date(2000, 0, 1, 0, m).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+// One of the two layers, mode "sun" or "hours", with its box above the layer switcher
+// What the two sun layers show, shared by the 2D map and the 3D view: each one's day, and the
+// time of day (minutes from midnight) for Sun and shade, starting now (to the nearest 15 minutes;
+// kept within the day's sunlight by sunBox)
+const nowMinute = () => Math.round((Date.now() - localDay().getTime()) / 60000 / 15) * 15;
+const sunState = { sun: { day: localDay(), minute: nowMinute() }, hours: { day: localDay() } };
+const SUN_N = { sun: 192, hours: 128 }; // spots across each square (sun hours is 40-odd suns a spot, so coarser)
+const sunKept = new Map(); // sun hours already worked out, "date|z/x/y" -> values
+const sunTileCentre = c => {
+  const n = 2 ** c.z;
+  return { lat: Math.atan(Math.sinh(Math.PI * (1 - (2 * (c.y + 0.5)) / n))) * 180 / Math.PI, lon: ((c.x + 0.5) / n) * 360 - 180 };
+};
+// The longest the sun can be up that day at a place, in whole hours: the top of the sun hours' colours
+const sunDayHours = (day, lat, lon) => Math.max(1, Math.ceil(daySuns(day, lat, lon).length / 4));
+// One square's values (see sunWorker) for a mode, day and time, or null if `wanted()` turned
+// false before the work began (the time or date changed meanwhile)
+async function sunTileValues(mode, day, minute, c, wanted = () => true) {
+  const N = SUN_N[mode], k = mode === "hours" ? `${dayInput(day)}|${c.z}/${c.x}/${c.y}` : null;
+  if (k && sunKept.has(k)) return sunKept.get(k);
+  const { lat, lon } = sunTileCentre(c);
+  const suns = mode === "sun" ? [sunAt(day.getTime() + minute * 60000, lat, lon)].filter(s => s.alt > 0) : daySuns(day, lat, lon);
+  let vals;
+  if (!suns.length) vals = new Float32Array(N * N).fill(mode === "sun" ? -1 : 0); // night
+  else {
+    const dz = Math.min(c.z, SUN_DEM_Z), f = 2 ** (c.z - dz), cx = Math.floor(c.x / f), cy = Math.floor(c.y / f);
+    const dem = await demMosaic(dz, cx, cy);
+    if (!wanted()) return null;
+    vals = await sunJob({ dem, W: 768, N, mode, suns, ox: (c.x * 256) / f - (cx - 1) * 256, oy: (c.y * 256) / f - (cy - 1) * 256,
+      scale: 256 / N / f, mpp: (40075016.686 * Math.cos(lat * Math.PI / 180)) / (256 * 2 ** dz) });
+  }
+  if (k) { sunKept.set(k, vals); if (sunKept.size > 400) sunKept.delete(sunKept.keys().next().value); }
+  return vals;
+}
+// A square's values as colours on a canvas: Sun and shade yellow (brighter facing the sun more) or
+// dark blue; sun hours along SUN_RAMP up to `most` hours
+function sunPaint(canvas, mode, vals, most) {
+  const N = SUN_N[mode], g = canvas.getContext("2d"), img = g.createImageData(N, N), px = img.data;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (mode === "sun") {
+      if (v < 0) px.set([20, 30, 90, 190], i * 4);
+      else px.set([255, 200, 40, Math.round(255 * (0.2 + 0.45 * v))], i * 4);
+    } else px.set([...sunRamp(v / most), 255], i * 4);
+  }
+  g.putImageData(img, 0, 0);
+}
+// A sun layer's box, in `div`, for the place `centre` ({ lat, lng }): ‹ day ›, and the time slider
+// (Sun and shade) or the colour scale (Sun hours). `changed("day" | "time")` follows each change;
+// the caller fills .sun-here and .sun-busy.
+function sunBox(div, mode, centre, changed) {
+  const st = sunState[mode], suns = daySuns(st.day, centre.lat, centre.lng);
+  // The slider runs from the first to the last quarter hour with the sun up; a time outside that
+  // (opening the layer at night) moves to the nearest end of the day's sunlight
+  const first = suns.length ? Math.ceil(suns[0].m / 15) * 15 : 0, last = suns.length ? Math.floor(suns.at(-1).m / 15) * 15 : 0;
+  let note = "";
+  if (mode === "sun" && suns.length) {
+    if (st.minute < first || st.minute > last) note = st.day.getTime() === localDay().getTime() && st.minute === nowMinute() ? " (the sun's down now)" : "";
+    st.minute = Math.max(first, Math.min(last, st.minute));
+  }
+  const sunText = () => {
+    const s = sunAt(st.day.getTime() + st.minute * 60000, centre.lat, centre.lng);
+    return `${clockText(st.minute)} · ${s.alt > 0 ? `sun ${Math.round(s.alt)}° up, from the ${COMPASS8[Math.round(s.az / 45) % 8]}` : "sun down"}`;
+  };
+  const most = sunDayHours(st.day, centre.lat, centre.lng);
+  div.innerHTML = `<b>${mode === "sun" ? "Sun and shade" : "Sun hours"}</b>
+    <div class="sat-row">
+      <button type="button" class="sat-step" data-day="-1" aria-label="Day before">‹</button>
+      <input type="date" class="sun-day" value="${dayInput(st.day)}" aria-label="Day">
+      <button type="button" class="sat-step" data-day="1" aria-label="Day after">›</button>
+    </div>
+    ${mode === "sun" ? (suns.length ? `<input type="range" class="sun-time" min="${first}" max="${last}" step="15" value="${st.minute}" aria-label="Time of day">
+      <div class="sun-now">${sunText()}${note}</div>` : '<div class="sun-now">No sun this day</div>')
+      : `<div class="sun-ramp" style="background:linear-gradient(90deg,${SUN_RAMP.map(([k, rgb]) => `rgb(${rgb}) ${k * 100}%`).join(",")})"></div>
+      <div class="sun-ramp-labels"><span>0 h</span><span>${most / 2} h</span><span>${most} h</span></div>`}
+    <em class="slope-zoom sun-here"></em><em class="slope-zoom sun-busy"></em>`;
+  div.querySelectorAll("[data-day]").forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    st.day = new Date(st.day.getFullYear(), st.day.getMonth(), st.day.getDate() + Number(b.dataset.day));
+    changed("day");
+  });
+  div.querySelector(".sun-day").onchange = e => {
+    const [y, m, d] = e.target.value.split("-").map(Number);
+    if (y) { st.day = new Date(y, m - 1, d); changed("day"); }
+  };
+  const slider = div.querySelector(".sun-time");
+  if (slider) slider.oninput = () => {
+    st.minute = Number(slider.value);
+    div.querySelector(".sun-now").textContent = sunText();
+    changed("time");
+  };
+}
+
+function sunLayer(map, mode) {
+  const N = SUN_N[mode], st = sunState[mode];
+  let gen = 0, busy = 0;
+  const values = new Map(); // "z/x/y" -> the square's values, for "here"
+  const key = c => `${c.z}/${c.x}/${c.y}`;
+  async function render(canvas, c) {
+    const g = gen;
+    busy++; drawBusy();
+    const vals = await sunTileValues(mode, st.day, st.minute, c, () => g === gen);
+    busy--; drawBusy();
+    if (g !== gen || !vals) return; // the time or date changed meanwhile
+    values.set(key(c), vals);
+    sunPaint(canvas, mode, vals, dayHours());
+    drawHere();
+  }
+  const layer = new (L.GridLayer.extend({
+    createTile(c, done) {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = N;
+      render(canvas, c).finally(() => done(null, canvas));
+      return canvas;
+    },
+  }))({ minZoom: 9, maxZoom: 17, opacity: mode === "sun" ? 0.6 : 0.62, attribution: "Terrain: Mapzen, AWS Open Data" });
+  layer.on("tileunload", e => values.delete(key(e.coords)));
+  // Everything showing worked out again, in place, for a new time or date; the box first (it keeps
+  // the time within the day's sunlight), except while the time slider is being dragged
+  const renderAll = () => {
+    gen++;
+    Object.values(layer._tiles || {}).forEach(t => render(t.el, t.coords));
+  };
+  const again = () => { drawBox(); renderAll(); };
+  let soon = null;
+  const renderSoon = () => { clearTimeout(soon); soon = setTimeout(renderAll, 120); };
+
+  // The most hours of sun the day allows at the middle of the map (the top of the colours)
+  const dayHours = () => { const c = map.getCenter(); return sunDayHours(st.day, c.lat, c.lng); };
+  // The value under the pointer, or at the middle of the map
+  let pointer = null;
+  function valueAt(ll) {
+    const z = map.getZoom(), p = map.project(ll, z), tx = Math.floor(p.x / 256), ty = Math.floor(p.y / 256);
+    const vals = values.get(`${z}/${tx}/${ty}`);
+    if (!vals) return null;
+    const c = Math.min(N - 1, Math.floor(((p.x - tx * 256) / 256) * N)), r = Math.min(N - 1, Math.floor(((p.y - ty * 256) / 256) * N));
+    return vals[r * N + c];
+  }
+  function drawHere() {
+    const el = div?.querySelector(".sun-here");
+    if (!el) return;
+    const v = map.getZoom() >= 9 ? valueAt(pointer ?? map.getCenter()) : null;
+    const where = pointer ? "Here" : "Map centre";
+    el.textContent = v == null ? (map.getZoom() < 9 ? "Zoom in to see it" : "") : mode === "sun"
+      ? `${where}: ${v < 0 ? "shade" : "sun"}` : `${where}: ${v.toFixed(v < 10 ? 1 : 0)} h of sun`;
+  }
+  const drawBusy = () => { const el = div?.querySelector(".sun-busy"); if (el) el.textContent = busy ? "Working it out…" : ""; };
+
+  const box = L.control({ position: "bottomleft" });
+  let div = null;
+  box.onAdd = () => {
+    div = L.DomUtil.create("div", "slope-key sat-box sun-box");
+    L.DomEvent.disableClickPropagation(div);
+    L.DomEvent.disableScrollPropagation(div);
+    drawBox();
+    return div;
+  };
+  function drawBox() {
+    if (!div) return;
+    sunBox(div, mode, map.getCenter(), kind => (kind === "time" ? renderSoon() : again()));
+    drawHere();
+    drawBusy();
+  }
+  // Drawn again for a day or time picked elsewhere (the 3D view)
+  layer.refresh = () => { if (map.hasLayer(layer)) again(); };
+  const moved = () => { drawHere(); };
+  const hover = e => { pointer = e.latlng; drawHere(); };
+  const out = () => { pointer = null; drawHere(); };
+  // The box decides the starting time (now, within the day's sunlight), then the squares are drawn for it
+  layer.on("add", () => { box.addTo(map); renderAll(); map.on("moveend zoomend", moved); map.on("mousemove", hover); map.on("mouseout", out); });
+  layer.on("remove", () => { gen++; box.remove(); div = null; map.off("moveend zoomend", moved); map.off("mousemove", hover); map.off("mouseout", out); });
+  return layer;
+}
+
 // The small window for one spot: its position and height, then its Snow Summary
-async function openSpotForecast(latlng) {
+// On the Map tab's map, or another (`onMap`: the Ski Line Map's "Just forecast point"), kept clear
+// of `topGap` pixels at the top (the Ski Line Map's logo)
+async function openSpotForecast(latlng, onMap = map, topGap = 16) {
+  const map = onMap;
   const id = `mapspot-${++mapPopupSeq}`;
   const lat = Number(latlng.lat.toFixed(4)), lon = Number(latlng.lng.toFixed(4));
   const width = Math.min(560, map.getSize().x - 70);
@@ -1583,7 +2069,7 @@ async function openSpotForecast(latlng) {
     </div>
     <p class="muted small map-spot-note">Loading the snow forecast for this spot…</p>
     <div class="map-spot-save"></div>`;
-  const popup = L.popup({ minWidth: width, maxWidth: width, autoPanPadding: [16, 16], className: "map-popup" })
+  const popup = L.popup({ minWidth: width, maxWidth: width, autoPanPadding: [16, 16], autoPanPaddingTopLeft: [16, topGap], className: "map-popup" })
     .setLatLng(latlng).setContent(box);
   popup.chartId = id;
   popup.openOn(map);
@@ -1613,7 +2099,9 @@ async function openSpotForecast(latlng) {
     box.addEventListener("click", () => {
       if (!scrolled) location.href = `?lat=${lat}&lon=${lon}&ft=${Math.round(ft)}`;
     });
-    // No "Save to a list" while the saved-spot lists are off the menu (spotSaveButton puts it back)
+    // No "Save to a list" while the saved-spot lists are off the menu (spotSaveButton puts it back);
+    // from the Ski Line Map, saving to Forecast Points
+    if (map === skiMap) forecastPointSave(box.querySelector(".map-spot-save"), lat, lon, ft);
     box.classList.add("ready");
   } catch (err) {
     console.warn("Spot forecast unavailable", err);
@@ -1905,6 +2393,13 @@ function drawSyncState(doing = "") {
   const ago = syncedAt ? `synced ${new Date(syncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "not synced yet";
   state.textContent = !c ? "Off: lines are in this browser only" : doing || (syncProblem ? "Not syncing, see below" : `On · ${ago}`);
   state.classList.toggle("sync-bad", !!(c && syncProblem && !doing));
+  // The header's own Sync now, usable without opening the card
+  const now = document.getElementById("ski-sync-now");
+  if (now) {
+    now.hidden = !c;
+    now.disabled = !!doing;
+    now.onclick = e => { e.preventDefault(); skiSync(); };
+  }
   if (c) {
     if (body.dataset.mode === "on") { body.querySelector(".sync-problem").textContent = syncProblem; return; }
     body.dataset.mode = "on";
@@ -2017,15 +2512,25 @@ window.addEventListener("resize", () => {
 
 function showSkiMap(on) {
   skiMapFull(on);
-  if (!on) { skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel(); return; }
+  if (!on) { showSki3d(false); skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel(); skiStopLocating?.(); return; }
   window.scrollTo(0, 0);
   if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); return; }
   skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY, map => skiDotsControl().addTo(map));
+  skiLocateControl().addTo(skiMap); // added last, so it sits above + and −
+  ski3dButton().addTo(skiMap); // and 3D above that
   drawSkiLegend();
   skiMap.on("zoomend", fitSkiLabels);
+  // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
+  skiMap.on("moveend", drawZoneMarkers);
+  skiMap.on("zoomend", () => skiZoneMarks.forEach(z => z.marker.setIcon(skiZoneIcon(z))));
   skiMarkers = L.layerGroup().addTo(skiMap);
   skiMap.on("popupopen", () => { skiPopupOpen = true; });
-  skiMap.on("popupclose", () => { skiPopupOpen = false; });
+  skiMap.on("popupclose", e => {
+    skiPopupOpen = false;
+    // A "Just forecast point" window's chart goes with it, as on the Map tab
+    const id = `chart-${e.popup.chartId}`;
+    if (e.popup.chartId && charts[id]) { charts[id].destroy(); delete charts[id]; }
+  });
   skiMap.on("click", e => {
     if (skiPointPicker) { skiPointPicker(e.latlng.wrap()); return; }
     if (skiPopupOpen) { closeSkiSheet(); skiMap.closePopup(); return; }
@@ -2071,7 +2576,7 @@ function closeSkiPanel() {
 // A circle for a spot on the map, filled with the danger color, with a red slash where a
 // persistent slab covers it; grey until the forecast has loaded
 // The line markers' size on the Ski Line Map, a little smaller as the map zooms out
-const skiPinSize = () => { const z = skiMap?.getZoom() ?? 14; return z >= 13 ? 16 : z >= 11 ? 13 : z >= 8 ? 10 : 8; };
+const skiPinSize = () => { const z = skiMap?.getZoom() ?? 14; return z >= 13 ? 16 : z >= 11 ? 15 : z >= 8 ? 13 : 11; };
 const skiPinIcon = (size, level = null, pwl = false, color = null) => L.divIcon({
   className: "",
   html: `<div class="ski-pin${pwl ? " pwl" : ""}" style="width:${size}px;height:${size}px;background:${color ?? (level == null ? "#a3a5aa" : avyFill(level))}" aria-hidden="true"></div>`,
@@ -2080,14 +2585,199 @@ const skiPinIcon = (size, level = null, pwl = false, color = null) => L.divIcon(
 
 // What the line markers (and drawn lines) are coloured by, picked in the box above the map's layer
 // switcher and kept in this browser: "avy", the line's avalanche danger with the red slash for a
-// persistent weak layer, or "skied", blue for lines marked skied and pink for the rest
+// persistent weak layer; "skied", blue for lines marked skied and pink for the rest; or "weekend",
+// the coming weekend's weather at the line (a symbol for each day, Saturday then Sunday) above its
+// avalanche danger dot, the dot still on the line and the drawn line in its danger colour; or
+// "nextsun", the next day (any day, from today on) that's sunny or partly cloudy at the line, its
+// day and symbol over the danger dot (today's danger: avalanche forecasts only go a day ahead)
 const SKI_DOTS_KEY = "wasatch-ski-dots-v1", SKIED_HEX = "#3b82f6", UNSKIED_HEX = "#ff5c9a";
-let skiDotMode = (() => { try { return localStorage.getItem(SKI_DOTS_KEY) === "skied" ? "skied" : "avy"; } catch { return "avy"; } })();
+const SKI_WX_MODES = ["weekend", "nextsun"];
+const ZONE_MODES = ["zone", "zoneweekend"]; // markers for the avalanche zones themselves (drawZoneMarkers)
+let skiDotMode = (() => { try { const m = localStorage.getItem(SKI_DOTS_KEY); return ["skied", ...ZONE_MODES, ...SKI_WX_MODES].includes(m) ? m : "avy"; } catch { return "avy"; } })();
 const skiedHex = m => (m.skiSkied ? SKIED_HEX : UNSKIED_HEX);
+// The days a weather mode shows for a line, from its forecast's days (lineDays): the weekend, or
+// every sunny or partly cloudy day in the next 7 (today and the 6 after), or failing those the
+// first one later in the forecast
+const SUNNY = ["Sunny", "Partly cloudy"];
+function skiWxPick(days, mode = skiDotMode) {
+  if (mode === "nextsun" || mode === "zone") {
+    const good = days.filter(x => SUNNY.includes(x.words)), week = good.filter(x => days.indexOf(x) < 7);
+    return week.length ? week : good.slice(0, 1);
+  }
+  return days.filter(d => d.weekend);
+}
+// The weather over the danger dot; anchored at the dot's middle, as the plain dot is
+function skiWxIcon(m, size) {
+  const dot = skiPinIcon(size, m.skiLevel ?? null, m.skiPwl).options.html;
+  const picked = m.skiDays ? skiWxPick(m.skiDays) : null, sun = skiDotMode === "nextsun";
+  const w = Math.max(size, sun ? 8 + (picked?.length ? picked.reduce((a, d) => a + 22 + 6 * d.abbr.length, 0) : 20) : 34), h = size + 19;
+  const syms = picked == null ? '<span class="ski-wx-wait">…</span>' : skiWxStrip(picked, sun);
+  return L.divIcon({ className: "", html: `<div class="ski-wx" style="width:${w}px"><span class="ski-wx-days">${syms}</span>${dot}</div>`,
+    iconSize: [w, h], iconAnchor: [w / 2, h - size / 2] });
+}
 // A line marker's icon, its drawn line's colour, and its condition for grouping, in the mode picked
-const skiMarkIcon = (m, size) => (skiDotMode === "skied" ? skiPinIcon(size, null, false, skiedHex(m)) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
+const skiMarkIcon = (m, size) => (skiDotMode === "skied" ? skiPinIcon(size, null, false, skiedHex(m))
+  : SKI_WX_MODES.includes(skiDotMode) ? skiWxIcon(m, size) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
 const skiMarkHex = m => (skiDotMode === "skied" ? skiedHex(m) : avyHex(m.skiLevel));
+// (In the weather modes the dots group by danger alone: the weather is shared out separately, see skiWxShare)
 const skiCondOf = m => (skiDotMode === "skied" ? `skied|${!!m.skiSkied}` : m.skiCond ?? "");
+// The weather shown for several lines at once: in Next sunny days, the days sunny or partly cloudy
+// at half of them or more (failing any, the first line's); for the weekend, each day's most common symbol
+function skiWxCombined(members) {
+  const lists = members.map(m => (m.skiDays ? skiWxPick(m.skiDays) : [])).filter(l => l.length);
+  if (!lists.length) return [];
+  const byKey = new Map();
+  lists.flat().forEach(d => { const e = byKey.get(d.key) ?? { d, n: 0, syms: new Map() }; e.n++; e.syms.set(d.sym, (e.syms.get(d.sym) ?? 0) + 1); byKey.set(d.key, e); });
+  const entries = [...byKey.values()].sort((a, b) => a.d.key.localeCompare(b.d.key));
+  if (skiDotMode === "nextsun") {
+    const most = entries.filter(e => e.n * 2 >= members.length).map(e => e.d);
+    return most.length ? most : lists[0];
+  }
+  return entries.map(e => ({ ...e.d, sym: [...e.syms].sort((a, b) => b[1] - a[1])[0][0] }));
+}
+// Zone sunny days: each avalanche zone's next sunny days (as Next sunny days picks them), for a spot
+// well inside the zone (zoneInside) at its own height, over the zone's danger dot (today's overall
+// danger, with the red slash for a persistent weak layer); Zone weekend: the same, with the
+// weekend's weather (as Weekend weather shows it) instead. The lines show as plain danger dots.
+// Only zones near the map's view are drawn and their forecasts asked for (a few at a time, kept).
+let skiZoneLayer = null;
+const skiZoneMarks = new Map(); // zone id -> { zone, marker, days, pwl }
+const skiZoneDays = new Map();  // zone id -> promise of its days (lineDays)
+function zoneSpotDays(zone) {
+  if (!skiZoneDays.has(zone.id)) {
+    skiZoneDays.set(zone.id, new Promise(done => {
+      skiWxQueue.push(async () => {
+        try {
+          const [lat, lon] = zoneInside(zone);
+          const ft = await pointElevationFt(lat, lon);
+          const d = await spotForecast({ lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)), ft });
+          done(lineDays(d.rows, d.series));
+        } catch { done([]); }
+      });
+      skiWxNext();
+    }));
+  }
+  return skiZoneDays.get(zone.id);
+}
+function skiZoneIcon(z) {
+  const size = skiPinSize(), lvl = z.zone.properties.danger_level;
+  const dot = skiPinIcon(size, lvl >= 1 ? lvl : null, !!z.pwl).options.html;
+  // Zone sunny days: each day a column, its two-letter name over its symbol; Zone weekend: the symbols in a row
+  const sun = skiDotMode === "zone", picked = z.days ? skiWxPick(z.days, skiDotMode) : null;
+  const w = Math.max(size, sun ? 8 + 21 * Math.max(1, picked?.length ?? 1) : 34), h = size + (sun && picked?.length ? 27 : 19);
+  const strip = picked == null ? '<span class="ski-wx-wait">…</span>' : !sun || !picked.length ? skiWxStrip(picked, false)
+    : picked.map(d => `<span class="ski-wx-col" title="${escHtml(`${d.long}: ${d.words}`)}"><b>${d.short}</b>${d.sym}</span>`).join("");
+  return L.divIcon({ className: "", iconSize: [w, h], iconAnchor: [w / 2, h - size / 2],
+    html: `<div class="ski-wx ski-zone-mark" style="width:${w}px"><span class="ski-wx-days">${strip}</span>${dot}</div>` });
+}
+async function drawZoneMarkers() {
+  if (!skiMap) return;
+  skiZoneLayer ??= L.layerGroup().addTo(skiMap);
+  if (!ZONE_MODES.includes(skiDotMode)) { skiZoneLayer.clearLayers(); skiZoneMarks.clear(); return; }
+  skiZoneMarks.forEach(z => z.marker.setIcon(skiZoneIcon(z))); // from one zone mode to the other
+  let zones;
+  try { zones = (await avyAllZones()).features.filter(z => z.geometry); } catch { return; }
+  if (!ZONE_MODES.includes(skiDotMode)) return;
+  const view = skiMap.getBounds().pad(0.3), mid = skiMap.getCenter();
+  zones.map(zone => ({ zone, at: L.latLng(...zoneInside(zone)) })).filter(({ zone, at }) => view.contains(at) && !skiZoneMarks.has(zone.id))
+    .sort((a, b) => mid.distanceTo(a.at) - mid.distanceTo(b.at))
+    .forEach(({ zone, at }) => {
+      const z = { zone, days: null, pwl: false };
+      z.marker = L.marker(at, { icon: skiZoneIcon(z), keyboard: false, bubblingMouseEvents: false, zIndexOffset: 500 })
+        .bindTooltip(`${escHtml(zone.properties.name)} · ${escHtml(zone.properties.center)}`, { direction: "top", offset: [0, -24] })
+        .addTo(skiZoneLayer);
+      skiZoneMarks.set(zone.id, z);
+      const redraw = () => { if (skiZoneMarks.get(zone.id) === z) z.marker.setIcon(skiZoneIcon(z)); };
+      zoneSpotDays(zone).then(days => { z.days = days; redraw(); });
+      if (zone.properties.danger_level >= 1) zonePwl(zone).then(pwl => { z.pwl = !!pwl; redraw(); });
+    });
+}
+// The weather strips' HTML for a set of days, as on a marker
+const skiWxStrip = (picked, sun) => (!picked.length ? '<span class="ski-wx-wait">–</span>'
+  : picked.map(d => `<span title="${escHtml(`${d.long}: ${d.words}`)}">${sun ? `<b class="ski-wx-day">${d.abbr}</b>` : ""}${d.sym || "–"}</span>`).join(""));
+// Zoomed out in a weather mode: lines in the same avalanche zone whose weather strips run into each
+// other share one strip, a little above the highest of their dots, and their own strips hide. Their
+// dots stay, each on its own line (grouped by danger as in Avalanche risk). Laid out with the markers.
+let skiWxLabels = null;
+function skiWxShare(pins) {
+  skiWxLabels ??= L.layerGroup().addTo(skiMap);
+  skiWxLabels.clearLayers();
+  pins.forEach(m => m.getElement()?.classList.remove("ski-wx-off"));
+  if (!SKI_WX_MODES.includes(skiDotMode)) return;
+  const rects = pins.map(m => m.getElement()?.querySelector(".ski-wx-days")?.getBoundingClientRect());
+  const hit = (a, b) => a && b && a.left < b.right + 2 && b.left < a.right + 2 && a.top < b.bottom + 2 && b.top < a.bottom + 2;
+  // Groups of lines joined by strips that touch, zone by zone
+  const parent = pins.map((_, i) => i), find = i => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  pins.forEach((m, i) => pins.forEach((n, j) => { if (j > i && m.skiZone === n.skiZone && hit(rects[i], rects[j])) parent[find(i)] = find(j); }));
+  const groups = new Map();
+  pins.forEach((m, i) => { const r = find(i); groups.set(r, [...(groups.get(r) || []), m]); });
+  const sun = skiDotMode === "nextsun", size = skiPinSize();
+  for (const members of groups.values()) {
+    if (members.length < 2) continue;
+    members.forEach(m => m.getElement()?.classList.add("ski-wx-off"));
+    const pts = members.map(m => skiMap.latLngToLayerPoint(m.skiHome));
+    const x = pts.reduce((a, p) => a + p.x, 0) / pts.length, top = Math.min(...pts.map(p => p.y));
+    const html = `<div class="ski-wx-group"><span class="ski-wx-days">${skiWxStrip(skiWxCombined(members), sun)}</span></div>`;
+    L.marker(skiMap.layerPointToLatLng(L.point(x, top - size / 2 - 6)), {
+      icon: L.divIcon({ className: "ski-wx-group-icon", html, iconSize: null, iconAnchor: [0, 0] }), interactive: false, keyboard: false, zIndexOffset: 1000,
+    }).addTo(skiWxLabels);
+  }
+}
+
+// Each forecast day's weather at a line, from its forecast (spotForecast): the daily forecast's
+// symbol (dayWeather) from the day's snow and rain and its cloud in the daylight hours (8 am to
+// 4 pm), the models' averages. `weekend` marks the coming Saturday and Sunday (only Sunday on a
+// Sunday). Kept per line for the visit; a few lines are asked for at a time.
+const skiWx = new Map(); // line id -> promise of [{ key, day, long, sym, words, weekend }]
+let skiWxActive = 0;
+const skiWxQueue = [];
+function lineDays(rows, series) {
+  const today = new Date(rows[0].time.slice(0, 10) + "T12:00"), dow = today.getDay();
+  const sat = new Date(today);
+  sat.setDate(today.getDate() + (dow === 0 ? -1 : 6 - dow));
+  const sun = new Date(sat);
+  sun.setDate(sat.getDate() + 1);
+  const weekend = new Set((dow === 0 ? [sun] : [sat, sun]).map(dayInput));
+  const avg = averageSnow(rows, series), drawn = series.filter(s => !s.snowOnly);
+  const cloud = drawn.length > 1 ? averageAcross(drawn, "cloud") : rows.map(r => r.cloud);
+  const days = new Map();
+  rows.forEach((r, i) => {
+    const k = r.time.slice(0, 10);
+    if (!days.has(k)) days.set(k, { snow: 0, rain: 0, cloudSum: 0, n: 0 });
+    const d = days.get(k);
+    d.snow += avg.snow[i] || 0;
+    d.rain += r.rain || 0;
+    const hour = Number(r.time.slice(11, 13));
+    if (hour >= 8 && hour <= 16 && cloud[i] != null) { d.cloudSum += cloud[i]; d.n++; }
+  });
+  const todayKey = dayInput(today);
+  return [...days].filter(([, d]) => d.n).map(([k, d]) => {
+    const date = new Date(k + "T12:00"), [sym, words] = dayWeather(d.snow, d.rain, d.cloudSum / d.n);
+    return { key: k, day: k === todayKey ? "Today" : date.toLocaleDateString([], { weekday: "short" }),
+      abbr: k === todayKey ? "Today" : ["Sun", "Mon", "Tues", "Wed", "Thurs", "Fri", "Sat"][date.getDay()],
+      short: k === todayKey ? "Tdy" : ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"][date.getDay()], // Zone sunny days
+      long: k === todayKey ? "Today" : date.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" }), sym, words, weekend: weekend.has(k) };
+  });
+}
+function skiLineDays(l) {
+  if (!skiWx.has(l.id)) {
+    skiWx.set(l.id, new Promise(done => {
+      const known = skiData.get(l.id); // already downloaded for Ski Lines
+      if (known && !known.failed && known.rows) { done(lineDays(known.rows, known.series)); return; }
+      skiWxQueue.push(async () => {
+        try { const d = await spotForecast(l); done(lineDays(d.rows, d.series)); } catch { done([]); }
+      });
+      skiWxNext();
+    }));
+  }
+  return skiWx.get(l.id);
+}
+function skiWxNext() {
+  while (skiWxActive < 3 && skiWxQueue.length) {
+    skiWxActive++;
+    skiWxQueue.shift()().finally(() => { skiWxActive--; skiWxNext(); });
+  }
+}
 function setSkiDotMode(mode) {
   skiDotMode = mode;
   try { localStorage.setItem(SKI_DOTS_KEY, mode); } catch { /* this visit only */ }
@@ -2096,7 +2786,7 @@ function setSkiDotMode(mode) {
 }
 // The box (added between the layer switcher and + / −): the mode in use on two short lines;
 // clicked, it lists both, and picking one switches to it and folds the list away
-const SKI_DOT_MODES = { avy: "Avalanche<br>risk", skied: "Skied /<br>not skied" };
+const SKI_DOT_MODES = { avy: "Avalanche<br>risk", skied: "Skied /<br>not skied", weekend: "Line<br>weekend", nextsun: "Line<br>sunny days", zone: "Zone<br>sunny days", zoneweekend: "Zone<br>weekend" };
 function skiDotsControl() {
   const box = L.control({ position: "bottomleft" });
   box.onAdd = () => {
@@ -2118,6 +2808,525 @@ function skiDotsControl() {
   };
   return box;
 }
+// The "where am I" button, above + and −: the first press follows the phone's GPS, a blue dot with a
+// ring as wide as its accuracy, and moves the map there. Pressed again it brings the dot back into
+// view if the map has been moved away, or stops. Leaving the map stops it too, to save battery.
+let skiStopLocating = null;
+const LOCATE_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5" fill="currentColor" stroke="none"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg>`;
+function skiLocateControl() {
+  const ctl = L.control({ position: "bottomleft" });
+  ctl.onAdd = map => {
+    const div = L.DomUtil.create("div", "leaflet-bar ski-locate");
+    div.innerHTML = `<a href="#" role="button" title="Show where I am" aria-label="Show where I am" aria-pressed="false">${LOCATE_ICON}</a>`;
+    const btn = div.firstChild;
+    let watch = null, here = null, dot = null, ring = null;
+    const state = s => { btn.className = s; btn.setAttribute("aria-pressed", String(s !== "")); };
+    skiStopLocating = () => {
+      if (watch != null) navigator.geolocation.clearWatch(watch);
+      watch = null; here = null;
+      dot?.remove(); ring?.remove(); dot = ring = null;
+      state("");
+    };
+    const found = pos => {
+      const first = !here;
+      here = L.latLng(pos.coords.latitude, pos.coords.longitude);
+      const acc = pos.coords.accuracy || 0;
+      if (!dot) {
+        ring = L.circle(here, { radius: acc, color: "#1a73e8", weight: 1, fillColor: "#1a73e8", fillOpacity: 0.12, interactive: false }).addTo(map);
+        dot = L.circleMarker(here, { radius: 7, color: "#fff", weight: 2, fillColor: "#1a73e8", fillOpacity: 1, interactive: false }).addTo(map);
+      } else { ring.setLatLng(here).setRadius(acc); dot.setLatLng(here); }
+      state("on");
+      if (first) map.setView(here, Math.max(map.getZoom(), 14));
+    };
+    const failed = err => {
+      if (here && err.code !== 1) return; // a slow update once it's found; the dot stays where it last was
+      skiStopLocating();
+      alert(err.code === 1 ? "Location is blocked for this site. Allow it in your browser's or phone's settings, then try again."
+        : "Couldn't get your location. Check that location (GPS) is on, and try again.");
+    };
+    btn.addEventListener("click", e => {
+      e.preventDefault();
+      e.stopPropagation(); // not a map click
+      if (!navigator.geolocation) { alert("This browser can't share its location."); return; }
+      if (watch == null) {
+        state("finding");
+        watch = navigator.geolocation.watchPosition(found, failed, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+      } else if (here && !map.getBounds().pad(-0.1).contains(here)) map.setView(here, Math.max(map.getZoom(), 14));
+      else skiStopLocating();
+    });
+    L.DomEvent.disableClickPropagation(div);
+    return div;
+  };
+  return ctl;
+}
+// The Ski Line Map in 3D: the 3D button (above the "where am I" one) lays a MapLibre map over the
+// Leaflet one, at the same place, tilted, with the ground raised from AWS's free terrain tiles (the
+// Mapzen "terrarium" set). It shows the same base map and layers as the 2D map, the lines draped
+// on the ground and their markers and names, in the same colours. Drag to move, right-drag or two
+// fingers to tilt and turn. Clicking a line or marker shows its name, with Details and "Open in 2D"
+// (the 2D map there, with the line's panel open). Drawing and changing lines stay in 2D.
+// MapLibre is only downloaded the first time 3D is opened.
+const MAPLIBRE = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl";
+let ski3d = null, ski3dMarkers = [], ski3dTimer = null, maplibreLoading = null;
+const loadMapLibre = () => maplibreLoading ??= new Promise((ok, fail) => {
+  const css = Object.assign(document.createElement("link"), { rel: "stylesheet", href: `${MAPLIBRE}.css` });
+  const js = Object.assign(document.createElement("script"), { src: `${MAPLIBRE}.js`, onload: ok,
+    onerror: () => { maplibreLoading = null; js.remove(); fail(new Error("MapLibre didn't load")); } });
+  document.head.append(css, js);
+});
+const CUBE_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>`;
+function ski3dButton() {
+  const ctl = L.control({ position: "bottomleft" });
+  ctl.onAdd = () => {
+    const div = L.DomUtil.create("div", "leaflet-bar ski-3d-btn");
+    div.innerHTML = `<a href="#" role="button" title="See the map in 3D" aria-label="See the map in 3D"><b>3D</b></a>`;
+    div.firstChild.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); showSki3d(true); });
+    L.DomEvent.disableClickPropagation(div);
+    return div;
+  };
+  return ctl;
+}
+// The lines as GeoJSON, coloured as on the 2D map
+function ski3dLines() {
+  return { type: "FeatureCollection", features: [...skiMains.values()].filter(({ line }) => line.route?.length).map(({ line, main }) => ({
+    type: "Feature", properties: { id: line.id, color: skiMarkHex(main) },
+    geometry: { type: "LineString", coordinates: skiPath(line).map(([lat, lon]) => [lon, lat]) },
+  })) };
+}
+// A small window for a line in 3D: its name, height and aspect, Details, and Open in 2D
+function ski3dPopup(id, lngLat) {
+  const { line } = skiMains.get(id) || {};
+  if (!line || !ski3d) return;
+  const box = document.createElement("div");
+  box.className = "ski3d-pop";
+  box.innerHTML = `<b>${escHtml(line.name)}</b><div class="muted small">${escHtml(skiTerrainText(line))}</div>
+    <div class="ski3d-pop-tools"><a class="fav-btn" href="${skiLineHref(line)}">Details</a>
+    <button type="button" class="fav-btn">Open in 2D</button></div>`;
+  box.querySelector("button").onclick = () => {
+    showSki3d(false);
+    skiMap.setView([line.lat, line.lon], Math.max(skiMap.getZoom(), 14), { animate: false });
+    skiOpeners.get(id)?.();
+  };
+  new maplibregl.Popup({ offset: 12, maxWidth: "260px" }).setLngLat(lngLat).setDOMContent(box).addTo(ski3d);
+}
+function ski3dDraw() {
+  if (!ski3d) return;
+  ski3d.getSource("ski-lines")?.setData(ski3dLines()); // made with the lines, so only changes need this
+  ski3dMarkers.forEach(m => m.remove());
+  ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line)).map(({ line, main }) => {
+    const el = document.createElement("div");
+    el.className = "ski3d-pin";
+    const icon = skiMarkIcon(main, 16).options;
+    el.innerHTML = `${icon.html}<span class="ski3d-label">${escHtml(line.name)}</span>`;
+    el.addEventListener("click", e => { e.stopPropagation(); ski3dPopup(line.id, [line.lon, line.lat]); });
+    // Anchored at the dot's middle (below the weekend symbols, in that mode), the name hanging off to its right
+    return new maplibregl.Marker({ element: el, anchor: "left", offset: [-icon.iconAnchor[0], icon.iconSize[1] / 2 - icon.iconAnchor[1]] })
+      .setLngLat([line.lon, line.lat]).addTo(ski3d);
+  });
+}
+// Moving around in 3D the way Google Earth does. MapLibre already matches it for most of this:
+// drag to move, scroll or pinch to zoom, double-click to zoom in, right- or Ctrl-drag to tilt and
+// turn, two fingers twisted to turn or slid up and down to tilt, and the arrow keys (with Shift,
+// tilting and turning). Google Earth's Shift-drag to tilt and turn is added here. The buttons, above
+// 2D: a compass that points north (clicked, it turns north back up), turn left and right, tilt up
+// and down, and zoom in and out. Held down, turning and tilting keep going.
+let ski3dUnhook = null;
+const ROTATE_ICON = flip => `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"${flip ? ' style="transform:scaleX(-1)"' : ""}><path d="M4 12a8 8 0 1 0 2.5-5.8"/><path d="M4 3v4h4"/></svg>`;
+const TILT_ICON = up => `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">${up
+  ? '<path d="M7 15h10l3 6H4z"/><path d="M12 11V3M9 6l3-3 3 3"/>' : '<path d="M5 16h14v5H5z"/><path d="M12 3v9M9 9l3 3 3-3"/>'}</svg>`;
+function ski3dMoveControl() {
+  let map = null, el = null, held = null;
+  // A tap turns 15° or tilts 10°; held, it turns about 45° and tilts about 30° a second
+  const moves = {
+    left: (m, k) => ({ bearing: m.getBearing() - 15 * k }),
+    right: (m, k) => ({ bearing: m.getBearing() + 15 * k }),
+    up: (m, k) => ({ pitch: Math.min(m.getMaxPitch(), m.getPitch() + 10 * k) }),
+    down: (m, k) => ({ pitch: Math.max(0, m.getPitch() - 10 * k) }),
+  };
+  const step = (name, ms = 250) => map.easeTo({ ...moves[name](map, ms < 250 ? 0.3 : 1), duration: ms, easing: t => t });
+  const stop = () => { clearTimeout(held?.wait); clearInterval(held?.every); held = null; };
+  return {
+    onAdd(m) {
+      map = m;
+      el = document.createElement("div");
+      el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-3d-move";
+      el.innerHTML = `<button type="button" class="ski-3d-compass" title="North up (shows which way is north)" aria-label="Turn north back up">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 2l4 10h-8z" fill="#e0342c"/><path d="M12 22l-4-10h8z" fill="#888"/></svg></button>
+        <button type="button" data-move="left" title="Turn left (hold to keep turning)" aria-label="Turn left">${ROTATE_ICON(false)}</button>
+        <button type="button" data-move="right" title="Turn right (hold to keep turning)" aria-label="Turn right">${ROTATE_ICON(true)}</button>
+        <button type="button" data-move="up" title="Tilt up, toward the horizon (hold to keep tilting)" aria-label="Tilt up">${TILT_ICON(true)}</button>
+        <button type="button" data-move="down" title="Tilt down, toward straight down (hold to keep tilting)" aria-label="Tilt down">${TILT_ICON(false)}</button>
+        <button type="button" data-zoom="1" title="Zoom in" aria-label="Zoom in"><b>+</b></button>
+        <button type="button" data-zoom="-1" title="Zoom out" aria-label="Zoom out"><b>−</b></button>`;
+      const compass = el.querySelector(".ski-3d-compass");
+      compass.onclick = () => map.easeTo({ bearing: 0, duration: 500 });
+      const turn = () => { compass.firstElementChild.style.transform = `rotate(${-map.getBearing()}deg)`; };
+      map.on("rotate", turn);
+      turn();
+      el.querySelectorAll("[data-zoom]").forEach(b => b.onclick = () => (b.dataset.zoom > 0 ? map.zoomIn() : map.zoomOut()));
+      el.querySelectorAll("[data-move]").forEach(b => {
+        const name = b.dataset.move;
+        // One step on pressing; held, steady steps after a moment, until let go
+        b.addEventListener("pointerdown", e => {
+          if (e.button !== 0) return;
+          stop();
+          step(name);
+          const h = held = {};
+          h.wait = setTimeout(() => { if (held === h) h.every = setInterval(() => step(name, 100), 100); }, 400);
+        });
+        ["pointerup", "pointerleave", "pointercancel"].forEach(t => b.addEventListener(t, stop));
+        b.addEventListener("click", e => { if (e.detail === 0) step(name); }); // the keyboard's Enter or Space
+        b.addEventListener("contextmenu", e => e.preventDefault()); // a long press on a phone
+      });
+      return el;
+    },
+    onRemove() { stop(); el.remove(); },
+  };
+}
+// Shift-drag tilts (up and down) and turns (left and right). Caught before MapLibre sees the press,
+// so it doesn't move the map as well.
+function ski3dShiftDrag(holder) {
+  let from = null;
+  const down = e => {
+    if (!e.shiftKey || e.button !== 0 || !ski3d || !e.target.closest?.(".maplibregl-canvas-container")) return;
+    if (!holder.contains(e.target)) return;
+    e.stopPropagation();
+    e.preventDefault();
+    from = { x: e.clientX, y: e.clientY, bearing: ski3d.getBearing(), pitch: ski3d.getPitch() };
+  };
+  const move = e => {
+    if (!from) return;
+    e.preventDefault();
+    ski3d.jumpTo({ bearing: from.bearing + (e.clientX - from.x) * 0.5,
+      pitch: Math.max(0, Math.min(ski3d.getMaxPitch(), from.pitch - (e.clientY - from.y) * 0.4)) });
+  };
+  const up = () => { from = null; };
+  window.addEventListener("mousedown", down, true);
+  window.addEventListener("mousemove", move, true);
+  window.addEventListener("mouseup", up, true);
+  ski3dUnhook = () => {
+    window.removeEventListener("mousedown", down, true);
+    window.removeEventListener("mousemove", move, true);
+    window.removeEventListener("mouseup", up, true);
+    ski3dUnhook = null;
+  };
+}
+// Redrawn as the lines' dangers come in, or they change, while 3D shows the Ski Line Map
+function ski3dSoon() {
+  if (!ski3d || ski3dCtx?.from !== skiMap) return;
+  clearTimeout(ski3dTimer);
+  ski3dTimer = setTimeout(ski3dDraw, 300);
+}
+
+// ---------- The 3D view's layers ----------
+// The same layers as the 2D map it came from (topoMap's layers3d), each switched on and off in 3D
+// with the Layers button at the bottom of the left corner, and handed back to 2D on leaving
+// (apply3d). The base maps and the tile layers are all there from the start, shown or hidden; Sun
+// and shade, Sun hours and Avalanche danger are drawn in 3D the first time they're switched on:
+// the sun layers from the same work as in 2D (sunTileValues), handed to MapLibre as pictures
+// through a made-up "wtsun://" address, and the avalanche zones as shapes. Their boxes (day,
+// time, colours) and the avalanche key sit in the bottom right corner.
+let ski3dCtx = null; // { from: the Leaflet map, info: its layers3d(), layers: { base, on }, ... }
+const SKI3D_ORDER = ["sat", "contours", "slope", "aspect", "sun", "hours", "avy-fill", "avy-line", "avy-x"];
+// The first layer drawn above `id` that's there, to add `id` under it (the drawn lines above all)
+const ski3dBefore = id => SKI3D_ORDER.slice(SKI3D_ORDER.indexOf(id) + 1).find(l => ski3d.getLayer(l)) ?? "ski-edge";
+let sunProtocol = false, ski3dSunBusy = 0;
+function addSunProtocol() {
+  if (sunProtocol) return;
+  sunProtocol = true;
+  // wtsun://mode/day/minute/most/z/x/y: one square of a sun layer as a picture
+  maplibregl.addProtocol("wtsun", async params => {
+    const [mode, d, minute, most, z, x, y] = params.url.replace("wtsun://", "").split("/");
+    const [Y, M, D] = d.split("-").map(Number);
+    ski3dSunBusy++; ski3dDrawBusy();
+    try {
+      const vals = await sunTileValues(mode, new Date(Y, M - 1, D), Number(minute), { z: +z, x: +x, y: +y });
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = SUN_N[mode];
+      sunPaint(canvas, mode, vals, Number(most));
+      const blob = await new Promise(ok => canvas.toBlob(ok, "image/png"));
+      return { data: await blob.arrayBuffer() };
+    } finally { ski3dSunBusy--; ski3dDrawBusy(); }
+  });
+}
+const ski3dDrawBusy = () => document.querySelectorAll("#ski-map-3d .sun-busy").forEach(el => { el.textContent = ski3dSunBusy ? "Working it out…" : ""; });
+function ski3dSunTiles(mode) {
+  const st = sunState[mode], c = ski3d.getCenter();
+  return `wtsun://${mode}/${dayInput(st.day)}/${mode === "sun" ? st.minute : 0}/${sunDayHours(st.day, c.lat, c.lng)}/{z}/{x}/{y}`;
+}
+// A sun layer on or off, or drawn again for a new day or time
+function ski3dSun(mode, yes) {
+  const src = ski3d.getSource(mode);
+  if (!yes) { if (ski3d.getLayer(mode)) ski3d.removeLayer(mode); if (src) ski3d.removeSource(mode); return; }
+  if (src?.setTiles) { src.setTiles([ski3dSunTiles(mode)]); return; }
+  if (src) { ski3d.removeLayer(mode); ski3d.removeSource(mode); }
+  addSunProtocol();
+  ski3d.addSource(mode, { type: "raster", tiles: [ski3dSunTiles(mode)], tileSize: 256, minzoom: 9, maxzoom: 17 });
+  ski3d.addLayer({ id: mode, type: "raster", source: mode, paint: { "raster-opacity": mode === "sun" ? 0.6 : 0.62, "raster-fade-duration": 0 } }, ski3dBefore(mode));
+}
+// Avalanche danger: the zones filled (fading as it zooms in, as in 2D), the ✕ over zones with a
+// persistent weak layer and the "?" where it can't be told, asked for nearest the middle first
+let ski3dAvyMarks = [];
+const ski3dAvyFill = ["interpolate", ["linear"], ["zoom"], 6, ["case", ["get", "rated"], 0.55, 0.27], 8, ["case", ["get", "rated"], 0.45, 0.22],
+  9, ["case", ["get", "rated"], 0.32, 0.16], 10, ["case", ["get", "rated"], 0.2, 0.1], 11, ["case", ["get", "rated"], 0.06, 0.03]];
+const ski3dAvyQSize = () => { const z = ski3d.getZoom() + 1; return z <= 5 ? 18 : z <= 7 ? 28 : z <= 9 ? 44 : 64; };
+function ski3dAvyQs() {
+  const size = ski3dAvyQSize(), hide = ski3d.getZoom() >= 11 || !ski3dCtx.layers.on.avy;
+  ski3dAvyMarks.forEach(m => { const s = m.getElement().firstChild; s.style.fontSize = `${size}px`; m.getElement().style.display = hide ? "none" : ""; });
+}
+async function ski3dAvy(yes) {
+  if (ski3d.getLayer("avy-fill")) {
+    ["avy-fill", "avy-line", "avy-x"].forEach(l => ski3d.setLayoutProperty(l, "visibility", yes ? "visible" : "none"));
+    ski3dAvyQs();
+    return;
+  }
+  if (!yes) return;
+  let zones;
+  try { zones = (await avyAllZones()).features.filter(z => z.geometry); } catch { return; }
+  const map = ski3d;
+  if (!map || map !== ski3d || !ski3dCtx.layers.on.avy || map.getLayer("avy-fill")) return;
+  map.addSource("avy-zones", { type: "geojson", data: { type: "FeatureCollection", features: zones.map(z => ({ type: "Feature", geometry: z.geometry,
+    properties: { fill: z.properties.danger_level >= 1 ? avyHex(z.properties.danger_level) : "#8a8c90", rated: z.properties.danger_level >= 1 } })) } });
+  const xs = { type: "FeatureCollection", features: [] };
+  map.addSource("avy-x", { type: "geojson", data: xs });
+  map.addLayer({ id: "avy-fill", type: "fill", source: "avy-zones", paint: { "fill-color": ["get", "fill"], "fill-opacity": ski3dAvyFill } }, ski3dBefore("avy-fill"));
+  map.addLayer({ id: "avy-line", type: "line", source: "avy-zones", paint: { "line-color": ["get", "fill"], "line-width": 1, "line-opacity": 0.7 } }, ski3dBefore("avy-line"));
+  map.addLayer({ id: "avy-x", type: "line", source: "avy-x", layout: { "line-cap": "round" },
+    paint: { "line-color": "#e0001b", "line-opacity": 0.9, "line-width": ["interpolate", ["linear"], ["zoom"], 5, 3, 8, 4, 10, 5] } }, ski3dBefore("avy-x"));
+  map.on("zoom", ski3dAvyQs);
+  const mid = map.getCenter();
+  const centre = z => { const b = zoneBox(zoneRings(z)); return new maplibregl.LngLat((b.w + b.e) / 2, (b.s + b.n) / 2); };
+  const waiting = zones.filter(z => z.properties.danger_level >= 1 && !z.properties.off_season)
+    .map(z => ({ z, d: mid.distanceTo(centre(z)) })).filter(w => w.d < 1500e3).sort((a, b) => a.d - b.d).map(w => w.z);
+  const next = () => {
+    const zone = waiting.shift();
+    if (!zone) return;
+    zonePwl(zone).then(pwl => {
+      if (map !== ski3d) return; // 3D closed meanwhile
+      if (pwl) {
+        xs.features.push({ type: "Feature", properties: {}, geometry: { type: "MultiLineString", coordinates: zoneX(zone).map(seg => seg.map(([la, lo]) => [lo, la])) } });
+        map.getSource("avy-x").setData(xs);
+      } else if (pwl === null) {
+        const el = document.createElement("div");
+        el.className = "avy-unknown";
+        el.innerHTML = "<span>?</span>";
+        const [la, lo] = zoneInside(zone);
+        ski3dAvyMarks.push(new maplibregl.Marker({ element: el }).setLngLat([lo, la]).addTo(map));
+        ski3dAvyQs();
+      }
+      next();
+    });
+  };
+  for (let i = 0; i < 4; i++) next();
+}
+// One layer on or off in 3D
+function ski3dSet(id, yes) {
+  ski3dCtx.layers.on[id] = yes;
+  const o = ski3dCtx.info.overlays.find(l => l.id === id);
+  if (o.tiles) ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none");
+  else if (o.kind === "avy") ski3dAvy(yes);
+  else ski3dSun(o.kind, yes);
+  ski3dDrawBoxes();
+}
+function ski3dBase(name) {
+  ski3dCtx.layers.base = name;
+  Object.keys(ski3dCtx.info.bases).forEach(n => ski3d.setLayoutProperty(`base-${n}`, "visibility", n === name ? "visible" : "none"));
+}
+// The Layers button, and its list once pressed: the base maps, then each layer
+const LAYERS_ICON = `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3 2 8l10 5 10-5z"/><path d="m2 12 10 5 10-5M2 16l10 5 10-5"/></svg>`;
+function ski3dLayersControl() {
+  let el = null;
+  return {
+    onAdd() {
+      el = document.createElement("div");
+      el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-3d-layers";
+      const draw = (open = false) => {
+        const { info, layers } = ski3dCtx;
+        el.innerHTML = `<button type="button" class="ski-3d-layers-btn" title="Map layers" aria-label="Map layers" aria-expanded="${open}">${LAYERS_ICON}</button>
+          ${open ? `<div class="ski-3d-layers-list">
+            ${Object.keys(info.bases).map(n => `<label><input type="radio" name="ski3d-base" value="${n}"${n === layers.base ? " checked" : ""}> ${n}</label>`).join("")}
+            <hr>
+            ${info.overlays.map(o => `<label><input type="checkbox" value="${o.id}"${layers.on[o.id] ? " checked" : ""}> ${o.name}</label>`).join("")}
+          </div>` : ""}`;
+        el.firstElementChild.onclick = () => draw(!open);
+        el.querySelectorAll('input[type="radio"]').forEach(i => i.onchange = () => ski3dBase(i.value));
+        el.querySelectorAll('input[type="checkbox"]').forEach(i => i.onchange = () => ski3dSet(i.value, i.checked));
+      };
+      draw();
+      return el;
+    },
+    onRemove() { el.remove(); },
+  };
+}
+// The bottom right corner's boxes: Sun and shade's and Sun hours' (as in 2D), and the avalanche key
+let ski3dBoxEl = null;
+function ski3dBoxesControl() {
+  return {
+    onAdd() { ski3dBoxEl = document.createElement("div"); ski3dBoxEl.className = "maplibregl-ctrl ski-3d-boxes"; ski3dDrawBoxes(); return ski3dBoxEl; },
+    onRemove() { ski3dBoxEl.remove(); ski3dBoxEl = null; },
+  };
+}
+let ski3dSunTimer = null;
+function ski3dDrawBoxes() {
+  if (!ski3dBoxEl || !ski3d) return;
+  const on = ski3dCtx.layers.on;
+  ski3dBoxEl.innerHTML = "";
+  ["sun", "hours"].filter(m => on[m]).forEach(mode => {
+    const div = document.createElement("div");
+    div.className = "slope-key sat-box sun-box";
+    ski3dBoxEl.append(div);
+    const c = ski3d.getCenter();
+    sunBox(div, mode, { lat: c.lat, lng: c.lng }, kind => {
+      if (kind === "time") { clearTimeout(ski3dSunTimer); ski3dSunTimer = setTimeout(() => ski3dSun(mode, true), 250); return; }
+      ski3dSun(mode, true);
+      ski3dDrawBoxes();
+    });
+    if (ski3d.getZoom() < 8) div.querySelector(".sun-here").textContent = "Zoom in to see it";
+  });
+  if (on.avy) {
+    const key = document.createElement("div");
+    key.className = "avy-key";
+    key.innerHTML = avyKeyHtml();
+    key.title = AVY_KEY_TITLE;
+    ski3dBoxEl.append(key);
+  }
+  // Slope angle's and slope aspect's colours, as in 2D (they show from 2D's zoom 12, 3D's 11)
+  if (on.slope || on.aspect) {
+    const key = document.createElement("div");
+    key.className = "slope-key";
+    key.innerHTML = slopeKeyHtml(on.slope, on.aspect, ski3d.getZoom() < 11);
+    ski3dBoxEl.append(key);
+  }
+  ski3dDrawBusy();
+}
+
+// Opens the 3D view over a Leaflet map (`on`), or closes it, back to that map where 3D was looking.
+// By default over the Ski Line Map, with its lines and markers. `opts` for another map (a line's
+// big map): { from, lines() GeoJSON, camera { center, zoom, bearing, pitch }, base, button, open(),
+// info(element): fills a box for the bottom right corner }.
+async function showSki3d(on, opts = {}) {
+  const holder = document.getElementById("ski-map-3d");
+  if (!on) {
+    if (!ski3d) return;
+    // Back to 2D where 3D was looking (MapLibre's zoom is one less than Leaflet's for the same view),
+    // with the layers as they were left in 3D
+    const { from, layers } = ski3dCtx;
+    const c = ski3d.getCenter();
+    from.setView([c.lat, c.lng], Math.round(ski3d.getZoom() + 1), { animate: false });
+    from.apply3d?.(layers.base, layers.on);
+    ski3dMarkers.forEach(m => m.remove());
+    ski3dMarkers = [];
+    ski3dAvyMarks = [];
+    ski3dUnhook?.();
+    ski3d.remove();
+    ski3d = null;
+    ski3dCtx = null;
+    holder?.remove();
+    return;
+  }
+  const from = opts.from ?? skiMap, ofSkiMap = from === skiMap;
+  if (ski3d || !from) return;
+  if (ofSkiMap) { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
+  const btn = opts.button ?? document.querySelector(".ski-3d-btn a");
+  btn?.classList.add("finding");
+  try { await loadMapLibre(); } catch {
+    btn?.classList.remove("finding");
+    alert("Couldn't load the 3D map. Check the connection and try again.");
+    return;
+  }
+  btn?.classList.remove("finding");
+  // Pressed twice, or left the map meanwhile
+  if (ski3d || !(opts.open ?? (() => document.body.classList.contains("skimap-full")))()) return;
+  const div = document.createElement("div");
+  div.id = "ski-map-3d";
+  from.getContainer().after(div);
+  const info = from.layers3d();
+  const layers = { base: opts.base && info.bases[opts.base] ? opts.base : info.base, on: Object.fromEntries(info.overlays.map(o => [o.id, o.on])) };
+  ski3dCtx = { from, info, layers, lines: opts.lines ?? ski3dLines };
+  const raster = (tiles, more = {}) => ({ type: "raster", tiles: [tiles], tileSize: 256, ...more });
+  const shown = yes => ({ visibility: yes ? "visible" : "none" });
+  const tiled = info.overlays.filter(o => o.tiles);
+  const c = from.getCenter();
+  const cam = opts.camera ?? { center: [c.lng, c.lat], zoom: from.getZoom() - 1 };
+  ski3d = new maplibregl.Map({
+    container: div,
+    center: cam.center, zoom: cam.zoom, bearing: cam.bearing ?? 0, pitch: 0, maxPitch: 80,
+    boxZoom: false, // Shift-drag tilts and turns instead, as in Google Earth (ski3dShiftDrag)
+    attributionControl: { compact: true },
+    style: {
+      version: 8,
+      sources: {
+        ...Object.fromEntries(Object.entries(info.bases).map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: 16, attribution: "USGS The National Map" })])),
+        dem: { type: "raster-dem", tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
+          encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
+        ...Object.fromEntries(tiled.map(o => [o.id, raster(o.tiles, { minzoom: o.minzoom ?? 0, maxzoom: o.maxzoom ?? 17 })])),
+        "ski-lines": { type: "geojson", data: ski3dCtx.lines() },
+      },
+      layers: [
+        { id: "sky", type: "background", paint: { "background-color": "#c9dcec" } },
+        ...Object.keys(info.bases).map(n => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(n === layers.base) })),
+        ...tiled.map(o => ({ id: o.id, type: "raster", source: o.id, layout: shown(o.on), paint: { "raster-opacity": o.opacity } })),
+        { id: "ski-edge", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
+          paint: { "line-color": "#141517", "line-width": 5, "line-opacity": 0.45 } },
+        { id: "ski-line", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
+          paint: { "line-color": ["get", "color"], "line-width": 2.5 } },
+        // Wide and see-through, so a line is easy to click
+        { id: "ski-hit", type: "line", source: "ski-lines", paint: { "line-color": "#000", "line-width": 16, "line-opacity": 0 } },
+      ],
+      terrain: { source: "dem", exaggeration: 1.2 },
+    },
+  });
+  // The bottom left, as in 2D: back to 2D, then turning and tilting, then "where am I"
+  const back = {
+    onAdd() {
+      this.el = document.createElement("div");
+      this.el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-3d-back";
+      this.el.innerHTML = `<button type="button" title="Back to the flat map" aria-label="Back to the flat map"><b>2D</b></button>`;
+      this.el.firstChild.onclick = () => showSki3d(false);
+      return this.el;
+    },
+    onRemove() { this.el.remove(); },
+  };
+  // MapLibre stacks bottom corner controls upwards, so from the bottom: Layers, "where am I", 2D, then moving
+  ski3d.addControl(ski3dLayersControl(), "bottom-left");
+  ski3d.addControl(new maplibregl.GeolocateControl({ positionOptions: { enableHighAccuracy: true }, trackUserLocation: true }), "bottom-left");
+  ski3d.addControl(back, "bottom-left");
+  ski3d.addControl(ski3dMoveControl(), "bottom-left");
+  // The bottom right: the caller's box (a line's name and buttons) at the bottom, the layers' boxes above it
+  if (opts.info) {
+    ski3d.addControl({
+      onAdd() {
+        this.el = document.createElement("div");
+        this.el.className = "maplibregl-ctrl line-big-info";
+        opts.info(this.el);
+        return this.el;
+      },
+      onRemove() { this.el.remove(); },
+    }, "bottom-right");
+  }
+  ski3d.addControl(ski3dBoxesControl(), "bottom-right");
+  ski3dShiftDrag(div);
+  if (ofSkiMap) {
+    ski3d.on("click", "ski-hit", e => ski3dPopup(e.features[0].properties.id, e.lngLat));
+    ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
+    ski3d.on("mouseleave", "ski-hit", () => { ski3d.getCanvas().style.cursor = ""; });
+  }
+  const names = () => div.classList.toggle("ski3d-labels-off", ski3d.getZoom() < 10);
+  ski3d.on("zoom", names);
+  names();
+  if (ofSkiMap) ski3dDraw();
+  // The drawn-in-3D layers that were on in 2D
+  const map = ski3d;
+  map.once("style.load", () => {
+    if (map !== ski3d) return;
+    ["sun", "hours", "avy"].filter(id => layers.on[id]).forEach(id => ski3dSet(id, true));
+  });
+  // The day's sunlight where it's looking, and the slope key's "Zoom in to see it"
+  map.on("moveend", () => { if (map === ski3d && ["sun", "hours", "slope", "aspect"].some(id => layers.on[id])) ski3dDrawBoxes(); });
+  map.on("load", () => {
+    map.easeTo({ pitch: cam.pitch ?? 60, duration: 1200 }); // tilts over once it's there
+  });
+}
 // The key in the bottom right corner, for whichever mode is picked: folded to "Legend" when the
 // page opens, opened and folded again by clicking it (kept as it is while the mode changes)
 let skiLegend = null, skiLegendOpen = false;
@@ -2132,7 +3341,16 @@ function drawSkiLegend() {
       div.innerHTML = `<button type="button" class="ski-legend-head" aria-expanded="${skiLegendOpen}">Legend<span class="caret" aria-hidden="true">▾</span></button>
         ${!skiLegendOpen ? "" : skiDotMode === "skied"
           ? `<b>Ski lines</b><span>${dot(SKIED_HEX)}Skied</span><span>${dot(UNSKIED_HEX)}Not skied yet</span>`
-          : `<b>Avalanche danger</b>${[1, 2, 3, 4, 5].map(n => `<span>${dot(avyFill(n))}${n} · ${AVY_LEVELS[n]}</span>`).join("")}
+          : `${skiDotMode === "weekend" ? `<b>Line weekend</b><span class="muted">Sat, then Sun, over each dot</span>
+            <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · ☁️ Cloudy</span><span class="ski-wx-key">🌨️ Snow · ❄️ Heavy snow · 🌧️ Rain</span>`
+            : skiDotMode === "nextsun" ? `<b>Line sunny days</b><span class="muted">Each one in the next 7 days, over each dot</span>
+            <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span>`
+            : skiDotMode === "zone" ? `<b>Zone sunny days</b><span class="muted">Each avalanche zone's next sunny days (next 7), for a spot in the middle of the zone, over the zone's danger</span>
+            <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span><span class="muted">Your lines: plain danger dots</span>`
+            : skiDotMode === "zoneweekend" ? `<b>Zone weekend</b><span class="muted">Each avalanche zone's Sat, then Sun, for a spot in the middle of the zone, over the zone's danger</span>
+            <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · ☁️ Cloudy</span><span class="ski-wx-key">🌨️ Snow · ❄️ Heavy snow · 🌧️ Rain</span>
+            <span class="muted">Your lines: plain danger dots</span>` : ""}
+            <b>Avalanche danger${["nextsun", ...ZONE_MODES].includes(skiDotMode) ? " (today)" : ""}</b>${[1, 2, 3, 4, 5].map(n => `<span>${dot(avyFill(n))}${n} · ${AVY_LEVELS[n]}</span>`).join("")}
             <span>${dot("#a3a5aa")}Not rated / loading</span><span>${dot("#a3a5aa", true)}Persistent weak layer</span>`}`;
     };
     draw();
@@ -2175,6 +3393,7 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "") => 
 };
 // Each saved line's opener (its side panel), whether or not its marker is on the map
 const skiOpeners = new Map();
+const skiMains = new Map(); // line id -> { line, main marker }, for the 3D view's colours
 // Whether a line's marker shows on the Ski Line Map (`hidePin` set: only its drawn line shows, still
 // in its danger color and clickable). Only a line with a drawn line can hide its marker.
 const skiPinShown = l => !(l.hidePin && l.route?.length);
@@ -2213,6 +3432,8 @@ function drawSkiMarkers() {
   skiMarkers.clearLayers();
   closeSkiPanel();
   skiOpeners.clear();
+  skiMains.clear();
+  ski3dSoon();
   loadSkiLines().filter(l => l.id !== skiEditingId).forEach(l => {
     const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers, undefined, () => main.skiOpen(), escHtml(l.name)) : null;
     const extras = L.layerGroup(); // shown only while the line's window is open
@@ -2254,6 +3475,16 @@ function drawSkiMarkers() {
     main.skiLineId = l.id;
     main.skiOpen = () => openSkiPanel(l, box, extras);
     skiOpeners.set(l.id, main.skiOpen);
+    skiMains.set(l.id, { line: l, main });
+    // Weekend weather and Next sunny day: the line's days, once its forecast is in
+    if (SKI_WX_MODES.includes(skiDotMode)) skiLineDays(l).then(days => {
+      if (skiMains.get(l.id)?.main !== main) return; // the markers were drawn again meanwhile
+      main.skiDays = days;
+      main.setIcon(skiMarkIcon(main, skiPinSize()));
+      main.skiSize = skiPinSize();
+      fitSkiLabels();
+      ski3dSoon();
+    });
     lineRisk(l).then(r => {
       main.skiZone = r ? r.zone.id : "none"; // markers are only grouped with others in the same forecast zone
       if (!r) { fitSkiLabels(); return; }
@@ -2263,10 +3494,35 @@ function drawSkiMarkers() {
       main.skiSize = skiPinSize();
       fitSkiLabels();
       route?.color(skiMarkHex(main));
+      ski3dSoon();
       (l.points || []).forEach((pt, i) => { const one = r.risk(pt); dots[i].setIcon(skiPinIcon(13, one.level, one.pwl)); });
     }).catch(err => console.warn(`Avalanche forecast unavailable for ${l.name}`, err));
   });
   fitSkiLabels();
+  drawZoneMarkers(); // the zone modes' markers, or none in the other modes
+  drawWeekendDates();
+}
+// Line weekend and Zone weekend: the weekend's dates, just above the 3D button (added after it, so
+// Leaflet stacks it above): the coming Saturday and Sunday, or only Sunday on a Sunday, as lineDays takes them
+let skiWeekendCtl = null;
+function drawWeekendDates() {
+  skiWeekendCtl?.remove();
+  skiWeekendCtl = null;
+  if (!skiMap || !["weekend", "zoneweekend"].includes(skiDotMode)) return;
+  const today = localDay(), dow = today.getDay();
+  const sat = new Date(today.getFullYear(), today.getMonth(), today.getDate() + (dow === 0 ? -1 : 6 - dow));
+  const sun = new Date(sat.getFullYear(), sat.getMonth(), sat.getDate() + 1);
+  const fmt = d => d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  skiWeekendCtl = L.control({ position: "bottomleft" });
+  skiWeekendCtl.onAdd = () => {
+    const div = L.DomUtil.create("div", "ski-weekend-dates");
+    div.innerHTML = `<b>Weekend</b> ${dow === 0 ? `${fmt(sun)} (today)` : `${fmt(sat)} – ${fmt(sun)}`}`;
+    return div;
+  };
+  skiWeekendCtl.addTo(skiMap);
+  // Right above the 3D button, under any boxes stacked over it (the slope key, Satellite's…)
+  const three = skiMap.getContainer().querySelector(".ski-3d-btn");
+  if (three) three.before(skiWeekendCtl.getContainer());
 }
 // Zoomed out, the line markers are laid out again after each zoom (and as their danger comes in),
 // a frame later once Leaflet has moved them:
@@ -2297,6 +3553,7 @@ function layoutSkiPins() {
     m.getElement()?.classList.remove("ski-pin-hidden");
     pins.push(m);
   });
+  skiWxShare(pins.filter(m => skiMarkers.hasLayer(m))); // weather shared over lines that run into each other
   // Names first, every marker showing
   const boxes = [];
   skiMarkers.eachLayer(m => { const el = m.getTooltip?.()?.getElement(); if (el) boxes.push(el.getBoundingClientRect()); });
@@ -2487,7 +3744,8 @@ function newSkiLine(latlng, existing = null) {
   box.innerHTML = `<section class="ski-sheet-part">
       <b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
       <input class="fav-name" type="text" maxlength="60" placeholder="Name this line" aria-label="Name this line">
-      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button><span class="ski-pick-tools" hidden></span></div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${existing ? ""
+        : '<button type="button" class="fav-btn ski-just-forecast" data-go="forecast" title="No line: just the weather forecast for this spot">Just forecast point</button>'}<span class="ski-pick-tools" hidden></span></div>
     </section>
     <section class="ski-sheet-part ski-extra">
       <span class="muted small">Main point <i>(the marker, and what the forecast is for)</i></span>
@@ -2549,7 +3807,22 @@ function newSkiLine(latlng, existing = null) {
     pickTools.innerHTML = !mode ? "" : (mode === "main" ? '<span class="ski-pick-label">Choose Forecast Point</span>' : "") +
       (mode === "route" && route.length ? '<button type="button" class="fav-btn ski-pick-btn" data-pick="undo">Undo</button>' : "") +
       `<button type="button" class="fav-btn ski-pick-btn" data-pick="done">${mode === "move" ? "Cancel" : mode === "main" ? "Keep this one" : "Done"}</button>`;
+    drawJustForecast();
   };
+  // "Just forecast point", beside Save, only while nothing's been started: no name, no line drawn,
+  // no avalanche spots or picked aspects or bands, and not picking on the map
+  const justForecast = box.querySelector('[data-go="forecast"]');
+  const drawJustForecast = () => {
+    if (!justForecast) return;
+    justForecast.hidden = !!(box.querySelector("input").value.trim() || route.length || spots.length || mode ||
+      box.querySelector('.ski-chip[aria-pressed="true"]:not(.own)'));
+  };
+  justForecast?.addEventListener("click", e => {
+    e.stopPropagation(); // not a map click
+    const at = latlng;
+    popup.close();
+    openSpotForecast(at, skiMap, skiMapTop() + 16);
+  });
   // A point clicked now (its aspect and height looked up), or one already saved (`saved`)
   const point = (ll, saved = null) => {
     const p = { lat: Number(ll.lat.toFixed(5)), lon: Number(ll.lng.toFixed(5)), ready: false };
@@ -2646,8 +3919,9 @@ function newSkiLine(latlng, existing = null) {
     }
   };
   box.querySelectorAll(".ski-chip").forEach(chip => {
-    chip.onclick = () => { if (!chip.disabled) chip.setAttribute("aria-pressed", chip.getAttribute("aria-pressed") !== "true"); };
+    chip.onclick = () => { if (!chip.disabled) chip.setAttribute("aria-pressed", chip.getAttribute("aria-pressed") !== "true"); drawJustForecast(); };
   });
+  box.querySelector("input").addEventListener("input", drawJustForecast);
   // The start point's height, aspect and steepness, shown at the top; its own aspect is always
   // counted, so its chip is shown on and can't be turned off (a chip it took over earlier is freed)
   const lookUpStart = lookup => lookup.then(t => {
@@ -2954,14 +4228,160 @@ function inRing([x, y], ring) {
 }
 const inPolygon = (pt, rings) => inRing(pt, rings[0]) && !rings.slice(1).some(hole => inRing(pt, hole));
 
-async function avyZoneAt(lat, lon) {
+// Every zone's outline with today's overall danger (properties.danger_level, −1 where not rated)
+function avyAllZones() {
   // Kept until the first zone's forecast ends (each zone's end is in its own local time, without an offset)
   avyZones ??= avyCached("zones", `${AVY_API}/products/map-layer`, d => {
     const ends = d.features.map(f => new Date(f.properties.end_date).getTime()).filter(t => t > Date.now());
     return keepTill(ends.length ? new Date(Math.min(...ends)).toISOString() : null, 15 * 60 * 1000, 24 * HOUR_MS);
   }).then(d => { avyZonesData = d; return d; }) // also kept for looking spots up without waiting (snowRatioCap)
     .catch(err => { avyZones = null; throw err; });
-  return zoneAt(await avyZones, lat, lon);
+  return avyZones;
+}
+async function avyZoneAt(lat, lon) {
+  return zoneAt(await avyAllZones(), lat, lon);
+}
+// A zone's full forecast (null if it couldn't be had), downloaded once and kept until it expires
+function zoneForecast(zone) {
+  if (!avyForecasts.has(zone.id)) {
+    avyForecasts.set(zone.id, avyCached(`forecast:${zone.id}`, `${AVY_API}/product?type=forecast&center_id=${zone.properties.center_id}&zone_id=${zone.id}`,
+      fc => keepTill(fc?.expires_time, HOUR_MS, 24 * HOUR_MS)).catch(() => null));
+  }
+  return avyForecasts.get(zone.id);
+}
+// Whether a zone's forecast today has a persistent slab problem (persistent or deep persistent):
+// true / false, or null when it can't be told. A forecast that comes through in full (danger by
+// elevation band or a written bottom line or discussion) but lists no problems has none, so false
+// (Colorado's at Low danger, often). Null only when nothing past the overall rating comes through
+// (the Utah Avalanche Center's) or the forecast couldn't be had.
+async function zonePwl(zone) {
+  const fc = await zoneForecast(zone);
+  const problems = fc?.forecast_avalanche_problems;
+  if (problems?.length) return problems.some(pr => /persistent/i.test(pr.name));
+  const day = fc?.danger?.find(d => d.valid_day === "current");
+  const full = [day?.upper, day?.middle, day?.lower].some(v => v >= 1) || avyText(fc?.bottom_line) || avyText(fc?.hazard_discussion);
+  return full ? false : null;
+}
+
+// The map's "Avalanche danger" layer (topoMap), for looking at whole ranges zoomed out: each avalanche
+// center's zones filled with today's overall danger, the highest it gives anywhere in the zone,
+// grey where not rated. Zones whose forecast has a persistent weak layer get a big red X across them
+// (corner to corner of the zone, kept inside its outline). The fill fades as the map zooms in, to an
+// outline close in, so it doesn't hide the terrain. Drawn under the ski lines, and never in the way
+// of clicks. Forecasts (for the X) are fetched only for rated zones in view, a few at a time, and kept.
+const AVY_FILL_BY_ZOOM = z => (z <= 7 ? 0.55 : z <= 9 ? 0.45 : z <= 10 ? 0.32 : z <= 11 ? 0.2 : 0.06);
+// The parts of the segment a→b ([lon, lat]) inside a set of rings (even-odd, so holes stay out)
+function segmentInside(a, b, rings) {
+  const ts = [0, 1];
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const p = ring[j], q = ring[i];
+      const d = (b[0] - a[0]) * (q[1] - p[1]) - (b[1] - a[1]) * (q[0] - p[0]);
+      if (!d) continue;
+      const t = ((p[0] - a[0]) * (q[1] - p[1]) - (p[1] - a[1]) * (q[0] - p[0])) / d;
+      const u = ((p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])) / d;
+      if (t > 0 && t < 1 && u >= 0 && u <= 1) ts.push(t);
+    }
+  }
+  ts.sort((x, y) => x - y);
+  const at = t => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+  const inside = pt => rings.reduce((n, r) => n ^ inRing(pt, r), false);
+  const out = [];
+  for (let i = 1; i < ts.length; i++) {
+    if (ts[i] - ts[i - 1] < 1e-9 || !inside(at((ts[i] + ts[i - 1]) / 2))) continue;
+    out.push([at(ts[i - 1]), at(ts[i])].map(([x, y]) => [y, x])); // as Leaflet's [lat, lon]
+  }
+  return out;
+}
+// A zone's outline rings ([lon, lat]) and their bounds
+const zoneRings = zone => (zone.geometry.type === "Polygon" ? zone.geometry.coordinates : zone.geometry.coordinates.flat());
+function zoneBox(rings) {
+  let w = 180, s = 90, e = -180, n = -90;
+  for (const r of rings) for (const [x, y] of r) { w = Math.min(w, x); e = Math.max(e, x); s = Math.min(s, y); n = Math.max(n, y); }
+  return { w, s, e, n };
+}
+// The zone's X, corner to corner of its bounds, kept inside its outline, as [lat, lon] pieces
+function zoneX(zone) {
+  const rings = zoneRings(zone), b = zoneBox(rings);
+  return [...segmentInside([b.w, b.s], [b.e, b.n], rings), ...segmentInside([b.w, b.n], [b.e, b.s], rings)];
+}
+// A point well inside a zone, [lat, lon], for its "?": the middle of the longest stretch inside it
+// along the line across the middle of its bounds
+function zoneInside(zone) {
+  const rings = zoneRings(zone), b = zoneBox(rings), y = (b.s + b.n) / 2;
+  const parts = segmentInside([b.w, y], [b.e, y], rings);
+  const best = parts.sort((p, r) => Math.abs(r[1][1] - r[0][1]) - Math.abs(p[1][1] - p[0][1]))[0];
+  return best ? [(best[0][0] + best[1][0]) / 2, (best[0][1] + best[1][1]) / 2] : [y, (b.w + b.e) / 2];
+}
+// The avalanche danger key's contents (the 2D map's bottom right corner, and the 3D view's)
+const avyKeyHtml = () => `<b>Avalanche danger</b>
+  <div class="avy-key-row">${[1, 2, 3, 4, 5].map(n => `<i style="background:${AVY_HEX[n]}" title="${n} · ${AVY_LEVELS[n]}">${n}</i>`).join("")}<i class="nr" title="Not rated">–</i></div>
+  <div class="avy-key-row"><span><i class="x">✕</i>Weak layer</span><span><i class="q">?</i>Unknown</span></div>`;
+const AVY_KEY_TITLE = "Today's overall danger in each zone. ✕: a persistent weak layer in the forecast. ?: the center doesn't share its forecast's details (Utah's doesn't), so it isn't known.";
+function avyDangerLayer(map) {
+  if (!map.getPane("avyZones")) map.createPane("avyZones").style.zIndex = 350; // over the tiles, under lines and markers
+  const group = L.layerGroup();
+  const drawn = new Map(); // zone id -> { zone, fill, x }
+  const asking = new Set();
+  // A light grey "?" over a zone whose center doesn't share its problems: whether it has a persistent
+  // weak layer isn't known. Gone close in, where the zone is only an outline.
+  const unknownIcon = () => {
+    const z = map.getZoom(), size = z <= 5 ? 18 : z <= 7 ? 28 : z <= 9 ? 44 : 64;
+    return L.divIcon({ className: "avy-unknown", html: `<span style="font-size:${size}px">?</span>`, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+  };
+  const style = () => {
+    const op = AVY_FILL_BY_ZOOM(map.getZoom()), close = map.getZoom() >= 12;
+    drawn.forEach(({ zone, fill, x, q }) => {
+      const rated = zone.properties.danger_level >= 1;
+      fill.setStyle({ fillOpacity: rated ? op : op * 0.5, weight: close ? 2 : 1, opacity: close ? 0.8 : 0.6 });
+      x?.setStyle({ weight: map.getZoom() <= 6 ? 3 : map.getZoom() <= 9 ? 4 : 5 });
+      if (q) { q.setIcon(unknownIcon()); q.setOpacity(close ? 0 : 1); }
+    });
+  };
+  // The X for zones in view whose forecasts are in, asking for the rest
+  const crosses = () => {
+    if (!map.hasLayer(group)) return;
+    const view = map.getBounds().pad(0.2);
+    const waiting = [...drawn.values()].filter(d => d.pwl === undefined && d.zone.properties.danger_level >= 1 &&
+      !d.zone.properties.off_season && view.intersects(d.fill.getBounds()) && !asking.has(d.zone.id));
+    // Nearest the middle of the map first, a few at a time, so a whole country in view doesn't ask
+    // avalanche.org for everything at once
+    const mid = map.getCenter();
+    waiting.sort((a, b) => mid.distanceTo(a.fill.getBounds().getCenter()) - mid.distanceTo(b.fill.getBounds().getCenter()));
+    const next = () => {
+      const d = waiting.shift();
+      if (!d) return;
+      asking.add(d.zone.id);
+      zonePwl(d.zone).then(pwl => {
+        asking.delete(d.zone.id);
+        d.pwl = pwl;
+        if (pwl) {
+          d.x = L.polyline(zoneX(d.zone), { pane: "avyZones", color: "#e0001b", opacity: 0.9, lineCap: "round", interactive: false }).addTo(group);
+        } else if (pwl === null) {
+          d.q = L.marker(zoneInside(d.zone), { pane: "avyZones", icon: unknownIcon(), interactive: false, keyboard: false }).addTo(group);
+        }
+        style();
+        next();
+      });
+    };
+    for (let i = 0; i < 4; i++) next();
+  };
+  group.on("add", async () => {
+    let zones;
+    try { zones = await avyAllZones(); } catch { return; }
+    if (!map.hasLayer(group) || drawn.size) { crosses(); return; }
+    zones.features.filter(z => z.geometry).forEach(zone => {
+      const lvl = zone.properties.danger_level, hex = lvl >= 1 ? avyHex(lvl) : "#8a8c90";
+      const fill = L.geoJSON(zone, { pane: "avyZones", interactive: false,
+        style: { color: lvl === 5 ? "#000" : hex, fillColor: hex } }).addTo(group);
+      drawn.set(zone.id, { zone, fill, x: null, q: null, pwl: undefined });
+    });
+    style();
+    crosses();
+  });
+  map.on("zoomend", () => { if (map.hasLayer(group)) style(); });
+  map.on("moveend", crosses);
+  return group;
 }
 // The zone (a feature of the zones' outlines) a spot is in, or null
 function zoneAt(zones, lat, lon) {
@@ -3059,11 +4479,7 @@ async function lineRisk(l) {
   const zone = await avyZoneAt(l.lat, l.lon);
   if (!zone) return null;
   const p = zone.properties;
-  if (!avyForecasts.has(zone.id)) {
-    avyForecasts.set(zone.id, avyCached(`forecast:${zone.id}`, `${AVY_API}/product?type=forecast&center_id=${p.center_id}&zone_id=${zone.id}`,
-      fc => keepTill(fc?.expires_time, HOUR_MS, 24 * HOUR_MS)).catch(() => null));
-  }
-  const [fc, heights] = await Promise.all([avyForecasts.get(zone.id), avyBandHeights(p.center_id, zone.id)]);
+  const [fc, heights] = await Promise.all([zoneForecast(zone), avyBandHeights(p.center_id, zone.id)]);
   const cur = fc?.danger?.find(d => d.valid_day === "current");
   const problems = fc?.forecast_avalanche_problems || [];
   const risk = spot => {
@@ -3792,8 +5208,10 @@ function drawFavorites() {
       <div class="range-bar" id="fav-sort">${SORTS.map(([v, label]) =>
         `<button type="button" class="range-btn${list.sort === v ? " active" : ""}" data-sort="${v}" aria-pressed="${list.sort === v}">${label}</button>`).join("")}</div>` : ""}
     </div>` +
-    (!spots.length ? `<section class="card"><p class="muted">Nothing in this list yet. Open the <b>Map</b> from this menu, click a spot,
-      pick <b>${escHtml(list.name)}</b> in its window, name the spot and press <b>Save</b>.</p></section>` : "") +
+    (!spots.length ? `<section class="card"><p class="muted">${list.id === FORECAST_POINTS
+      ? "No forecast points yet. On the <b>Ski Line Map</b>, click a spot, press <b>Just forecast point</b>, name it and press <b>Save</b>."
+      : `Nothing in this list yet. Open the <b>Map</b> from this menu, click a spot,
+      pick <b>${escHtml(list.name)}</b> in its window, name the spot and press <b>Save</b>.`}</p></section>` : "") +
     shown.map(f => {
       const d = favData.get(f.id), i = spots.indexOf(f);
       return `<section class="card mtn-card fav-card" data-id="${f.id}" data-href="?lat=${f.lat}&lon=${f.lon}&ft=${f.ft}">
@@ -3902,6 +5320,43 @@ function spotAction(id, act) {
 // Under a map spot's Snow Summary: which lists already hold the spot, then a choice of list (or a
 // new one), a name, and Save. A click in here never reaches the window, which would open the full
 // forecast instead (each control replaces itself as it is clicked, so the window can't tell).
+// Forecast Points: the list for spots saved from the Ski Line Map's "Just forecast point" window,
+// opened from the Locations menu (under Ski Lines) on the same page as any list
+const FORECAST_POINTS = "forecast-points";
+function forecastPointsList() {
+  const all = loadLists();
+  if (!all.some(l => l.id === FORECAST_POINTS)) {
+    all.push({ id: FORECAST_POINTS, name: "Forecast Points", sort: "default", spots: [] });
+    saveLists(all);
+  }
+  return all;
+}
+document.getElementById("forecast-points-open")?.addEventListener("click", () => {
+  forecastPointsList();
+  document.getElementById("area-menu")?.removeAttribute("open");
+  showList(FORECAST_POINTS);
+});
+// The window's "save it" row: a name and Save, then where it's saved
+function forecastPointSave(holder, lat, lon, ft) {
+  holder.onclick = e => e.stopPropagation(); // not a click through to the full forecast
+  const saved = loadLists().find(l => l.id === FORECAST_POINTS)?.spots.find(s => s.lat === lat && s.lon === lon);
+  if (saved) {
+    holder.innerHTML = `<span class="muted small">★ Saved as <b>${escHtml(saved.name)}</b> in <a href="?#favorites" data-open>Forecast Points</a></span>`;
+    holder.querySelector("[data-open]").onclick = e => { e.preventDefault(); skiMap?.closePopup(); forecastPointsList(); showList(FORECAST_POINTS); };
+    return;
+  }
+  holder.innerHTML = `<input class="fav-name fav-spot-name" type="text" maxlength="60" placeholder="Name this forecast point" aria-label="Name this forecast point">
+    <button type="button" class="fav-btn ski-save" data-go>Save</button>`;
+  const name = holder.querySelector("input");
+  const save = () => {
+    const all = forecastPointsList(), list = all.find(l => l.id === FORECAST_POINTS);
+    list.spots.push({ id: newId(), name: name.value.trim() || `${lat.toFixed(4)}, ${lon.toFixed(4)}`, lat, lon, ft: Math.round(ft) });
+    saveLists(all);
+    forecastPointSave(holder, lat, lon, ft);
+  };
+  holder.querySelector("[data-go]").onclick = save;
+  name.addEventListener("keydown", e => { if (e.key === "Enter") save(); });
+}
 function spotSaveButton(holder, lat, lon, ft) {
   holder.onclick = e => e.stopPropagation();
   const lists = loadLists();
@@ -4451,6 +5906,58 @@ function renderSummary() {
 // its avalanche forecast, then the Daily Forecast and the wind chart, which is put in a box that
 // scrolls sideways since it reaches 14 days back. Everything else on the Forecast tab,
 // and the other tabs, are hidden (style.css, .line-page).
+// A ski line's temperature chart: the main point (thick), and the highest and lowest points of
+// its drawn line (dashed; only those that aren't the main point), each from its own forecast at
+// its own height. The switch above it shows the temperature or what it feels like (wind chill).
+const LINE_TEMP_DASH = { "Highest point": [8, 5], "Lowest point": [2, 4] };
+let lineTempShown = [], lineTempMode = "temp", lineTempRedraw = null, lineTempPromise = null;
+function lineTempExtras() {
+  return lineTempPromise ??= (async () => {
+    const pts = [LINE, ...(LINE.route || [])].filter(p => p.ft != null);
+    if (pts.length < 2) return [];
+    const hi = pts.reduce((a, b) => (b.ft > a.ft ? b : a)), lo = pts.reduce((a, b) => (b.ft < a.ft ? b : a));
+    const wanted = [["Highest point", hi], ["Lowest point", lo]].filter(([, p]) => p !== LINE && Math.abs(p.ft - LINE.ft) >= 30);
+    const got = await Promise.all(wanted.map(async ([name, p]) => {
+      try {
+        // The average of the models, as the main point's temperature is (applyModelAverages); feels
+        // like stays the GFS's, as it does there too
+        const loc = pointLoc(p.lat, p.lon, p.ft);
+        const [[fc], md] = await Promise.all([getForecast([loc], true),
+          apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => modelsWithRuns(loc, d)).catch(() => null)]);
+        const rows = processForecast(fc), avg = averageAcross(modelSeries(rows, 0, md), "temp");
+        rows.forEach((r, i) => { r.temp = avg[i] ?? r.temp; });
+        return { name, ft: p.ft, rows };
+      } catch (err) { console.warn(`Forecast unavailable for the line's ${name.toLowerCase()}`, err); return null; }
+    }));
+    return got.filter(Boolean);
+  })();
+}
+// One point's line, lined up with the main point's hours
+function lineTempLine(p, rows, warm, cold) {
+  const key = lineTempMode === "feels" ? "feels" : "temp";
+  const byTime = new Map(p.rows.map(r => [r.time, r[key] ?? r.temp]));
+  return {
+    label: `${p.name} (${Math.round(p.ft).toLocaleString()} ft)${lineTempMode === "feels" ? ", feels like" : ""}`,
+    data: rows.map(r => byTime.get(r.time) ?? null),
+    borderColor: warm, borderWidth: p.name === "Main point" ? 2.5 : 1.5, borderDash: LINE_TEMP_DASH[p.name] ?? [],
+    pointRadius: 0, spanGaps: true,
+    segment: { borderColor: ctx => (ctx.p1.parsed.y <= 32 ? cold : warm) },
+  };
+}
+function redrawLineTemps(rows, warm, cold, freezing) {
+  const chart = charts["chart-temp"];
+  if (!chart) return;
+  chart.data.datasets = [...lineTempShown.map(p => lineTempLine(p, rows, warm, cold)), freezing];
+  chart.update("none");
+}
+function drawLineTempKey() {
+  const key = document.getElementById("line-temp-key");
+  if (!key) return;
+  key.innerHTML = lineTempShown.map(p => `<span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" ${p.name === "Main point"
+      ? 'stroke-width="3"' : `stroke-width="1.5" stroke-dasharray="${LINE_TEMP_DASH[p.name].join(" ")}"`}/></svg>${p.name} (${Math.round(p.ft).toLocaleString()} ft)</span>`).join("") +
+    '<span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="warm" x1="0" y1="5" x2="15" y2="5" stroke-width="3"/><line class="cold" x1="19" y1="5" x2="34" y2="5" stroke-width="3"/></svg>Above / below freezing</span>';
+}
+
 function setupLinePage() {
   const l = LINE;
   document.body.classList.add("line-page");
@@ -4515,9 +6022,17 @@ function setupLinePage() {
   links.after(tracks);
   drawLineTracks(tracks);
 
-  // One card rather than several: the Daily Forecast and the wind chart move into the line's card,
-  // each under its own heading, after the Snow Summary and the avalanche forecast
-  for (const from of [document.getElementById("daily-days").closest(".card"), windScroll.closest(".card")]) {
+  // The temperature chart, for the line's highest, main and lowest points (lineTempExtras), its own
+  // key, and above it a switch between the temperature and what it feels like (wind chill)
+  const tempCard = document.getElementById("chart-temp").closest(".card");
+  tempCard.querySelector(".line-key").outerHTML = '<div class="line-key" id="line-temp-key"></div>';
+  tempCard.querySelector("h2").insertAdjacentHTML("afterend", `<label class="pin-switch temp-feels-switch" title="Show what the temperature feels like, with wind chill">
+      <span>Temperature</span><input type="checkbox" aria-label="Feels like (wind chill)"><span class="pin-track" aria-hidden="true"></span><span>Feels like (wind chill)</span></label>`);
+  tempCard.querySelector(".temp-feels-switch input").onchange = e => { lineTempMode = e.target.checked ? "feels" : "temp"; lineTempRedraw?.(); };
+
+  // One card rather than several: the Daily Forecast, the wind chart and the temperature chart move
+  // into the line's card, each under its own heading, after the Snow Summary and the avalanche forecast
+  for (const from of [document.getElementById("daily-days").closest(".card"), windScroll.closest(".card"), tempCard]) {
     const part = document.createElement("div");
     part.className = "line-section";
     part.append(...from.childNodes);
@@ -4898,6 +6413,24 @@ function drawLineTracks(holder) {
     trackMap.fitBounds(L.latLngBounds(all).pad(0.15), { maxZoom: 16 });
   };
   fitAll();
+  // In the top right corner, Expand: the same tracks on a map filling the window (openLineBigMap),
+  // and Expand in 3D beside it: that map, straight into 3D facing the line (lineBig3d)
+  const expand = L.control({ position: "topright" });
+  expand.onAdd = () => {
+    const div = L.DomUtil.create("div", "track-expands");
+    div.innerHTML = `<button type="button" class="fav-btn track-expand" data-act="3d" title="Show these tracks in 3D">Expand in 3D</button>
+      <button type="button" class="fav-btn track-expand" data-act="2d" title="Show these tracks on a big map">⤢ Expand</button>`;
+    L.DomEvent.disableClickPropagation(div);
+    div.addEventListener("click", e => {
+      const act = e.target.closest("[data-act]")?.dataset.act;
+      if (!act) return;
+      e.stopPropagation();
+      openLineBigMap();
+      if (act === "3d" && lineBig) lineBig3d(loadSkiLines().find(x => x.id === LINE.id) ?? LINE, lineBig.el.querySelector('.line-big-info [data-act="3d"]'));
+    });
+    return div;
+  };
+  expand.addTo(trackMap);
 
   // Drawing: each click adds a point, joined to the last
   const drawRow = holder.querySelector(".track-draw");
@@ -4996,6 +6529,119 @@ function drawLineTracks(holder) {
     if (btn.dataset.act === "gpx") downloadGpx(t);
     if (btn.dataset.act === "remove" && confirm(`Remove the track "${t.name}"?`)) save(tracks => tracks.filter(x => x.id !== t.id));
   }));
+}
+
+// A line's tracks on a map filling the window, from Expand on its GPS Tracks map: the Ski Line Map's
+// look (the WildTour logo at the top, the base maps and layers in the bottom left corner, all
+// topoMap's), the line and its tracks drawn as on the small map, and in the bottom right corner the
+// line's name, vertical and aspect with "Expand in 3D" and "Exit" (back to the line's page).
+// Expand in 3D opens the 3D view (showSki3d) on satellite pictures, looking straight at the slope.
+const TRACK_TRACE = "#ececed"; // the line itself, under its tracks
+let lineBig = null; // { map, el }
+function lineFacts(l) {
+  const heights = [l.ft, ...(l.route || []).map(p => p.ft)].filter(h => h != null);
+  const vert = heights.length > 1 ? Math.round(Math.max(...heights) - Math.min(...heights)) : null;
+  const gain = Math.max(0, ...(l.tracks || []).map(t => t.gain ?? 0));
+  return {
+    vert: vert ? `${vert.toLocaleString()} ft vertical (${Math.round(Math.min(...heights)).toLocaleString()}–${Math.round(Math.max(...heights)).toLocaleString()} ft)`
+      : gain ? `↑ ${gain.toLocaleString()} ft on its GPS track` : l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : "Vertical not known",
+    aspect: l.aspect != null ? `${aspect8(l.aspect)}-facing (${Math.round(l.aspect)}°)${l.slope != null ? ` · ${Math.round(l.slope)}° slope` : ""}` : "Flat or unknown aspect",
+  };
+}
+function lineTrackShapes(l) {
+  const list = l.tracks || [];
+  return { path: skiPath(l), tracks: list.filter(t => t.coords?.length > 1).map(t => ({ t, color: TRACK_COLORS[list.indexOf(t) % TRACK_COLORS.length] })) };
+}
+function openLineBigMap() {
+  const l = loadSkiLines().find(x => x.id === LINE.id) ?? LINE;
+  if (lineBig) return;
+  const el = document.createElement("div");
+  el.id = "line-big";
+  el.innerHTML = '<div id="line-big-map" class="map" aria-label="Big map of this line and its GPS tracks"></div><div class="line-big-fade" aria-hidden="true"></div>';
+  document.body.append(el);
+  document.body.classList.add("skimap-full", "linemap-full");
+  document.documentElement.style.setProperty("--map-top", `${skiMapTop() + 8}px`);
+  const map = topoMap("line-big-map", "wasatch-line-bigmap-v1");
+  const { path, tracks } = lineTrackShapes(l);
+  lineBig = { map, el, l, tracks, hidden: new Set(), drawn: new Map() }; // hidden: tracks switched off, by id
+  skiLocateControl().addTo(map); // above + and −, as on the Ski Line Map
+  if (path.length > 1) L.polyline(path, { color: TRACK_TRACE, weight: 3, opacity: 0.8, dashArray: "6 6", interactive: false }).addTo(map);
+  L.circleMarker([l.lat, l.lon], { radius: 7, color: "#fff", weight: 2, fillColor: "#a3a5aa", fillOpacity: 1, interactive: false }).addTo(map);
+  tracks.forEach(({ t, color }) => lineBig.drawn.set(t.id, L.polyline(t.coords, { color, weight: 4, opacity: 0.95 }).bindTooltip(escHtml(t.name), { sticky: true }).addTo(map)));
+  const all = [...path, ...tracks.flatMap(({ t }) => t.coords)];
+  map.fitBounds(L.latLngBounds(all.length ? all : [[l.lat, l.lon]]).pad(0.15), { maxZoom: 16, animate: false });
+  // The line's name and facts, its tracks to switch on and off, and the ways out
+  const info = L.control({ position: "bottomright" });
+  info.onAdd = () => {
+    const div = L.DomUtil.create("div", "line-big-info");
+    L.DomEvent.disableClickPropagation(div);
+    L.DomEvent.disableScrollPropagation(div);
+    lineBigInfo(div, false);
+    lineBig.info2d = div;
+    return div;
+  };
+  info.addTo(map);
+  history.pushState({ backOk: true, lineBig: true }, "", location.href); // the phone's Back closes it
+}
+// The big map's box, in 2D or 3D: the line's name, vertical, aspect and GPS tracks (each with a
+// tick to show it or not, when there's more than one), then Expand in 3D or Back to 2D, and Back
+// (to the line's page)
+function lineBigInfo(div, in3d) {
+  const { l, tracks, hidden } = lineBig, f = lineFacts(l);
+  div.innerHTML = `<b>${escHtml(l.name)}</b><span>${escHtml(f.vert)}</span><span>${escHtml(f.aspect)}</span>
+    ${tracks.length ? `<span class="muted">${tracks.length} GPS track${tracks.length === 1 ? "" : "s"}</span>` : ""}
+    ${tracks.length > 1 ? `<div class="line-big-tracks">${tracks.map(({ t, color }) => `<label><input type="checkbox" data-track="${escHtml(t.id)}"${hidden.has(t.id) ? "" : " checked"}>
+      <i style="background:${color}"></i>${escHtml(t.name)}</label>`).join("")}</div>` : ""}
+    <div class="line-big-tools">${in3d ? '<button type="button" class="fav-btn" data-act="2d">Back to 2D</button>'
+      : '<button type="button" class="fav-btn" data-act="3d">Expand in 3D</button>'}
+    <button type="button" class="fav-btn" data-act="back">Back</button></div>`;
+  div.onclick = e => {
+    e.stopPropagation(); // not a map click
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (act === "back") closeLineBigMap();
+    if (act === "3d") lineBig3d(l, e.target);
+    if (act === "2d") showSki3d(false);
+  };
+  div.querySelectorAll("[data-track]").forEach(box => box.onchange = () => {
+    if (box.checked) lineBig.hidden.delete(box.dataset.track); else lineBig.hidden.add(box.dataset.track);
+    lineBigTracksShown();
+  });
+}
+// The tracks switched on, on the big map and in 3D, and their ticks in both boxes
+function lineBigTracksShown() {
+  const { map, drawn, hidden } = lineBig;
+  drawn.forEach((line, id) => (hidden.has(id) ? line.remove() : line.addTo(map)));
+  if (lineBig.info2d) lineBigInfo(lineBig.info2d, false);
+  if (ski3d && ski3dCtx?.from === map) ski3d.getSource("ski-lines")?.setData(ski3dCtx.lines());
+}
+function closeLineBigMap() {
+  if (!lineBig) return;
+  showSki3d(false);
+  skiStopLocating?.();
+  lineBig.map.remove();
+  lineBig.el.remove();
+  lineBig = null;
+  document.body.classList.remove("skimap-full", "linemap-full");
+  if (history.state?.lineBig) history.back();
+}
+window.addEventListener("popstate", () => { if (lineBig && !history.state?.lineBig) closeLineBigMap(); });
+// The line in 3D on satellite pictures, looking straight at the slope (the way opposite to where it faces), tilted
+function lineBig3d(l, button) {
+  const { path, tracks } = lineTrackShapes(l);
+  const all = [...path, ...tracks.flatMap(({ t }) => t.coords)];
+  const b = L.latLngBounds(all.length ? all : [[l.lat, l.lon]]).pad(0.3), c = b.getCenter();
+  const zoom = Math.min(15, lineBig.map.getBoundsZoom(b) - 1); // MapLibre's zoom is Leaflet's less one
+  showSki3d(true, {
+    from: lineBig.map, button, base: "Satellite", open: () => !!lineBig,
+    camera: { center: [c.lng, c.lat], zoom: zoom - 0.3, bearing: l.aspect != null ? (l.aspect + 180) % 360 : 0, pitch: 62 },
+    lines: () => ({ type: "FeatureCollection", features: [
+      ...(path.length > 1 ? [{ type: "Feature", properties: { color: TRACK_TRACE }, geometry: { type: "LineString", coordinates: path.map(([la, lo]) => [lo, la]) } }] : []),
+      ...tracks.filter(({ t }) => !lineBig?.hidden.has(t.id))
+        .map(({ t, color }) => ({ type: "Feature", properties: { color }, geometry: { type: "LineString", coordinates: t.coords.map(([la, lo]) => [lo, la]) } })),
+    ] }),
+    // The same box in the bottom right corner, with Back to 2D
+    info: div => lineBigInfo(div, true),
+  });
 }
 
 // The same chart for any resort: `rows` is its GFS forecast from the current hour, `history` the
@@ -6080,19 +7726,26 @@ function renderCharts(ahead) {
   tempOptions.plugins.tooltip.callbacks.label = ctx => `${ctx.dataset.label}: ${r0(ctx.parsed.y)}°F`;
   // The built-in legend can't show dash patterns, so the key under the chart in index.html replaces it
   tempOptions.plugins.legend.display = false;
+  const freezing = { label: "Freezing (32°F)", data: rows.map(() => 32), borderColor: "rgba(201,212,226,0.45)", borderWidth: 1, pointRadius: 0 };
   makeChart("chart-temp", {
     type: "line",
-    data: {
-      labels,
-      datasets: [
-        ...tempLocs.map(tempLine),
-        { label: "Freezing (32°F)", data: rows.map(() => 32), borderColor: "rgba(201,212,226,0.45)",
-          borderWidth: 1, pointRadius: 0 },
-      ],
-    },
+    data: { labels, datasets: [...(LINE ? [lineTempLine({ name: "Main point", ft: LINE.ft, rows }, rows, WARM, COLD)] : tempLocs.map(tempLine)), freezing] },
     options: tempOptions,
     plugins: shade,
   });
+  // A ski line's page: its highest and lowest points join the main point once their forecasts are in
+  if (LINE) {
+    const main = { name: "Main point", ft: LINE.ft, rows };
+    lineTempShown = [main];
+    drawLineTempKey();
+    lineTempExtras().then(extra => {
+      if (!extra.length || !charts["chart-temp"]) return;
+      lineTempShown = [main, ...extra].sort((a, b) => (b.ft ?? 0) - (a.ft ?? 0));
+      redrawLineTemps(rows, WARM, COLD, freezing);
+      drawLineTempKey();
+    });
+    lineTempRedraw = () => redrawLineTemps(rows, WARM, COLD, freezing);
+  }
 
   // On a ski line's page the wind chart starts 14 days back: the model's record of those days (wind,
   // gusts and direction), then today and the forecast, in a box that scrolls sideways and opens on today
@@ -7444,7 +9097,8 @@ document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener
   // Keep the tab in the address, so a reload or a switch of resort comes back to it. Picking a
   // tab is a step in the browser's history, so Back returns to the tab before; a tab opened by
   // the address itself or by Back/Forward only rewrites the current step.
-  const url = location.pathname + location.search + (view === "forecast" ? "" : `#${view}`);
+  // The site's plain address opens the Ski Line Map, so the Forecast tab there takes Alta's own address
+  const url = location.pathname + (view === "forecast" && !location.search ? "?area=alta" : location.search) + (view === "forecast" ? "" : `#${view}`);
   if (restoringView || url === location.pathname + location.search + location.hash) {
     history.replaceState(history.state, "", url);
   } else {
@@ -7467,39 +9121,43 @@ if (POINT || AREA_KEY !== "alta") document.querySelector('.tab[data-view="machin
 // page opened from a link is when the link was on this site (its referrer). The button goes back
 // when that is so; when going back would leave the site it opens Alta's Forecast tab instead, and
 // it is greyed out only when that is already what is showing.
+// The home page is the Ski Line Map: the site's plain address, with nothing after it, opens there
+// (Alta's forecast is at ?area=alta). When going back would leave the site, Back opens the Ski Line Map.
 let restoringView = false; // true while a tab is opened from the address, not by a click
 if (!history.state || history.state.backOk === undefined) {
   let fromHere = false;
   try { fromHere = !!document.referrer && new URL(document.referrer).origin === location.origin; } catch { /* no referrer */ }
   history.replaceState({ ...(history.state || {}), backOk: fromHere }, "");
 }
-// Alta's Forecast tab is showing: the Alta page (the default when no resort is named) with no tab in the address
-const onAltaForecast = () => !POINT && AREA_KEY === "alta" && !location.hash;
+// The plain address: this page is the home page, whose tab with none named is the Ski Line Map
+const onHomePage = () => !location.search;
+const onHome = () => onHomePage() && (!location.hash || location.hash === "#skimap");
 function updateBack() {
-  const stuck = !history.state?.backOk && onAltaForecast();
+  const stuck = !history.state?.backOk && onHome();
   document.querySelectorAll("button.back").forEach(b => {
     b.disabled = stuck;
-    b.title = history.state?.backOk || stuck ? "Back" : "Back to the Alta forecast";
+    b.title = history.state?.backOk || stuck ? "Back" : "Back to the Ski Line Map";
   });
 }
 document.querySelectorAll("button.back").forEach(b => b.addEventListener("click", () => {
   if (history.state?.backOk) history.back();
-  else if (onAltaForecast()) return;
-  // Already on Alta's page, on another tab: switch to its Forecast tab without reloading
-  else if (!POINT && AREA_KEY === "alta") document.querySelector('.tab[data-view="forecast"]').click();
-  else location.href = location.pathname + "?area=alta";
+  else if (onHome()) return;
+  // Already on the home page, on another tab: switch to the Ski Line Map without reloading
+  else if (onHomePage()) document.querySelector('.tab[data-view="skimap"]').click();
+  else location.href = location.pathname;
 }));
-// Opens the tab the address names (#models, #map …, or the Forecast tab with none), without
-// adding a history step. #cams on a resort without cams stays on the Forecast tab.
+// Opens the tab the address names (#models, #map …), without adding a history step. With none
+// named, the home page opens the Ski Line Map and a resort's page (?area=…) its Forecast tab.
+// #cams on a resort without cams stays on the Forecast tab.
 function openViewFromAddress() {
   const btn = (location.hash.length > 1 && document.querySelector(`.tab[data-view="${CSS.escape(location.hash.slice(1))}"]`))
-    || document.querySelector('.tab[data-view="forecast"]');
+    || document.querySelector(`.tab[data-view="${onHomePage() ? "skimap" : "forecast"}"]`);
   restoringView = true;
   try { btn.click(); } finally { restoringView = false; }
 }
 // Back and Forward between tabs of this page
 window.addEventListener("popstate", () => { openViewFromAddress(); updateBack(); });
-if (location.hash) openViewFromAddress();
+if (location.hash || onHomePage()) openViewFromAddress();
 updateBack();
 
 // ---------- National Weather Service ----------

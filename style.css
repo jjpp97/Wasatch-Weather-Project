@@ -189,8 +189,9 @@ body.global-mode .loc-row, body.global-mode .tabs[data-area-pages], body.global-
 .save-warning { margin: 10px 0; }
 .ski-backup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 4px 0 16px; }
 .ski-backup label { display: inline-block; }
-.ski-sync { margin: 4px 0 8px; }
+.ski-sync { margin: 0 0 12px; }
 .ski-sync summary { cursor: pointer; }
+.ski-sync summary .ski-sync-now { margin: 0 0 0 8px; padding: 2px 10px; vertical-align: middle; }
 .ski-sync[open] summary { margin-bottom: 8px; }
 .ski-sync .fav-btn { margin: 0 6px 6px 0; }
 .sync-steps { margin: 0 0 8px; padding-left: 20px; color: var(--muted); }
@@ -266,7 +267,67 @@ body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-heigh
   background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4);
 }
 .slope-key span { display: flex; align-items: center; gap: 6px; }
-.slope-key i { width: 14px; height: 10px; border-radius: 2px; opacity: 0.8; }
+.slope-key i { width: 14px; height: 10px; border-radius: 2px; opacity: 0.8; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25); }
+/* The Ski Line Map's "where am I" button (skiLocateControl in app.js): grey, blue while it follows */
+.ski-locate a { display: flex; align-items: center; justify-content: center; color: #444; }
+.ski-locate a.finding, .ski-3d-btn a.finding { color: #1a73e8; animation: locate-pulse 1s ease-in-out infinite alternate; }
+/* The 3D view (showSki3d in app.js): laid over the flat map, the same size, its controls in the same corner */
+.ski-3d-btn a, .ski-3d-back button { display: flex; align-items: center; justify-content: center; color: #333; font: 800 0.78rem/1 var(--body); letter-spacing: 0.02em; }
+#ski-map-3d { position: fixed; inset: 0; z-index: 0; width: 100%; height: 100vh; height: 100dvh; background: #c9dcec; }
+#ski-map-3d .maplibregl-ctrl-bottom-left { padding-bottom: 6px; }
+#ski-map-3d .maplibregl-ctrl-group button { width: 34px; height: 34px; }
+/* The 3D moving buttons, two across: the compass, turn left / right, tilt up / down, zoom in / out */
+#ski-map-3d .ski-3d-move { display: grid; grid-template-columns: 34px 34px; }
+#ski-map-3d .ski-3d-move button { display: flex; align-items: center; justify-content: center; color: #333; border-top: 1px solid #ddd; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#ski-map-3d .ski-3d-move button:nth-child(even) { border-right: 1px solid #ddd; }
+#ski-map-3d .ski-3d-move .ski-3d-compass { grid-column: span 2; width: 68px; border-top: 0; }
+#ski-map-3d .ski-3d-move .ski-3d-compass svg { transition: transform 0.1s linear; }
+#ski-map-3d .ski-3d-move b { font: 700 1.2rem/1 var(--body); }
+/* The 3D view's Layers button and its list (ski3dLayersControl), and its bottom right boxes */
+#ski-map-3d .ski-3d-layers { color: #333; }
+#ski-map-3d .ski-3d-layers-btn { display: flex; align-items: center; justify-content: center; }
+.ski-3d-layers-list { display: grid; gap: 3px; padding: 6px 10px 8px; font: 0.8rem/1.3 var(--body); color: #222; max-height: 50vh; overflow-y: auto; }
+.ski-3d-layers-list label { display: flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.ski-3d-layers-list hr { width: 100%; margin: 3px 0; border: 0; border-top: 1px solid #ddd; }
+#ski-map-3d .ski-3d-boxes { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+#ski-map-3d .ski-3d-boxes:empty { display: none; }
+.ski3d-pin { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.ski3d-label { font: 600 0.78rem/1.2 var(--body); color: #fff; background: rgba(20, 21, 23, 0.85); padding: 2px 6px; border-radius: 3px; white-space: nowrap; }
+.ski3d-labels-off .ski3d-label { display: none; } /* zoomed out, where names would pile up */
+.ski3d-pop { display: grid; gap: 4px; color: #222; font: 0.82rem/1.3 var(--body); }
+.ski3d-pop .muted { color: #555; }
+.ski3d-pop-tools { display: flex; gap: 6px; margin-top: 4px; }
+.ski-locate a.on { color: #1a73e8; }
+@keyframes locate-pulse { to { opacity: 0.35; } }
+/* The sun layers' boxes (sunLayer in app.js): the day, and the time slider or the hours' colour scale */
+.sun-box .sun-day { font: inherit; padding: 1px 2px; max-width: 9.5em; }
+.sun-box .sun-time { width: 100%; margin: 2px 0 0; }
+.sun-box .sun-now { font-size: 0.72rem; }
+.sun-ramp { height: 8px; border-radius: 2px; margin-top: 3px; }
+.sun-ramp-labels { display: flex; justify-content: space-between; font-size: 0.66rem; color: #444; }
+.sun-box .slope-zoom:empty { display: none; }
+.sat-row { display: flex; align-items: center; gap: 4px; }
+.sat-row select { font: inherit; max-width: 15.5em; padding: 2px; }
+.sat-step { font: 700 0.95rem/1 var(--body); width: 24px; height: 24px; padding: 0; border: 1px solid #bbb; border-radius: 4px; background: #fff; color: #222; cursor: pointer; }
+.sat-step:disabled { opacity: 0.35; cursor: default; }
+/* The avalanche danger layer (avyDangerLayer in app.js): its small key in the bottom right, and the "?"
+   over zones whose weak layers aren't known */
+.avy-key {
+  display: grid; gap: 3px; padding: 4px 6px; font: 0.62rem/1.1 var(--body); color: #222;
+  background: rgba(255, 255, 255, 0.9); border-radius: 5px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+.avy-key b { font-size: 0.64rem; }
+.avy-key-row { display: flex; align-items: center; gap: 2px; }
+.avy-key-row > i { width: 13px; height: 11px; border-radius: 2px; font: 700 0.56rem/11px var(--body); font-style: normal; text-align: center; color: #222; }
+.avy-key-row > i:nth-child(5) { color: #fff; }
+.avy-key-row > i.nr { background: #8a8c90; color: #fff; }
+.avy-key-row span { display: flex; align-items: center; gap: 2px; margin-right: 5px; }
+.avy-key-row span i { font-style: normal; font-weight: 900; width: 10px; text-align: center; }
+.avy-key-row .x { color: #e0001b; }
+.avy-key-row .q { color: #9a9ca0; }
+.avy-unknown { display: flex; align-items: center; justify-content: center; }
+.avy-unknown span { font: 800 1em/1 var(--body); color: rgba(235, 236, 238, 0.9); text-shadow: 0 0 2px rgba(0, 0, 0, 0.25); pointer-events: none; }
+.slope-key .aspect-key { display: grid; grid-template-columns: auto auto; gap: 3px 10px; }
 .slope-zoom { color: #555; font-size: 0.7rem; }
 /* The Ski Line Map's "Dots show" box (between + / − and the layer switcher) and its key in the
    bottom right corner (skiDotsControl, drawSkiLegend in app.js), in the slope key's style */
@@ -371,7 +432,20 @@ body.map-mode footer { display: none; }
 .leaflet-tooltip.ski-label { font: 600 0.78rem/1.2 inherit; color: #fff; background: rgba(20, 21, 23, 0.85); border: 0; box-shadow: none; padding: 2px 6px; }
 .leaflet-tooltip.ski-label::before { display: none; }
 .ski-labels-off .leaflet-tooltip.ski-label { visibility: hidden; } /* names overlapping when zoomed out (layoutSkiPins) */
-.leaflet-marker-icon.ski-pin-hidden { display: none; } /* a marker grouped under another of the same condition */
+.leaflet-marker-icon.ski-pin-hidden { display: none; }
+/* Weekend weather mode (skiWeekendIcon in app.js): Saturday's and Sunday's symbols over the danger dot */
+.ski-wx { display: flex; flex-direction: column; align-items: center; gap: 1px; }
+.ski-wx-days { display: flex; gap: 1px; padding: 0 2px; font-size: 13px; line-height: 17px; border-radius: 5px; background: rgba(20, 21, 23, 0.55); white-space: nowrap; }
+.ski-zone-mark .ski-wx-days { background: rgba(20, 21, 23, 0.78); outline: 1px solid rgba(255, 255, 255, 0.35); } /* a zone's, not a line's */
+.ski-wx-col { display: flex; flex-direction: column; align-items: center; min-width: 19px; line-height: 14px; }
+.ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
+.ski-wx-off .ski-wx-days { visibility: hidden; }
+.ski-weekend-dates { padding: 4px 8px; font: 0.75rem/1.2 var(--body); color: #222; background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4); white-space: nowrap; } /* shared with nearby lines, zoomed out (skiWxShare) */
+.ski-wx-group { position: absolute; transform: translate(-50%, -100%); pointer-events: none; }
+.ski-wx-group .ski-wx-days { background: rgba(20, 21, 23, 0.72); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+.ski-wx-day { color: #ececed; font: 700 10px/17px var(--body); margin-right: 2px; }
+.ski-wx-wait { color: #ececed; font: 700 11px/17px var(--body); padding: 0 3px; }
+.ski-legend .ski-wx-key { font-size: 0.72rem; } /* a marker grouped under another of the same condition */
 .ski-pop { display: grid; gap: 6px; min-width: 220px; }
 /* A new or changed line's window: a strip along the bottom of the map, at most a third of its height,
    its sections side by side and scrolled sideways (skiSheet in app.js) */
@@ -387,6 +461,8 @@ body.map-mode footer { display: none; }
 .ski-sheet-part .fav-name { width: 100%; box-sizing: border-box; }
 .ski-sheet-part .ski-chips { margin-bottom: 0; }
 .ski-sheet .ski-save { color: #fff; background: #3d8b5a; border-color: #3d8b5a; }
+.ski-sheet .ski-just-forecast { color: #fff; background: #2f7de1; border-color: #2f7de1; }
+.ski-sheet .ski-just-forecast[hidden] { display: none; }
 .ski-sheet-scroll {
   position: absolute; top: 50%; z-index: 2; width: 30px; height: 30px; margin-top: -15px; padding: 0; cursor: pointer;
   font: 1.2rem/1 var(--body); color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 50%;
@@ -441,6 +517,11 @@ body.map-mode footer { display: none; }
 .pin-switch input:focus-visible + .pin-track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .pin-switch:has(input:disabled) { opacity: 0.45; cursor: default; }
 .fav-tools .pin-switch { margin-left: 4px; }
+/* A ski line's temperature chart: Temperature ⟷ Feels like, the side showing brighter */
+.temp-feels-switch { margin: 0 0 8px; }
+.temp-feels-switch > span:first-child, .temp-feels-switch:has(input:checked) > span:last-child { color: var(--text); font-weight: 600; }
+.temp-feels-switch:has(input:checked) > span:first-child { color: var(--muted); font-weight: 400; }
+.temp-feels-switch input:checked + .pin-track { background: #6c8fd6; }
 /* "Skied": a little skier, very dark until clicked, then light with a green ✓ Skied beside it
    (skiedToggle in app.js), always side by side with the Show on map switch (.line-marks) */
 .line-marks { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
@@ -533,6 +614,27 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 .track-vert { color: var(--text); font-variant-numeric: tabular-nums; }
 .line-tracks .track-download { padding: 2px 10px; }
 .track-map { height: 340px; margin: 4px 0 10px; border: 1px solid var(--border); border-radius: 10px; background: #0f1012; isolation: isolate; }
+.track-map .track-expands { display: flex; gap: 6px; }
+.track-map .track-expand { padding: 4px 10px; font-size: 0.8rem; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4); }
+/* A line's tracks on a big map (openLineBigMap in app.js): over the whole window, like the Ski Line Map
+   (body.skimap-full gives the logo and header), its name, facts and buttons in the bottom right */
+#line-big { position: fixed; inset: 0; z-index: 5; background: #0f1012; }
+#line-big-map { position: absolute; inset: 0; height: auto; min-height: 0; border: 0; border-radius: 0; }
+#line-big .line-big-fade {
+  position: absolute; top: 0; left: 0; right: 0; height: calc(var(--map-top, 90px) - 14px); z-index: 1000; pointer-events: none;
+  background: linear-gradient(rgba(20, 21, 23, 0.65), rgba(20, 21, 23, 0));
+}
+.line-big-info {
+  display: grid; gap: 2px; max-width: 260px; padding: 8px 10px; font: 0.78rem/1.3 var(--body); color: #222;
+  background: rgba(255, 255, 255, 0.94); border-radius: 8px; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
+}
+.line-big-info b { font-size: 0.92rem; }
+.line-big-info .muted { color: #666; }
+.line-big-tools { display: flex; gap: 6px; margin-top: 6px; }
+.line-big-tracks { display: grid; gap: 2px; margin-top: 2px; max-height: 30vh; overflow-y: auto; }
+.line-big-tracks label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.line-big-tracks i { flex: none; width: 14px; height: 4px; border-radius: 2px; }
+.line-big-tools .fav-btn { padding: 4px 10px; color: #fff; background: #2a2c30; border-color: #2a2c30; }
 .track-map.drawing { cursor: crosshair; outline: 2px solid var(--avy-spot); outline-offset: 1px; }
 .track-map.drawing .leaflet-interactive { cursor: crosshair; }
 .track-tools, .track-draw { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
