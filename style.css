@@ -325,6 +325,18 @@ body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-heigh
 .avy-key-row span i { font-style: normal; font-weight: 900; width: 10px; text-align: center; }
 .avy-key-row .x { color: #e0001b; }
 .avy-key-row .q { color: #9a9ca0; }
+/* SNOTEL (snotelLayer in app.js): a dot per station, its percent of normal printed on it close in */
+.snotel-dot { position: absolute; transform: translate(-50%, -50%); border: 1.5px solid #141517; border-radius: 50%; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45); cursor: pointer; }
+.snotel-dot.with-pct { border-radius: 4px; padding: 1px 4px; font: 700 10px/13px var(--body); color: #141517; white-space: nowrap; }
+.snotel-pop { display: grid; gap: 4px; font: 0.8rem/1.35 var(--body); color: #222; min-width: 200px; }
+.snotel-pop .muted { color: #666; }
+.snotel-pct { justify-self: start; padding: 2px 8px; border-radius: 5px; font-weight: 700; color: #141517; }
+.snotel-pop table { border-collapse: collapse; }
+.snotel-pop td { padding: 1px 0; }
+.snotel-pop td + td { padding-left: 10px; text-align: right; font-weight: 600; }
+.snotel-key-row { display: grid; grid-template-columns: auto auto; gap: 2px 8px; }
+.snotel-key-row span { display: flex; align-items: center; gap: 4px; }
+.snotel-key-row i { width: 10px; height: 10px; border-radius: 50%; border: 1px solid #141517; }
 .avy-unknown { display: flex; align-items: center; justify-content: center; }
 .avy-unknown span { font: 800 1em/1 var(--body); color: rgba(235, 236, 238, 0.9); text-shadow: 0 0 2px rgba(0, 0, 0, 0.25); pointer-events: none; }
 .slope-key .aspect-key { display: grid; grid-template-columns: auto auto; gap: 3px 10px; }
@@ -440,6 +452,9 @@ body.map-mode footer { display: none; }
 .ski-wx-col { display: flex; flex-direction: column; align-items: center; min-width: 19px; line-height: 14px; }
 .ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
 .ski-wx-off .ski-wx-days { visibility: hidden; }
+.ski-expand-3d { margin-left: 6px; padding: 2px 9px; color: #fff; background: #2f7de1; border-color: #2f7de1; } /* a line's panel, after its last storm */
+.ski-storm { color: #9fd8ff; font: 700 11px/17px var(--body); padding: 0 3px; white-space: nowrap; } /* Line last storm */
+.ski-storm b { color: #ececed; font-weight: 600; }
 .ski-weekend-dates { padding: 4px 8px; font: 0.75rem/1.2 var(--body); color: #222; background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4); white-space: nowrap; } /* shared with nearby lines, zoomed out (skiWxShare) */
 .ski-wx-group { position: absolute; transform: translate(-50%, -100%); pointer-events: none; }
 .ski-wx-group .ski-wx-days { background: rgba(20, 21, 23, 0.72); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
@@ -749,6 +764,7 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 }
 .burger svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 .menu-list .tab { display: block; text-decoration: none; border: 0; border-radius: 8px; padding: 9px 12px; text-align: left; background: transparent; white-space: nowrap; }
+.menu-list .tab[hidden] { display: none; } /* kept for old links only (the Map, Lists), not shown */
 .menu-list .tab:hover, .menu-list .tab.active { background: rgba(255, 255, 255, 0.07); color: var(--text); }
 .menu-list a.tab.active::after { content: "✓"; float: right; margin-left: 14px; color: var(--accent); } /* the location being shown */
 

@@ -1567,9 +1567,12 @@ function topoMap(elId, viewKey, between = null) {
   const avy = avyDangerLayer(map);
   // Where the sun reaches at a time, with the terrain's own shadows, and the hours of sun in a day (sunLayer)
   const sun = sunLayer(map, "sun"), sunHours = sunLayer(map, "hours");
+  // Every SNOTEL station, coloured by today's snow water as a percent of normal (snotelLayer)
+  const snotel = snotelLayer(map);
   const overlays = { "Recent satellite": sat, "Contour lines": contours, "Slope angle": slope, "Slope aspect": aspect,
-    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy };
+    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy, SNOTEL: snotel };
   if (view.avy) avy.addTo(map);
+  if (view.snotel) snotel.addTo(map);
   if (view.sun) sun.addTo(map);
   if (view.sunHours) sunHours.addTo(map);
   if (view.sat) sat.addTo(map);
@@ -1596,12 +1599,17 @@ function topoMap(elId, viewKey, between = null) {
     div.title = AVY_KEY_TITLE;
     return div;
   };
+  // SNOTEL's colours, small, in the bottom right corner too
+  const snotelKey = L.control({ position: "bottomright" });
+  snotelKey.onAdd = () => { const div = L.DomUtil.create("div", "avy-key snotel-key"); div.innerHTML = snotelKeyHtml(); return div; };
   const shaded = () => map.hasLayer(slope) || map.hasLayer(aspect);
   const showKey = () => {
     key.remove();
     if (shaded()) key.addTo(map);
     avyKey.remove();
     if (map.hasLayer(avy)) avyKey.addTo(map);
+    snotelKey.remove();
+    if (map.hasLayer(snotel)) snotelKey.addTo(map);
   };
   map.on("zoomend", () => { if (shaded()) showKey(); });
   let base = bases[view.base] ? view.base : "Topo";
@@ -1610,7 +1618,7 @@ function topoMap(elId, viewKey, between = null) {
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
-        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours) }));
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel) }));
     } catch { /* not saved */ }
   };
   map.on("moveend", save);
@@ -1623,7 +1631,7 @@ function topoMap(elId, viewKey, between = null) {
   const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
   // Every layer, in the 2D order (bottom to top), whether it's on, and how 3D draws it: raster tiles,
   // or "sun" / "hours" / "avy", which the 3D view draws itself. Recent satellite only once a pass is picked.
-  const byId = { sat, contours, slope, aspect, sun, hours: sunHours, avy };
+  const byId = { sat, contours, slope, aspect, sun, hours: sunHours, avy, snotel };
   map.layers3d = () => ({
     base,
     bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l._url])),
@@ -1636,6 +1644,7 @@ function topoMap(elId, viewKey, between = null) {
       { id: "sun", name: "Sun and shade", kind: "sun", opacity: 0.6 },
       { id: "hours", name: "Sun hours", kind: "hours", opacity: 0.62 },
       { id: "avy", name: "Avalanche danger", kind: "avy" },
+      { id: "snotel", name: "SNOTEL", kind: "snotel" },
     ].map(o => ({ ...o, on: map.hasLayer(byId[o.id]) })).filter(o => o.kind || o.tiles),
   });
   // Back from 3D: its base map and layers, as they were left there, and the sun layers drawn for
@@ -1746,6 +1755,151 @@ function satLayer(map) {
   layer.on("remove", () => { box.remove(); div = null; map.off("moveend", ask); });
   return layer;
 }
+
+// ---------- SNOTEL (a topoMap layer) ----------
+// Every active NRCS SNOTEL station in the West, coloured by today's snow water equivalent (SWE) as a
+// percent of its median for the date (NRCS's "normal"), from NRCS's public data service (AWDB), which
+// browsers may read directly. The stations come in one download (kept a week); the readings (the
+// last 8 days of SWE with each day's median, and snow depth) come a state at a time, as the server
+// only gives them so, slowly: the states in view first, two at a time, each kept for a few hours.
+// Shared by the 2D layer and the 3D view (snotelListen tells both when a state's readings arrive).
+const AWDB = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1";
+const SNOTEL_BANDS = [ // percent of median: up to `below`, its colour (NRCS's usual steps)
+  { below: 50, hex: "#c0392b", label: "<50%" }, { below: 70, hex: "#f39c32", label: "50–69%" },
+  { below: 90, hex: "#f7dc4a", label: "70–89%" }, { below: 110, hex: "#4caf50", label: "90–109%" },
+  { below: 130, hex: "#5fd3f3", label: "110–129%" }, { below: 150, hex: "#2f7de1", label: "130–149%" },
+  { below: Infinity, hex: "#1f3fa6", label: "150%+" },
+];
+const SNOTEL_NONE = "#8a8c90";
+const snotelHex = pct => (pct == null ? SNOTEL_NONE : SNOTEL_BANDS.find(b => pct < b.below).hex);
+let snotelStations = null; // promise of [{ triplet, id, name, state, lat, lon, ft }]
+const snotelObs = new Map();    // triplet -> reading (snotelReading), or null when there's none
+const snotelStates = new Map(); // state -> promise, once asked for
+const snotelListeners = new Set();
+const snotelListen = fn => { snotelListeners.add(fn); return () => snotelListeners.delete(fn); };
+async function snotelCached(key, url, keepMs) {
+  const saved = await cacheGet(`snotel:${key}`);
+  if (saved && Date.now() < saved.until) return saved.data;
+  const data = await apiJson(url, { cache: "no-store" });
+  await cacheSet(`snotel:${key}`, { until: Date.now() + keepMs, data });
+  return data;
+}
+function snotelStationList() {
+  snotelStations ??= snotelCached("stations", `${AWDB}/stations?` + new URLSearchParams({ stationTriplets: "*:*:SNTL", activeOnly: true,
+    returnForecastPointMetadata: false, returnReservoirMetadata: false, returnStationElements: false }), 7 * 24 * HOUR_MS)
+    .then(list => list.filter(s => s.latitude != null).map(s => ({ triplet: s.stationTriplet, id: s.stationId, name: s.name, state: s.stateCode,
+      lat: s.latitude, lon: s.longitude, ft: s.elevation })))
+    .catch(err => { snotelStations = null; throw err; });
+  return snotelStations;
+}
+// One station's reading from its days: the latest SWE with that day's median, the percent of
+// median, the change over a day and a week, snow depth, and the season's median peak
+function snotelReading(entry) {
+  const el = code => entry.data?.find(d => d.stationElement?.elementCode === code);
+  const swe = el("WTEQ"), depth = el("SNWD");
+  const days = (swe?.values || []).filter(v => v.value != null);
+  const now = days.at(-1);
+  if (!now) return null;
+  const back = n => days.find(v => v.date === dayInput(new Date(new Date(now.date + "T12:00").getTime() - n * 864e5)))?.value;
+  const peak = swe.timingCentralTendencies?.medianPeak;
+  return {
+    date: now.date, swe: now.value, median: now.median ?? null,
+    pct: now.median > 0 ? (now.value / now.median) * 100 : null,
+    day: back(1) != null ? now.value - back(1) : null, week: back(7) != null ? now.value - back(7) : null,
+    depth: (depth?.values || []).filter(v => v.value != null).at(-1)?.value ?? null,
+    peak: peak ? { value: peak.value, date: new Date(2001, peak.month - 1, peak.day).toLocaleDateString([], { month: "short", day: "numeric" }) } : null,
+  };
+}
+let snotelBusy = 0;
+const snotelQueue = [];
+function snotelState(state) {
+  if (!snotelStates.has(state)) {
+    snotelStates.set(state, new Promise(done => {
+      snotelQueue.push(async () => {
+        const today = localDay(), begin = new Date(today.getTime() - 8 * 864e5);
+        try {
+          const data = await snotelCached(`state:${state}:${dayInput(today)}`, `${AWDB}/data?` + new URLSearchParams({
+            stationTriplets: `*:${state}:SNTL`, elements: "WTEQ,SNWD", duration: "DAILY", beginDate: dayInput(begin), endDate: dayInput(today),
+            centralTendencyType: "MEDIAN", returnFlags: false, returnOriginalValues: false, returnSuspectData: false }), 4 * HOUR_MS);
+          data.forEach(entry => snotelObs.set(entry.stationTriplet, snotelReading(entry)));
+        } catch (err) { console.warn(`SNOTEL readings unavailable for ${state}`, err); snotelStates.delete(state); }
+        snotelListeners.forEach(fn => fn(state));
+        done();
+      });
+      snotelNext();
+    }));
+  }
+  return snotelStates.get(state);
+}
+function snotelNext() {
+  while (snotelBusy < 2 && snotelQueue.length) {
+    snotelBusy++;
+    snotelQueue.shift()().finally(() => { snotelBusy--; snotelNext(); });
+  }
+}
+// The states with stations near a view (bounds), nearest its middle first, asked for
+async function snotelLoadNear(bounds, mid) {
+  const near = (await snotelStationList()).filter(s => bounds.contains([s.lat, s.lon]));
+  const dist = new Map();
+  near.forEach(s => { const d = mid.distanceTo([s.lat, s.lon]); if (!dist.has(s.state) || d < dist.get(s.state)) dist.set(s.state, d); });
+  [...dist].sort((a, b) => a[1] - b[1]).forEach(([state]) => snotelState(state));
+}
+const snotelInches = v => (v == null ? "–" : `${r1(v)}"`);
+const snotelChange = v => (v == null ? "–" : `${v > 0 ? "+" : ""}${r1(v)}"`);
+function snotelPopupHtml(s) {
+  const o = snotelObs.get(s.triplet);
+  const pct = o?.pct != null ? `${Math.round(o.pct)}%` : "–";
+  return `<div class="snotel-pop"><b>${escHtml(s.name)}</b> <span class="muted">SNOTEL · ${s.ft != null ? `${Math.round(s.ft).toLocaleString()} ft` : ""}</span>
+    ${o === undefined ? '<div class="muted">Loading its readings…</div>' : !o ? '<div class="muted">No reading right now.</div>' : `
+    <div class="snotel-pct" style="background:${snotelHex(o.pct)}">${pct} of normal</div>
+    <table><tr><td>Snow water (SWE)</td><td>${snotelInches(o.swe)}</td></tr>
+      <tr><td>Normal for the date</td><td>${snotelInches(o.median)}</td></tr>
+      <tr><td>Snow depth</td><td>${o.depth == null ? "–" : `${Math.round(o.depth)}"`}</td></tr>
+      <tr><td>SWE change, 1 day / 7 days</td><td>${snotelChange(o.day)} / ${snotelChange(o.week)}</td></tr>
+      ${o.peak ? `<tr><td>Normal peak</td><td>${snotelInches(o.peak.value)} around ${o.peak.date}</td></tr>` : ""}</table>
+    <div class="muted small">Reading for ${new Date(o.date + "T12:00").toLocaleDateString([], { month: "short", day: "numeric" })}</div>`}
+    <a href="https://wcc.sc.egov.usda.gov/nwcc/site?sitenum=${encodeURIComponent(s.id)}" target="_blank" rel="noopener">NRCS station page</a></div>`;
+}
+// The 2D layer: a dot per station, its percent printed on it close in (zoom 9 and in)
+function snotelLayer(map) {
+  const group = L.layerGroup();
+  const marks = new Map(); // triplet -> marker
+  const icon = s => {
+    const o = snotelObs.get(s.triplet), close = map.getZoom() >= 9;
+    const text = close && o?.pct != null ? `${Math.round(o.pct)}%` : "";
+    const size = text ? 0 : map.getZoom() >= 7 ? 11 : 8;
+    return L.divIcon({ className: "", iconSize: null, iconAnchor: [0, 0],
+      html: `<div class="snotel-dot${text ? " with-pct" : ""}" style="background:${snotelHex(o?.pct)};${size ? `width:${size}px;height:${size}px` : ""}">${text}</div>` });
+  };
+  const restyle = () => marks.forEach((m, triplet) => m.setIcon(icon(m.snotel)));
+  const load = () => { if (map.hasLayer(group)) snotelLoadNear(map.getBounds().pad(0.2), map.getCenter()).catch(() => {}); };
+  let unlisten = null;
+  group.on("add", async () => {
+    let list;
+    try { list = await snotelStationList(); } catch { return; }
+    if (!map.hasLayer(group)) return;
+    if (!marks.size) {
+      list.forEach(s => {
+        const m = L.marker([s.lat, s.lon], { icon: icon(s), keyboard: false, bubblingMouseEvents: false, zIndexOffset: -100 })
+          .bindPopup(() => snotelPopupHtml(s), { className: "snotel-popup", maxWidth: 260 })
+          .bindTooltip(escHtml(s.name), { direction: "top", offset: [0, -8] });
+        m.snotel = s;
+        m.addTo(group);
+        marks.set(s.triplet, m);
+      });
+    }
+    unlisten = snotelListen(restyle);
+    restyle();
+    load();
+  });
+  group.on("remove", () => { unlisten?.(); unlisten = null; });
+  map.on("zoomend", () => { if (map.hasLayer(group)) restyle(); });
+  map.on("moveend", load);
+  return group;
+}
+const snotelKeyHtml = () => `<b>SNOTEL snow water</b><span class="muted">% of normal for the date</span>
+  <div class="snotel-key-row">${SNOTEL_BANDS.map(b => `<span><i style="background:${b.hex}"></i>${b.label}</span>`).join("")}
+  <span><i style="background:${SNOTEL_NONE}"></i>No reading</span></div>`;
 
 // ---------- Sun and shade, and sun hours (topoMap layers) ----------
 // Where the sun reaches, with the shadows the terrain itself casts: a spot is in sun when it faces
@@ -2575,8 +2729,13 @@ function closeSkiPanel() {
 
 // A circle for a spot on the map, filled with the danger color, with a red slash where a
 // persistent slab covers it; grey until the forecast has loaded
-// The line markers' size on the Ski Line Map, a little smaller as the map zooms out
-const skiPinSize = () => { const z = skiMap?.getZoom() ?? 14; return z >= 13 ? 16 : z >= 11 ? 15 : z >= 8 ? 13 : 11; };
+// The line markers' size on the Ski Line Map, a little smaller as the map zooms out. Markers with
+// weather over the dot (`weather`: the line weather modes' lines, and the zone modes' zones) keep
+// the smaller sizes; plain dots stay a bit bigger zoomed out.
+const skiPinSize = (weather = LINE_STRIP_MODES.includes(skiDotMode)) => {
+  const z = skiMap?.getZoom() ?? 14;
+  return weather ? (z >= 13 ? 16 : z >= 11 ? 15 : z >= 8 ? 13 : 11) : (z >= 13 ? 16 : z >= 11 ? 16 : z >= 8 ? 15 : 13);
+};
 const skiPinIcon = (size, level = null, pwl = false, color = null) => L.divIcon({
   className: "",
   html: `<div class="ski-pin${pwl ? " pwl" : ""}" style="width:${size}px;height:${size}px;background:${color ?? (level == null ? "#a3a5aa" : avyFill(level))}" aria-hidden="true"></div>`,
@@ -2591,9 +2750,25 @@ const skiPinIcon = (size, level = null, pwl = false, color = null) => L.divIcon(
 // "nextsun", the next day (any day, from today on) that's sunny or partly cloudy at the line, its
 // day and symbol over the danger dot (today's danger: avalanche forecasts only go a day ahead)
 const SKI_DOTS_KEY = "wasatch-ski-dots-v1", SKIED_HEX = "#3b82f6", UNSKIED_HEX = "#ff5c9a";
-const SKI_WX_MODES = ["weekend", "nextsun"];
+const SKI_WX_MODES = ["weekend", "nextsun"]; // the line modes showing forecast days (skiLineDays)
+// Line modes with something over the dot: those, and "laststorm", each line's last storm (its dates
+// and snow at its main point, skiLineStorm)
+const LINE_STRIP_MODES = [...SKI_WX_MODES, "laststorm"];
 const ZONE_MODES = ["zone", "zoneweekend"]; // markers for the avalanche zones themselves (drawZoneMarkers)
-let skiDotMode = (() => { try { const m = localStorage.getItem(SKI_DOTS_KEY); return ["skied", ...ZONE_MODES, ...SKI_WX_MODES].includes(m) ? m : "avy"; } catch { return "avy"; } })();
+let skiDotMode = (() => { try { const m = localStorage.getItem(SKI_DOTS_KEY); return ["skied", ...ZONE_MODES, ...LINE_STRIP_MODES].includes(m) ? m : "avy"; } catch { return "avy"; } })();
+// A storm's dates as "12/15-12/16" (one day: "12/15")
+const stormDates = s => { const md = k => `${Number(k.slice(5, 7))}/${Number(k.slice(8, 10))}`; return s.from === s.to ? md(s.from) : `${md(s.from)}-${md(s.to)}`; };
+const stormHtml = (text, inches, title) => `<span class="ski-storm" title="${escHtml(title)}"><b>${text}</b> ${inches}"</span>`;
+const skiStorms = new Map(); // line id -> promise of its last storm (lineLastStorm), null for none
+function skiLineStorm(l) {
+  if (!skiStorms.has(l.id)) {
+    skiStorms.set(l.id, new Promise(done => {
+      skiWxQueue.push(async () => { try { done(lineLastStorm(await skiLineForecast(l))); } catch { done(null); } });
+      skiWxNext();
+    }));
+  }
+  return skiStorms.get(l.id);
+}
 const skiedHex = m => (m.skiSkied ? SKIED_HEX : UNSKIED_HEX);
 // The days a weather mode shows for a line, from its forecast's days (lineDays): the weekend, or
 // every sunny or partly cloudy day in the next 7 (today and the 6 after), or failing those the
@@ -2609,6 +2784,14 @@ function skiWxPick(days, mode = skiDotMode) {
 // The weather over the danger dot; anchored at the dot's middle, as the plain dot is
 function skiWxIcon(m, size) {
   const dot = skiPinIcon(size, m.skiLevel ?? null, m.skiPwl).options.html;
+  if (skiDotMode === "laststorm") {
+    const s = m.skiStorm, text = s ? stormDates(s) : "";
+    const w = Math.max(size, s ? 30 + 6 * text.length : 24), h = size + 19;
+    const strip = s === undefined ? '<span class="ski-wx-wait">…</span>' : !s ? `<span class="ski-wx-wait" title="No storm in the last ${SKI_PAST_DAYS} days">–</span>`
+      : stormHtml(text, r1(s.inches), `Last storm: ${r1(s.inches)}" of snow${s.going ? ", still going" : ""} (model estimate)`);
+    return L.divIcon({ className: "", html: `<div class="ski-wx" style="width:${w}px"><span class="ski-wx-days">${strip}</span>${dot}</div>`,
+      iconSize: [w, h], iconAnchor: [w / 2, h - size / 2] });
+  }
   const picked = m.skiDays ? skiWxPick(m.skiDays) : null, sun = skiDotMode === "nextsun";
   const w = Math.max(size, sun ? 8 + (picked?.length ? picked.reduce((a, d) => a + 22 + 6 * d.abbr.length, 0) : 20) : 34), h = size + 19;
   const syms = picked == null ? '<span class="ski-wx-wait">…</span>' : skiWxStrip(picked, sun);
@@ -2617,7 +2800,7 @@ function skiWxIcon(m, size) {
 }
 // A line marker's icon, its drawn line's colour, and its condition for grouping, in the mode picked
 const skiMarkIcon = (m, size) => (skiDotMode === "skied" ? skiPinIcon(size, null, false, skiedHex(m))
-  : SKI_WX_MODES.includes(skiDotMode) ? skiWxIcon(m, size) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
+  : LINE_STRIP_MODES.includes(skiDotMode) ? skiWxIcon(m, size) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
 const skiMarkHex = m => (skiDotMode === "skied" ? skiedHex(m) : avyHex(m.skiLevel));
 // (In the weather modes the dots group by danger alone: the weather is shared out separately, see skiWxShare)
 const skiCondOf = m => (skiDotMode === "skied" ? `skied|${!!m.skiSkied}` : m.skiCond ?? "");
@@ -2660,7 +2843,7 @@ function zoneSpotDays(zone) {
   return skiZoneDays.get(zone.id);
 }
 function skiZoneIcon(z) {
-  const size = skiPinSize(), lvl = z.zone.properties.danger_level;
+  const size = skiPinSize(true), lvl = z.zone.properties.danger_level;
   const dot = skiPinIcon(size, lvl >= 1 ? lvl : null, !!z.pwl).options.html;
   // Zone sunny days: each day a column, its two-letter name over its symbol; Zone weekend: the symbols in a row
   const sun = skiDotMode === "zone", picked = z.days ? skiWxPick(z.days, skiDotMode) : null;
@@ -2692,6 +2875,17 @@ async function drawZoneMarkers() {
       if (zone.properties.danger_level >= 1) zonePwl(zone).then(pwl => { z.pwl = !!pwl; redraw(); });
     });
 }
+// Line last storm, for several lines at once: the storm dates most of them share, with the snow
+// as the range across those lines ("6.5-9"" or one number when they agree)
+function skiStormCombined(members) {
+  const storms = members.map(m => m.skiStorm).filter(Boolean);
+  if (!storms.length) return '<span class="ski-wx-wait">–</span>';
+  const byDates = new Map();
+  storms.forEach(s => byDates.set(stormDates(s), [...(byDates.get(stormDates(s)) || []), s]));
+  const [text, same] = [...byDates].sort((a, b) => b[1].length - a[1].length || b[0].localeCompare(a[0]))[0];
+  const lo = r1(Math.min(...same.map(s => s.inches))), hi = r1(Math.max(...same.map(s => s.inches)));
+  return stormHtml(text, lo === hi ? lo : `${lo}-${hi}`, `Last storm at ${same.length} of these lines (model estimate)`);
+}
 // The weather strips' HTML for a set of days, as on a marker
 const skiWxStrip = (picked, sun) => (!picked.length ? '<span class="ski-wx-wait">–</span>'
   : picked.map(d => `<span title="${escHtml(`${d.long}: ${d.words}`)}">${sun ? `<b class="ski-wx-day">${d.abbr}</b>` : ""}${d.sym || "–"}</span>`).join(""));
@@ -2703,7 +2897,7 @@ function skiWxShare(pins) {
   skiWxLabels ??= L.layerGroup().addTo(skiMap);
   skiWxLabels.clearLayers();
   pins.forEach(m => m.getElement()?.classList.remove("ski-wx-off"));
-  if (!SKI_WX_MODES.includes(skiDotMode)) return;
+  if (!LINE_STRIP_MODES.includes(skiDotMode)) return;
   const rects = pins.map(m => m.getElement()?.querySelector(".ski-wx-days")?.getBoundingClientRect());
   const hit = (a, b) => a && b && a.left < b.right + 2 && b.left < a.right + 2 && a.top < b.bottom + 2 && b.top < a.bottom + 2;
   // Groups of lines joined by strips that touch, zone by zone
@@ -2717,7 +2911,7 @@ function skiWxShare(pins) {
     members.forEach(m => m.getElement()?.classList.add("ski-wx-off"));
     const pts = members.map(m => skiMap.latLngToLayerPoint(m.skiHome));
     const x = pts.reduce((a, p) => a + p.x, 0) / pts.length, top = Math.min(...pts.map(p => p.y));
-    const html = `<div class="ski-wx-group"><span class="ski-wx-days">${skiWxStrip(skiWxCombined(members), sun)}</span></div>`;
+    const html = `<div class="ski-wx-group"><span class="ski-wx-days">${skiDotMode === "laststorm" ? skiStormCombined(members) : skiWxStrip(skiWxCombined(members), sun)}</span></div>`;
     L.marker(skiMap.layerPointToLatLng(L.point(x, top - size / 2 - 6)), {
       icon: L.divIcon({ className: "ski-wx-group-icon", html, iconSize: null, iconAnchor: [0, 0] }), interactive: false, keyboard: false, zIndexOffset: 1000,
     }).addTo(skiWxLabels);
@@ -2786,7 +2980,7 @@ function setSkiDotMode(mode) {
 }
 // The box (added between the layer switcher and + / −): the mode in use on two short lines;
 // clicked, it lists both, and picking one switches to it and folds the list away
-const SKI_DOT_MODES = { avy: "Avalanche<br>risk", skied: "Skied /<br>not skied", weekend: "Line<br>weekend", nextsun: "Line<br>sunny days", zone: "Zone<br>sunny days", zoneweekend: "Zone<br>weekend" };
+const SKI_DOT_MODES = { avy: "Avalanche<br>risk", skied: "Skied /<br>not skied", weekend: "Line<br>weekend", nextsun: "Line<br>sunny days", laststorm: "Line<br>last storm", zone: "Zone<br>sunny days", zoneweekend: "Zone<br>weekend" };
 function skiDotsControl() {
   const box = L.control({ position: "bottomleft" });
   box.onAdd = () => {
@@ -2911,7 +3105,7 @@ function ski3dPopup(id, lngLat) {
 }
 function ski3dDraw() {
   if (!ski3d) return;
-  ski3d.getSource("ski-lines")?.setData(ski3dLines()); // made with the lines, so only changes need this
+  ski3d.getSource("ski-lines")?.setData((ski3dCtx?.lines ?? ski3dLines)()); // made with the lines, so only changes need this
   ski3dMarkers.forEach(m => m.remove());
   ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line)).map(({ line, main }) => {
     const el = document.createElement("div");
@@ -3027,7 +3221,7 @@ function ski3dSoon() {
 // through a made-up "wtsun://" address, and the avalanche zones as shapes. Their boxes (day,
 // time, colours) and the avalanche key sit in the bottom right corner.
 let ski3dCtx = null; // { from: the Leaflet map, info: its layers3d(), layers: { base, on }, ... }
-const SKI3D_ORDER = ["sat", "contours", "slope", "aspect", "sun", "hours", "avy-fill", "avy-line", "avy-x"];
+const SKI3D_ORDER = ["sat", "contours", "slope", "aspect", "sun", "hours", "avy-fill", "avy-line", "avy-x", "snotel"];
 // The first layer drawn above `id` that's there, to add `id` under it (the drawn lines above all)
 const ski3dBefore = id => SKI3D_ORDER.slice(SKI3D_ORDER.indexOf(id) + 1).find(l => ski3d.getLayer(l)) ?? "ski-edge";
 let sunProtocol = false, ski3dSunBusy = 0;
@@ -3119,11 +3313,40 @@ async function ski3dAvy(yes) {
   };
   for (let i = 0; i < 4; i++) next();
 }
+// SNOTEL in 3D: each station a circle in its colour, its window when clicked, readings asked for
+// the states in view as the view moves
+async function ski3dSnotel(yes) {
+  if (ski3d.getLayer("snotel")) { ski3d.setLayoutProperty("snotel", "visibility", yes ? "visible" : "none"); return; }
+  if (!yes) return;
+  let list;
+  try { list = await snotelStationList(); } catch { return; }
+  const map = ski3d;
+  if (!map || !ski3dCtx.layers.on.snotel || map.getLayer("snotel")) return;
+  const data = () => ({ type: "FeatureCollection", features: list.map(s => ({ type: "Feature",
+    properties: { t: s.triplet, color: snotelHex(snotelObs.get(s.triplet)?.pct) }, geometry: { type: "Point", coordinates: [s.lon, s.lat] } })) });
+  map.addSource("snotel", { type: "geojson", data: data() });
+  map.addLayer({ id: "snotel", type: "circle", source: "snotel", paint: { "circle-color": ["get", "color"],
+    "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, 3, 9, 6, 12, 8], "circle-stroke-color": "#141517", "circle-stroke-width": 1 } }, ski3dBefore("snotel"));
+  const off = snotelListen(() => { if (map === ski3d) map.getSource("snotel")?.setData(data()); });
+  map.on("remove", off);
+  map.on("click", "snotel", e => {
+    const s = list.find(x => x.triplet === e.features[0].properties.t);
+    if (s) new maplibregl.Popup({ maxWidth: "260px" }).setLngLat(e.lngLat).setHTML(snotelPopupHtml(s)).addTo(map);
+  });
+  const load = () => {
+    if (map !== ski3d || !ski3dCtx.layers.on.snotel) return;
+    const b = map.getBounds(), c = map.getCenter();
+    snotelLoadNear(L.latLngBounds([b.getSouth(), b.getWest()], [b.getNorth(), b.getEast()]), L.latLng(c.lat, c.lng)).catch(() => {});
+  };
+  map.on("moveend", load);
+  load();
+}
 // One layer on or off in 3D
 function ski3dSet(id, yes) {
   ski3dCtx.layers.on[id] = yes;
   const o = ski3dCtx.info.overlays.find(l => l.id === id);
   if (o.tiles) ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none");
+  else if (o.kind === "snotel") ski3dSnotel(yes);
   else if (o.kind === "avy") ski3dAvy(yes);
   else ski3dSun(o.kind, yes);
   ski3dDrawBoxes();
@@ -3190,6 +3413,12 @@ function ski3dDrawBoxes() {
     key.title = AVY_KEY_TITLE;
     ski3dBoxEl.append(key);
   }
+  if (on.snotel) {
+    const key = document.createElement("div");
+    key.className = "avy-key snotel-key";
+    key.innerHTML = snotelKeyHtml();
+    ski3dBoxEl.append(key);
+  }
   // Slope angle's and slope aspect's colours, as in 2D (they show from 2D's zoom 12, 3D's 11)
   if (on.slope || on.aspect) {
     const key = document.createElement("div");
@@ -3209,11 +3438,17 @@ async function showSki3d(on, opts = {}) {
   if (!on) {
     if (!ski3d) return;
     // Back to 2D where 3D was looking (MapLibre's zoom is one less than Leaflet's for the same view),
-    // with the layers as they were left in 3D
-    const { from, layers } = ski3dCtx;
-    const c = ski3d.getCenter();
-    from.setView([c.lat, c.lng], Math.round(ski3d.getZoom() + 1), { animate: false });
-    from.apply3d?.(layers.base, layers.on);
+    // with the layers as they were left in 3D; from Preview line, back just as it was before, the
+    // line's panel (moved over the 3D view) put back on the 2D map
+    const { from, layers, preview } = ski3dCtx;
+    if (preview) {
+      from.setView(preview.center, preview.zoom, { animate: false });
+      if (skiPanel && holder?.contains(skiPanel)) from.getContainer().appendChild(skiPanel);
+    } else {
+      const c = ski3d.getCenter();
+      from.setView([c.lat, c.lng], Math.round(ski3d.getZoom() + 1), { animate: false });
+      from.apply3d?.(layers.base, layers.on);
+    }
     ski3dMarkers.forEach(m => m.remove());
     ski3dMarkers = [];
     ski3dAvyMarks = [];
@@ -3226,7 +3461,7 @@ async function showSki3d(on, opts = {}) {
   }
   const from = opts.from ?? skiMap, ofSkiMap = from === skiMap;
   if (ski3d || !from) return;
-  if (ofSkiMap) { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
+  if (ofSkiMap) { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); if (!opts.keepPanel) closeSkiPanel(); }
   const btn = opts.button ?? document.querySelector(".ski-3d-btn a");
   btn?.classList.add("finding");
   try { await loadMapLibre(); } catch {
@@ -3242,7 +3477,7 @@ async function showSki3d(on, opts = {}) {
   from.getContainer().after(div);
   const info = from.layers3d();
   const layers = { base: opts.base && info.bases[opts.base] ? opts.base : info.base, on: Object.fromEntries(info.overlays.map(o => [o.id, o.on])) };
-  ski3dCtx = { from, info, layers, lines: opts.lines ?? ski3dLines };
+  ski3dCtx = { from, info, layers, lines: opts.lines ?? ski3dLines, preview: opts.preview ?? null };
   const raster = (tiles, more = {}) => ({ type: "raster", tiles: [tiles], tileSize: 256, ...more });
   const shown = yes => ({ visibility: yes ? "visible" : "none" });
   const tiled = info.overlays.filter(o => o.tiles);
@@ -3306,7 +3541,15 @@ async function showSki3d(on, opts = {}) {
   }
   ski3d.addControl(ski3dBoxesControl(), "bottom-right");
   ski3dShiftDrag(div);
-  if (ofSkiMap) {
+  // Preview line: the line's panel over the 3D view, the line centred in the part left of it, and a
+  // click anywhere on the map going back
+  if (opts.preview) {
+    if (skiPanel && skiPanelLine) {
+      div.appendChild(skiPanel);
+      ski3d.setPadding({ top: 0, bottom: 0, left: 0, right: Math.min(skiPanel.offsetWidth + 20, div.clientWidth / 2) });
+    }
+    ski3d.on("click", () => showSki3d(false));
+  } else if (ofSkiMap) {
     ski3d.on("click", "ski-hit", e => ski3dPopup(e.features[0].properties.id, e.lngLat));
     ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
     ski3d.on("mouseleave", "ski-hit", () => { ski3d.getCanvas().style.cursor = ""; });
@@ -3319,7 +3562,7 @@ async function showSki3d(on, opts = {}) {
   const map = ski3d;
   map.once("style.load", () => {
     if (map !== ski3d) return;
-    ["sun", "hours", "avy"].filter(id => layers.on[id]).forEach(id => ski3dSet(id, true));
+    ["sun", "hours", "avy", "snotel"].filter(id => layers.on[id]).forEach(id => ski3dSet(id, true));
   });
   // The day's sunlight where it's looking, and the slope key's "Zoom in to see it"
   map.on("moveend", () => { if (map === ski3d && ["sun", "hours", "slope", "aspect"].some(id => layers.on[id])) ski3dDrawBoxes(); });
@@ -3345,6 +3588,8 @@ function drawSkiLegend() {
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · ☁️ Cloudy</span><span class="ski-wx-key">🌨️ Snow · ❄️ Heavy snow · 🌧️ Rain</span>`
             : skiDotMode === "nextsun" ? `<b>Line sunny days</b><span class="muted">Each one in the next 7 days, over each dot</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span>`
+            : skiDotMode === "laststorm" ? `<b>Line last storm</b><span class="muted">Each line's last storm: its dates and snow (inches) at its main point, over its danger dot</span>
+            <span class="muted">– no storm in the last ${SKI_PAST_DAYS} days · model estimate</span>`
             : skiDotMode === "zone" ? `<b>Zone sunny days</b><span class="muted">Each avalanche zone's next sunny days (next 7), for a spot in the middle of the zone, over the zone's danger</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span><span class="muted">Your lines: plain danger dots</span>`
             : skiDotMode === "zoneweekend" ? `<b>Zone weekend</b><span class="muted">Each avalanche zone's Sat, then Sun, for a spot in the middle of the zone, over the zone's danger</span>
@@ -3455,6 +3700,7 @@ function drawSkiMarkers() {
       // the clicked button inside the panel, would take it for a map click and close what just opened
       e.stopPropagation();
       const go = e.target.closest("[data-go]")?.dataset.go;
+      if (go && ski3dCtx?.preview) showSki3d(false); // Modify or Remove from Preview line: back on the 2D map first
       if (go === "lines") openSkiLines(l.id);
       if (go === "edit") { closeSkiPanel(); newSkiLine(L.latLng(l.lat, l.lon), l); }
       if (go === "remove" && confirm(`Remove the ski line "${l.name}"?`)) removeSkiLine(l.id);
@@ -3480,6 +3726,15 @@ function drawSkiMarkers() {
     if (SKI_WX_MODES.includes(skiDotMode)) skiLineDays(l).then(days => {
       if (skiMains.get(l.id)?.main !== main) return; // the markers were drawn again meanwhile
       main.skiDays = days;
+      main.setIcon(skiMarkIcon(main, skiPinSize()));
+      main.skiSize = skiPinSize();
+      fitSkiLabels();
+      ski3dSoon();
+    });
+    // Line last storm: the line's last storm, once its record is in
+    if (skiDotMode === "laststorm") skiLineStorm(l).then(storm => {
+      if (skiMains.get(l.id)?.main !== main) return;
+      main.skiStorm = storm;
       main.setIcon(skiMarkIcon(main, skiPinSize()));
       main.skiSize = skiPinSize();
       fitSkiLabels();
@@ -3585,6 +3840,17 @@ function layoutSkiPins() {
   }
 }
 
+// A line's last storm, from the record of what fell at its main point before now (its forecast
+// from skiLineForecast): the storm's first and last days ("YYYY-MM-DD"), its snow in inches, and
+// whether it's still going. Storms as stormRuns finds them; null if none in the record.
+function lineLastStorm(d) {
+  const fallen = new Map();
+  d.hist.filter(r => r.time < d.rows[0].time).forEach(r => fallen.set(r.time.slice(0, 10), (fallen.get(r.time.slice(0, 10)) || 0) + (r.snow || 0)));
+  const keys = [...fallen.keys()].sort();
+  const last = stormRuns(keys.map(k => fallen.get(k)), 0.05, SNOW_LULL_IN).at(-1);
+  if (!last) return null;
+  return { from: keys[last[0]], to: keys[last[1]], inches: keys.slice(last[0], last[1] + 1).reduce((a, k) => a + fallen.get(k), 0), going: last[1] === keys.length - 1 };
+}
 // A saved line's forecast, the same downloads as its Ski Lines card, shared with it through skiData
 async function skiLineForecast(l) {
   if (skiData.has(l.id) && !skiData.get(l.id).failed) return skiData.get(l.id);
@@ -3624,17 +3890,16 @@ async function fillSkiPopup(l, box) {
         <span class="ski-pop-date">${date.getMonth() + 1}/${date.getDate()}</span><span class="wx">${icon || "–"}</span>
         <span class="snow-total">${b.snow >= 0.1 ? `${r1(b.snow)}"` : ""}</span></span>`;
     }).join("");
-    // The last storm in the record of what fell (see stormRuns), with its days
-    const fallen = new Map();
-    d.hist.filter(r => r.time < d.rows[0].time).forEach(r => fallen.set(r.time.slice(0, 10), (fallen.get(r.time.slice(0, 10)) || 0) + (r.snow || 0)));
-    const keys = [...fallen.keys()].sort();
-    const runs = stormRuns(keys.map(k => fallen.get(k)), 0.05, SNOW_LULL_IN);
-    const md = k => { const t = new Date(`${k}T12:00`); return t.toLocaleDateString([], { month: "short", day: "numeric" }); };
-    const last = runs[runs.length - 1];
-    box.querySelector(".ski-pop-storm").innerHTML = last
-      ? `Last storm: <b class="snow-total">${r1(keys.slice(last[0], last[1] + 1).reduce((a, k) => a + fallen.get(k), 0))}"</b> · ${
-        last[0] === last[1] ? md(keys[last[0]]) : `${md(keys[last[0]])}–${md(keys[last[1]])}`}${last[1] === keys.length - 1 ? " (still going)" : ""} <span class="muted">(model estimate)</span>`
-      : `<span class="muted">No storm in the last ${SKI_PAST_DAYS} days.</span>`;
+    // The last storm in the record of what fell (lineLastStorm), with its days
+    const last = lineLastStorm(d);
+    const md = k => new Date(`${k}T12:00`).toLocaleDateString([], { month: "short", day: "numeric" });
+    // …then Expand 3D: the line on satellite pictures in 3D, facing it, with its GPS tracks (skiLine3d)
+    box.querySelector(".ski-pop-storm").innerHTML = (last
+      ? `Last storm: <b class="snow-total">${r1(last.inches)}"</b> · ${last.from === last.to ? md(last.from) : `${md(last.from)}–${md(last.to)}`}${
+        last.going ? " (still going)" : ""} <span class="muted">(model estimate)</span>`
+      : `<span class="muted">No storm in the last ${SKI_PAST_DAYS} days.</span>`) +
+      ' <button type="button" class="fav-btn ski-expand-3d" title="See this line on satellite pictures in 3D, facing it, with its GPS tracks. Click the map to come back.">Preview line</button>';
+    box.querySelector(".ski-expand-3d").onclick = e => { e.stopPropagation(); skiLine3d(l, e.currentTarget); };
     update();
   }).catch(err => {
     console.warn(`Forecast unavailable for ${l.name}`, err);
@@ -6625,15 +6890,36 @@ function closeLineBigMap() {
   if (history.state?.lineBig) history.back();
 }
 window.addEventListener("popstate", () => { if (lineBig && !history.state?.lineBig) closeLineBigMap(); });
+// A 3D camera for a line on a Leaflet map: over the line and its tracks, looking straight at the
+// slope (the way opposite to where it faces), tilted
+function line3dCamera(l, path, tracks, map) {
+  const all = [...path, ...tracks.flatMap(({ t }) => t.coords)];
+  const b = L.latLngBounds(all.length ? all : [[l.lat, l.lon]]).pad(0.3), c = b.getCenter();
+  const zoom = Math.min(15, map.getBoundsZoom(b) - 1); // MapLibre's zoom is Leaflet's less one
+  return { center: [c.lng, c.lat], zoom: zoom - 0.3, bearing: l.aspect != null ? (l.aspect + 180) % 360 : 0, pitch: 62 };
+}
+const trackFeature = (coords, color) => ({ type: "Feature", properties: { color }, geometry: { type: "LineString", coordinates: coords.map(([la, lo]) => [lo, la]) } });
+// Preview line, from a line's panel on the Ski Line Map: the 3D view on satellite pictures, facing
+// the line, with its GPS tracks (as its page has them) drawn with the map's lines when it has any.
+// The panel stays open on the right, over the 3D view, and the line is centred in the part left of
+// it. Clicking anywhere on the 3D map (or 2D) goes back to the 2D map just as it was: the same place,
+// zoom and layers, the panel still open.
+function skiLine3d(l, button) {
+  const line = loadSkiLines().find(x => x.id === l.id) ?? l;
+  const { path, tracks } = lineTrackShapes(line);
+  const was = { center: skiMap.getCenter(), zoom: skiMap.getZoom() };
+  showSki3d(true, {
+    button, base: "Satellite", camera: line3dCamera(line, path, tracks, skiMap), keepPanel: true,
+    lines: () => { const fc = ski3dLines(); fc.features.push(...tracks.map(({ t, color }) => trackFeature(t.coords, color))); return fc; },
+    preview: was,
+  });
+}
 // The line in 3D on satellite pictures, looking straight at the slope (the way opposite to where it faces), tilted
 function lineBig3d(l, button) {
   const { path, tracks } = lineTrackShapes(l);
-  const all = [...path, ...tracks.flatMap(({ t }) => t.coords)];
-  const b = L.latLngBounds(all.length ? all : [[l.lat, l.lon]]).pad(0.3), c = b.getCenter();
-  const zoom = Math.min(15, lineBig.map.getBoundsZoom(b) - 1); // MapLibre's zoom is Leaflet's less one
   showSki3d(true, {
     from: lineBig.map, button, base: "Satellite", open: () => !!lineBig,
-    camera: { center: [c.lng, c.lat], zoom: zoom - 0.3, bearing: l.aspect != null ? (l.aspect + 180) % 360 : 0, pitch: 62 },
+    camera: line3dCamera(l, path, tracks, lineBig.map),
     lines: () => ({ type: "FeatureCollection", features: [
       ...(path.length > 1 ? [{ type: "Feature", properties: { color: TRACK_TRACE }, geometry: { type: "LineString", coordinates: path.map(([la, lo]) => [lo, la]) } }] : []),
       ...tracks.filter(({ t }) => !lineBig?.hidden.has(t.id))
