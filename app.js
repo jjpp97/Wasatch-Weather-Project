@@ -172,8 +172,12 @@ const POINT = (() => {
 // the Snow Summary the way Ski Lines does (14 days back, temperatures and cloud, no rain) and runs
 // the wind chart from 14 days back to the end of the forecast. Read straight from localStorage
 // ("wasatch-ski-lines-v1", SKI_LINES_KEY below), since this runs before the rest of the file.
+// An avalanche zone's page ("…&zone=<id>&zname=<name>", from a zone's marker in the Zone modes of the
+// Ski Line Map) is the same page for the spot in the middle of the zone, as a line with `zone` set:
+// its forecasts and the zone's avalanche forecast, without a line's notes, photos, links or tracks.
 const LINE = POINT ? (() => {
-  const id = new URLSearchParams(location.search).get("line");
+  const q = new URLSearchParams(location.search), id = q.get("line"), zone = q.get("zone");
+  if (zone) return { id: `zone-${zone}`, zone, name: q.get("zname") || "Avalanche zone", lat: POINT.lat, lon: POINT.lon, ft: POINT.ft };
   try { return id ? (JSON.parse(localStorage.getItem("wasatch-ski-lines-v1")) || []).find(l => l.id === id) ?? null : null; } catch { return null; }
 })() : null;
 const AREA_KEY = POINT ? "point" : (() => {
@@ -1510,6 +1514,115 @@ function slopeKeyHtml(slopeOn, aspectOn, far) {
     (aspectOn ? `<b>Aspect</b><div class="aspect-key">${ASPECT_BANDS.map(b => swatch(b.rgb, b.dir)).join("")}</div>` : "") +
     (far ? '<em class="slope-zoom">Zoom in to see it</em>' : "");
 }
+// ---------- The Topo base map ----------
+// The USGS Topo (The National Map), its colours and lettering kept, with finer relief drawn into the
+// mountains from USGS 3DEP elevation (1 m lidar where it has been flown): the shaded sides darkened
+// with light from several directions (soft, no black-or-white flips on small cliffs), the sunlit
+// sides lifted a little with light from the north-west, and the topo's dark lettering laid back
+// over so names stay clear. Only above ~1,760 m (5,775 ft), so the valley and bench neighbourhoods
+// keep the topo's plain look. The USGS Topo's pictures end at zoom 16 (past that they'd only be
+// enlarged, numbers and all), so from zoom 17 its colours, blurred (TopoTint), carry the same things
+// drawn fresh at each zoom, lettering staying one size: streams, contours, roads, Forest Service
+// trails, names.
+// 2D blends the layers as it draws (the .topo-* classes in style.css); 3D can't, so each square is
+// built in the browser the same way (the wttopo:// address, addTopoProtocol).
+const TOPO_TILE = "https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}";
+const TOPO_RELIEF_MASK = { rasterFunction: "Mask", rasterFunctionArguments: { IncludedRanges: [1760, 6500], NoDataInterpretation: 0 } };
+// The relief's rendering rule: `type` 1 lights from several directions, 0 from the north-west
+const topoReliefRule = type => JSON.stringify({ rasterFunction: "Hillshade", rasterFunctionArguments: { Azimuth: 315, Altitude: 45, ZFactor: 1, HillshadeType: type, Raster: TOPO_RELIEF_MASK } });
+// A picture of one square, drawn on request by an ArcGIS service, at `px` pixels a side
+function exportedSquareUrl(url, c, params, px = 512) {
+  const size = 40075016.68557849 / 2 ** c.z, edge = 20037508.342789244, xmin = -edge + c.x * size, ymax = edge - c.y * size;
+  return `${url}?` + new URLSearchParams({ bbox: [xmin, ymax - size, xmin + size, ymax].join(","), bboxSR: 3857, imageSR: 3857, size: `${px},${px}`, f: "image", ...params });
+}
+const exportedLayer = (url, params, opts) => new (L.TileLayer.extend({ getTileUrl(c) { return exportedSquareUrl(url, c, params); } }))("", { maxZoom: 18, ...opts });
+// Past zoom 16: the USGS Topo's own colours (white open ground, green forest, grey towns) kept under
+// what's drawn fresh, from its zoom 16 picture enlarged and blurred so its oversized lettering melts
+// away; more blur the further in (the picture is enlarged more)
+const TopoTint = L.TileLayer.extend({
+  onAdd(map) {
+    L.TileLayer.prototype.onAdd.call(this, map);
+    this._blur = () => { const el = this.getContainer(); if (el) el.style.filter = `blur(${map.getZoom() >= 18 ? 14 : 7}px)`; };
+    map.on("zoomend", this._blur);
+    this._blur();
+  },
+  onRemove(map) { map.off("zoomend", this._blur); L.TileLayer.prototype.onRemove.call(this, map); },
+});
+function detailTopo() {
+  const usgsCredit = 'Topo: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>';
+  const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
+  const relief = (className, opacity, type) => exportedLayer(elevation, { format: "png", noData: 0, renderingRule: topoReliefRule(type) },
+    { className, opacity, minZoom: 11, attribution: "Relief: USGS 3DEP" });
+  const fresh = (url, params, opts = {}) => exportedLayer(url, { format: "png32", transparent: true, dpi: 210, ...params }, { minZoom: 17, ...opts });
+  // The colours past 16 first: the map takes its deepest zoom from the first layer it meets, and this one goes to 18
+  const group = L.layerGroup([
+    new TopoTint(TOPO_TILE, { maxNativeZoom: 16, minZoom: 17, maxZoom: 18 }),
+    L.tileLayer(TOPO_TILE, { maxNativeZoom: 16, maxZoom: 16, attribution: usgsCredit }),
+    relief("topo-soft", 0.6, 1),
+    relief("topo-glow", 0.28, 0),
+    L.tileLayer(TOPO_TILE, { maxNativeZoom: 16, maxZoom: 16, className: "topo-ink", opacity: 0.75 }),
+    // Streams, and lakes drawn crisp in the topo's own soft blue (as zoom 16 shows them, not NHD's
+    // strong blue) with a darker shoreline, over the blurred picture's soft-edged ones and their old labels
+    fresh("https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/export", { dynamicLayers: JSON.stringify([
+      // No labels of their own: the names layer below names lakes once, in the topo's style
+      { id: 6, source: { type: "mapLayer", mapLayerId: 6 }, drawingInfo: { showLabels: false } },
+      { id: 12, source: { type: "mapLayer", mapLayerId: 12 }, drawingInfo: { showLabels: false, renderer: { type: "simple", symbol: { type: "esriSFS", style: "esriSFSSolid",
+        color: [211, 233, 249, 255], outline: { type: "esriSLS", style: "esriSLSSolid", color: [92, 150, 200, 255], width: 1 } } } } },
+    ]) }, { attribution: "Streams and lakes: USGS NHD" }),
+    fresh("https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export", {}, { opacity: 0.85, attribution: "Contours: USGS" }),
+    fresh("https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer/export", { layers: "show:13" }, { attribution: "Roads: USGS" }),
+    fresh("https://apps.fs.usda.gov/arcx/rest/services/EDW/EDW_TrailNFSPublish_01/MapServer/export", {}, { attribution: "Trails: US Forest Service" }),
+    fresh("https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer/export", { layers: "show:1,4" }, { attribution: "Names: USGS" }), // places, and physical features (peaks, landforms, lakes)
+  ]);
+  group.url3d = "wttopo://{z}/{x}/{y}";
+  return group;
+}
+// 3D's Topo squares (to zoom 16): the USGS Topo with the two reliefs and its lettering blended in as
+// 2D does (multiply, screen, multiply), worked out pixel by pixel
+let topoProtocol = false;
+function addTopoProtocol() {
+  if (topoProtocol) return;
+  topoProtocol = true;
+  const picture = url => fetch(url).then(r => (r.ok ? r.blob() : null)).then(b => b && createImageBitmap(b)).catch(() => null);
+  const pixels = (img, size) => {
+    const c = document.createElement("canvas");
+    c.width = c.height = size;
+    const g = c.getContext("2d", { willReadFrequently: true });
+    if (img) g.drawImage(img, 0, 0, size, size);
+    return g.getImageData(0, 0, size, size);
+  };
+  maplibregl.addProtocol("wttopo", async params => {
+    const [z, x, y] = params.url.replace("wttopo://", "").split("/").map(Number), c = { z, x, y }, size = 256;
+    const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
+    const [topo, soft, glow] = await Promise.all([
+      picture(TOPO_TILE.replace("{z}", z).replace("{y}", y).replace("{x}", x)),
+      z >= 11 ? picture(exportedSquareUrl(elevation, c, { format: "png", noData: 0, renderingRule: topoReliefRule(1) }, size)) : null,
+      z >= 11 ? picture(exportedSquareUrl(elevation, c, { format: "png", noData: 0, renderingRule: topoReliefRule(0) }, size)) : null,
+    ]);
+    const out = pixels(topo, size), s = soft && pixels(soft, size).data, l = glow && pixels(glow, size).data, d = out.data;
+    const clamp = v => (v < 0 ? 0 : v > 1 ? 1 : v);
+    const TINT = [0.95, 0.99, 1]; // the shading's cool grey
+    for (let i = 0; i < d.length; i += 4) {
+      let r = d[i] / 255, gg = d[i + 1] / 255, b = d[i + 2] / 255;
+      const ink = clamp(((0.299 * r + 0.587 * gg + 0.114 * b) * 1.2 - 0.5) * 5 + 0.5); // the lettering, before the shading
+      if (s && s[i + 3]) { // shaded sides darkened
+        const a = 0.6 * s[i + 3] / 255, v = Math.min(1, s[i] / 255 * 1.3);
+        r *= 1 - a + a * v * TINT[0]; gg *= 1 - a + a * v * TINT[1]; b *= 1 - a + a * v * TINT[2];
+      }
+      if (l && l[i + 3]) { // sunlit sides lifted
+        const a = 0.28 * l[i + 3] / 255 * clamp((l[i] / 255 * 0.8 - 0.5) * 1.5 + 0.5);
+        r += a * (1 - r); gg += a * (1 - gg); b += a * (1 - b);
+      }
+      const k = 1 - 0.75 + 0.75 * ink; // the lettering kept dark
+      d[i] = r * k * 255; d[i + 1] = gg * k * 255; d[i + 2] = b * k * 255; d[i + 3] = 255;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    canvas.getContext("2d").putImageData(out, 0, 0);
+    const blob = await new Promise(ok => canvas.toBlob(ok, "image/png"));
+    return { data: await blob.arrayBuffer() };
+  });
+}
 // `between`, if given, adds a control of the caller's between the layer switcher and + / −
 function topoMap(elId, viewKey, between = null) {
   let view = { lat: 40.595, lon: -111.62, zoom: 12 }; // the Cottonwoods
@@ -1531,11 +1644,17 @@ function topoMap(elId, viewKey, between = null) {
     "Hi-res satellite": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
       maxNativeZoom: 19, maxZoom: 19, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics',
     }),
+    // Topo: the National Map's own topo as it comes; Topo high res: that topo with fine relief
+    // and labels drawn fresh close in
     Topo: usgs("USGSTopo", "Topo"),
+    "Topo high res": detailTopo(),
   };
   // Hi-res satellite opens first; a map left on another base before it existed moves to it once
   // (`hires` marks the views saved since), then keeps whatever is picked
   if (!view.hires) view.base = "Hi-res satellite";
+  // "Topo" meant the improved topo until the plain one came back under that name; a map left on
+  // it then stays on the improved one (`topoHr` marks the views saved since)
+  if (!view.topoHr && view.base === "Topo") view.base = "Topo high res";
   (bases[view.base] ?? bases["Hi-res satellite"]).addTo(map);
   // Contour lines drawn over whichever map is picked: the National Map's contours (40-foot steps
   // with height labels close in, 50 and 100 feet further out), on a clear background. The
@@ -1626,7 +1745,7 @@ function topoMap(elId, viewKey, between = null) {
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
-        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), hires: true }));
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), hires: true, topoHr: true }));
     } catch { /* not saved */ }
   };
   map.on("moveend", save);
@@ -1642,8 +1761,8 @@ function topoMap(elId, viewKey, between = null) {
   const byId = { sat, contours, slope, aspect, sun, hours: sunHours, avy, snotel };
   map.layers3d = () => ({
     base,
-    bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l._url])),
-    baseMax: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.options.maxNativeZoom ?? 16])), // how far each has detail
+    bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.url3d ?? l._url])), // Topo's built square by square (detailTopo)
+    baseMax: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.options?.maxNativeZoom ?? 16])), // how far each has detail
     overlays: [
       { id: "sat", name: "Recent satellite", tiles: sat.template3d(), maxzoom: 12, opacity: 1 },
       { id: "contours", name: "Contour lines", opacity: 0.3, minzoom: 10,
@@ -2846,13 +2965,38 @@ function skiWxCombined(members) {
 let skiZoneLayer = null;
 const skiZoneMarks = new Map(); // zone id -> { zone, marker, days, pwl }
 const skiZoneDays = new Map();  // zone id -> promise of its days (lineDays)
+const skiZoneFt = new Map();    // zone id -> the height (ft) its weather is for, once worked out
+// Every zone's weather is for the same kind of place, near treeline: the middle of its center's
+// "near treeline" (middle) band where the center gives the band's heights (avyBandHeights), else
+// treeline's usual height in its state. The forecast is asked for at that height (Open-Meteo
+// adjusts it from the ground's own), at the spot in the middle of the zone.
+const TREELINE_FT = { UT: 9300, CO: 11500, WY: 9800, MT: 7500, ID: 8000, WA: 5500, OR: 6000, CA: 9500, NV: 9500,
+  NM: 11500, AZ: 11000, AK: 2500, NH: 4500, ME: 3500, VT: 3500, NY: 4000, SD: 6500 };
+// Zones whose center gives no band heights but whose ranges' treeline differs a lot from the
+// state's: the Utah Avalanche Center's (approximate treeline in each range, by avalanche.org zone id)
+const ZONE_TREELINE_FT = { 1736: 8800, 1737: 8800, 1738: 9300, 1739: 9300, 1740: 10500, 1741: 10000, 1742: 11000, 1743: 10000, 1744: 10500 };
+async function zoneTreelineFt(zone) {
+  if (skiZoneFt.has(zone.id)) return skiZoneFt.get(zone.id);
+  const p = zone.properties, bands = await avyBandHeights(p.center_id, zone.id).catch(() => null);
+  const ft = bands ? Math.round((bands.middleFrom + bands.upperFrom) / 2) : ZONE_TREELINE_FT[zone.id] ?? TREELINE_FT[p.state] ?? 9000;
+  skiZoneFt.set(zone.id, ft);
+  return ft;
+}
+// A zone's own page (see LINE): its forecasts near treeline and the zone's avalanche forecast. Zones
+// that avalanche.org names only "CAIC zone" and the like are named by their center instead.
+async function openZonePage(zone) {
+  const [lat, lon] = zoneInside(zone), p = zone.properties;
+  const ft = await zoneTreelineFt(zone);
+  const name = /^\S+ zone$/i.test(p.name) && p.center ? `${p.center} zone` : p.name;
+  location.href = `?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}${ft ? `&ft=${Math.round(ft)}` : ""}&zone=${encodeURIComponent(zone.id)}&zname=${encodeURIComponent(name)}`;
+}
 function zoneSpotDays(zone) {
   if (!skiZoneDays.has(zone.id)) {
     skiZoneDays.set(zone.id, new Promise(done => {
       skiWxQueue.push(async () => {
         try {
           const [lat, lon] = zoneInside(zone);
-          const ft = await pointElevationFt(lat, lon);
+          const ft = await zoneTreelineFt(zone);
           const d = await spotForecast({ lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)), ft });
           done(lineDays(d.rows, d.series));
         } catch { done([]); }
@@ -2888,6 +3032,7 @@ async function drawZoneMarkers() {
       const z = { zone, days: null, pwl: false };
       z.marker = L.marker(at, { icon: skiZoneIcon(z), keyboard: false, bubblingMouseEvents: false, zIndexOffset: 500 })
         .bindTooltip(`${escHtml(zone.properties.name)} · ${escHtml(zone.properties.center)}`, { direction: "top", offset: [0, -24] })
+        .on("click", () => openZonePage(zone)) // the zone's own page
         .addTo(skiZoneLayer);
       skiZoneMarks.set(zone.id, z);
       const redraw = () => { if (skiZoneMarks.get(zone.id) === z) z.marker.setIcon(skiZoneIcon(z)); };
@@ -3506,6 +3651,7 @@ async function showSki3d(on, opts = {}) {
   const tiled = info.overlays.filter(o => o.tiles);
   const c = from.getCenter();
   const cam = opts.camera ?? { center: [c.lng, c.lat], zoom: from.getZoom() - 1 };
+  addTopoProtocol(); // the Topo base map's squares (detailTopo)
   ski3d = new maplibregl.Map({
     container: div,
     center: cam.center, zoom: cam.zoom, bearing: cam.bearing ?? 0, pitch: 0, maxPitch: 80,
@@ -3637,9 +3783,9 @@ function drawSkiLegend() {
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span>`
             : skiDotMode === "laststorm" ? `<b>Line last storm</b><span class="muted">Each line's last storm: its dates and snow (inches) at its main point, over its danger dot</span>
             <span class="muted">– no storm in the last ${SKI_PAST_DAYS} days · model estimate</span>`
-            : skiDotMode === "zone" ? `<b>Zone sunny days</b><span class="muted">Each avalanche zone's next sunny days (next 7), for a spot in the middle of the zone, over the zone's danger</span>
+            : skiDotMode === "zone" ? `<b>Zone sunny days</b><span class="muted">Each avalanche zone's next sunny days (next 7), near treeline in the middle of the zone, over the zone's danger</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span><span class="muted">Your lines: plain danger dots</span>`
-            : skiDotMode === "zoneweekend" ? `<b>Zone weekend</b><span class="muted">Each avalanche zone's Sat, then Sun, for a spot in the middle of the zone, over the zone's danger</span>
+            : skiDotMode === "zoneweekend" ? `<b>Zone weekend</b><span class="muted">Each avalanche zone's Sat, then Sun, near treeline in the middle of the zone, over the zone's danger</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · ☁️ Cloudy</span><span class="ski-wx-key">🌨️ Snow · ❄️ Heavy snow · 🌧️ Rain</span>
             <span class="muted">Your lines: plain danger dots</span>` : ""}
             <b>Avalanche danger${["nextsun", ...ZONE_MODES].includes(skiDotMode) ? " (today)" : ""}</b>${[1, 2, 3, 4, 5].map(n => `<span>${dot(avyFill(n))}${n} · ${AVY_LEVELS[n]}</span>`).join("")}
@@ -3733,13 +3879,17 @@ function drawSkiMarkers() {
     const box = document.createElement("div");
     box.className = "ski-pop ski-pop-wide";
     box.innerHTML = `<div class="ski-pop-head"><b>${escHtml(l.name)}</b><span class="ski-avy-tags"></span></div>
-      <div class="muted small">${[l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null, l.aspect != null ? `${aspect8(l.aspect)}-facing` : null].filter(Boolean).join(" · ")}</div>
+      <div class="muted small">${[l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null, l.aspect != null ? `${aspect8(l.aspect)}-facing` : null].filter(Boolean).join(" · ")}
+        <button type="button" class="fav-btn ski-expand-3d" title="See this line on satellite pictures in 3D, facing it, with its GPS tracks. Click the map to come back.">Preview line</button></div>
       <div class="ski-pop-days"><span class="muted small">Loading the forecast…</span></div>
       <div class="small ski-pop-storm"></div>
       <div class="ski-pop-avy"></div>
       <div class="ski-pop-tools"><a class="fav-btn" href="${skiLineHref(l)}">Details</a>
       <button type="button" class="fav-btn" data-go="edit">Modify</button>
       <button type="button" class="fav-btn" data-go="remove">Remove</button>${skiLineMarks(l)}</div>`;
+    // Preview line: the line on satellite pictures in 3D, facing it, with its GPS tracks (skiLine3d),
+    // ready before the forecast loads
+    box.querySelector(".ski-expand-3d").onclick = e => { e.stopPropagation(); skiLine3d(l, e.currentTarget); };
     box.querySelector("[data-pin]").onchange = e => { setPinShown(l.id, e.target.checked); skiOpeners.get(l.id)?.(); };
     box.querySelector("[data-skied]").onclick = () => { setSkied(l.id, !l.skied); skiOpeners.get(l.id)?.(); };
     box.onclick = e => {
@@ -3940,13 +4090,10 @@ async function fillSkiPopup(l, box) {
     // The last storm in the record of what fell (lineLastStorm), with its days
     const last = lineLastStorm(d);
     const md = k => new Date(`${k}T12:00`).toLocaleDateString([], { month: "short", day: "numeric" });
-    // …then Expand 3D: the line on satellite pictures in 3D, facing it, with its GPS tracks (skiLine3d)
-    box.querySelector(".ski-pop-storm").innerHTML = (last
+    box.querySelector(".ski-pop-storm").innerHTML = last
       ? `Last storm: <b class="snow-total">${r1(last.inches)}"</b> · ${last.from === last.to ? md(last.from) : `${md(last.from)}–${md(last.to)}`}${
         last.going ? " (still going)" : ""} <span class="muted">(model estimate)</span>`
-      : `<span class="muted">No storm in the last ${SKI_PAST_DAYS} days.</span>`) +
-      ' <button type="button" class="fav-btn ski-expand-3d" title="See this line on satellite pictures in 3D, facing it, with its GPS tracks. Click the map to come back.">Preview line</button>';
-    box.querySelector(".ski-expand-3d").onclick = e => { e.stopPropagation(); skiLine3d(l, e.currentTarget); };
+      : `<span class="muted">No storm in the last ${SKI_PAST_DAYS} days.</span>`;
     update();
   }).catch(err => {
     console.warn(`Forecast unavailable for ${l.name}`, err);
@@ -4843,7 +4990,9 @@ async function drawLineAvalanche(l) {
   if (!r) { box().innerHTML = '<p class="muted small">No avalanche center forecasts for this spot.</p>'; return; }
   const { p, fc, cur, tom, problems } = r;
   const day = d => (d ? { upper: d.upper, middle: d.middle, lower: d.lower } : null);
-  const { watch, bandLevel: lineLevel, pwl } = r.risk(l);
+  const risk = r.risk(l), { watch, bandLevel: lineLevel } = risk;
+  // A zone's page: the zone as a whole, PWL wherever a persistent slab problem is listed
+  const pwl = l.zone ? problems.some(pr => /persistent/i.test(pr.name)) : risk.pwl;
   const aspectText = watch.aspects.map(a => COMPASS8[AVY_ASPECTS.indexOf(a)]).join(", ");
   const expired = fc?.expires_time && new Date(fc.expires_time) < new Date();
   const link = p.link || p.center_link;
@@ -4868,7 +5017,8 @@ async function drawLineAvalanche(l) {
     const where = lineLevel ? `${watch.bands.join(", ")} band${watch.bands.length > 1 ? "s" : ""}` : "zone";
     tags.innerHTML = (level >= 1 ? `<span class="avy-pill${level === 5 ? " dark" : ""}" style="background:${avyFill(level)}"
         title="Avalanche danger today, ${where}${expired ? " (forecast expired)" : ""}">${level} · ${avyWord(level)}${lineLevel ? "" : " · zone"}</span>` : "") +
-      (pwl ? `<span class="pwl-tag" title="A persistent slab problem covers ${aspectText}${watch.bands ? ` in the ${watch.bands.join(", ")} band${watch.bands.length > 1 ? "s" : ""}` : " (elevation band not known)"}">PWL</span>` : "");
+      (pwl ? `<span class="pwl-tag" title="${l.zone ? "A persistent slab problem is in today's forecast for the zone"
+        : `A persistent slab problem covers ${aspectText}${watch.bands ? ` in the ${watch.bands.join(", ")} band${watch.bands.length > 1 ? "s" : ""}` : " (elevation band not known)"}`}">PWL</span>` : "");
   }
   if (!cur) {
     box().innerHTML = head + `<p class="muted small">${p.danger_level >= 1 ? `${escHtml(p.center)} shares only the overall danger here, not danger by elevation or aspect.` : "No daily rating for this zone right now."}</p>` + bottomHtml + foot;
@@ -4876,7 +5026,8 @@ async function drawLineAvalanche(l) {
   }
   const hits = problems.filter(pr => watch.covers(pr.location));
   const bandText = watch.bands ? watch.bands.join(", ") : "";
-  const summary = !watch.aspects.length ? "This spot's aspect is unknown and no other aspects were picked, so no problem is matched to it."
+  const summary = l.zone ? "Today's forecast for the whole zone: danger by elevation, and each problem's aspects and elevations."
+    : !watch.aspects.length ? "This spot's aspect is unknown and no other aspects were picked, so no problem is matched to it."
     : `${!lineLevel ? "Elevation band not known for this center, so whole aspects are outlined"
       : watch.bands.length > 1 ? `Up to <b>${avyWord(lineLevel)}</b> across this line's elevations (${bandText} bands)`
       : `<b>${avyWord(lineLevel)}</b> at this line's elevation (${bandText} band)`} · ${
@@ -6310,7 +6461,8 @@ function setupLinePage() {
   card.className = "card";
   card.innerHTML = `<div class="storm-head fav-head"><h3>${escHtml(l.name)}</h3><span class="ski-avy-tags" id="avy-tags-${l.id}"></span>
       <span class="fav-tools"><a class="fav-btn" href="?#skimap">Ski Line Map</a></span></div>
-    <p class="muted small ski-terrain-line">${lineHeightText(l)} · ${l.lat.toFixed(4)}, ${l.lon.toFixed(4)}${l.route?.length ? ` · drawn line of ${l.route.length + 1} points` : ""}${l.points?.length ? ` · ${l.points.length} avy spot${l.points.length > 1 ? "s" : ""}` : ""}</p>
+    <p class="muted small ski-terrain-line">${l.zone ? `Avalanche zone · weather near treeline${l.ft ? ` (${Math.round(l.ft).toLocaleString()} ft)` : ""}, at a spot in the middle of the zone`
+      : lineHeightText(l)} · ${l.lat.toFixed(4)}, ${l.lon.toFixed(4)}${l.route?.length ? ` · drawn line of ${l.route.length + 1} points` : ""}${l.points?.length ? ` · ${l.points.length} avy spot${l.points.length > 1 ? "s" : ""}` : ""}</p>
     <div class="ski-line-chart"></div>
     <div class="avy" id="avy-${l.id}"><p class="muted small">Loading the avalanche forecast…</p></div>`;
   document.getElementById("status").after(card);
@@ -6342,30 +6494,33 @@ function setupLinePage() {
   windScroll.closest(".card").querySelector("h2").insertAdjacentHTML("beforeend",
     ' <span class="muted small">(14 days back, scroll left · forecast to the end)</span>');
 
-  // Notes about the line, after the avalanche forecast
-  const notes = document.createElement("div");
-  notes.className = "line-section";
-  notes.id = "line-notes-sec"; // these ids: redrawn after a sync brings changes (restoredSkiLines)
-  card.querySelector(".avy").after(notes);
-  drawLineNotes(notes);
-  // Photos of the line, after the notes
-  const photos = document.createElement("div");
-  photos.className = "line-section";
-  photos.id = "line-photos-sec";
-  notes.after(photos);
-  drawLinePhotos(photos);
-  // Links about the line (blogs, trip reports…), after the photos
-  const links = document.createElement("div");
-  links.className = "line-section";
-  links.id = "line-links-sec";
-  photos.after(links);
-  drawLineLinks(links);
-  // GPS tracks for the line (links, uploaded files, or drawn on a map), after the links
-  const tracks = document.createElement("div");
-  tracks.className = "line-section";
-  tracks.id = "line-tracks-sec";
-  links.after(tracks);
-  drawLineTracks(tracks);
+  // A line's own sections (not on a zone's page): notes, photos, links and GPS tracks
+  if (!l.zone) {
+    // Notes about the line, after the avalanche forecast
+    const notes = document.createElement("div");
+    notes.className = "line-section";
+    notes.id = "line-notes-sec"; // these ids: redrawn after a sync brings changes (restoredSkiLines)
+    card.querySelector(".avy").after(notes);
+    drawLineNotes(notes);
+    // Photos of the line, after the notes
+    const photos = document.createElement("div");
+    photos.className = "line-section";
+    photos.id = "line-photos-sec";
+    notes.after(photos);
+    drawLinePhotos(photos);
+    // Links about the line (blogs, trip reports…), after the photos
+    const links = document.createElement("div");
+    links.className = "line-section";
+    links.id = "line-links-sec";
+    photos.after(links);
+    drawLineLinks(links);
+    // GPS tracks for the line (links, uploaded files, or drawn on a map), after the links
+    const tracks = document.createElement("div");
+    tracks.className = "line-section";
+    tracks.id = "line-tracks-sec";
+    links.after(tracks);
+    drawLineTracks(tracks);
+  }
 
   // The temperature chart, for the line's highest, main and lowest points (lineTempExtras), its own
   // key, and above it a switch between the temperature and what it feels like (wind chill)
@@ -6972,11 +7127,59 @@ function closeLineBigMap() {
 window.addEventListener("popstate", () => { if (lineBig && !history.state?.lineBig) closeLineBigMap(); });
 // A 3D camera for a line on a Leaflet map: over the line and its tracks, looking straight at the
 // slope (the way opposite to where it faces), tilted
-function line3dCamera(l, path, tracks, map) {
-  const all = [...path, ...tracks.flatMap(({ t }) => t.coords)];
-  const b = L.latLngBounds(all.length ? all : [[l.lat, l.lon]]).pad(0.3), c = b.getCenter();
-  const zoom = Math.min(15, map.getBoundsZoom(b) - 1); // MapLibre's zoom is Leaflet's less one
-  return { center: [c.lng, c.lat], zoom: zoom - 0.3, bearing: l.aspect != null ? (l.aspect + 180) % 360 : 0, pitch: 62 };
+// The 3D camera for a line: framed on its drawn down line only (never the whole GPS track, which
+// may be the full loop up and around), looking at it the way that shows the most of it. Each way
+// within 45° either side of straight uphill (bottom of the line to its top) is tried: the line's
+// points (with their heights) are turned and tilted as the camera would see them, and the way where
+// the line is drawn longest on screen wins, leaning well toward straight uphill (where the slope
+// faces the camera and nothing hides it), so it turns only for a line that bends a lot. Without
+// heights it looks opposite the line's aspect, as before; without a drawn line, at the start point.
+// `reserve`: pixels on the right the line's panel will cover.
+function line3dCamera(l, path, tracks, map, reserve = 0) {
+  const PITCH = 62, rad = Math.PI / 180;
+  const pts = path.length > 1 ? path.map(p => ({ lat: p[0] ?? p.lat, lon: p[1] ?? p.lng })) : [];
+  // Heights in the path's order: the start point sits among the corners as skiPath puts it
+  const at = Math.min(l.mainAt ?? 0, (l.route || []).length), cornerFt = (l.route || []).map(p => p.ft);
+  const heights = [...cornerFt.slice(0, at), l.ft, ...cornerFt.slice(at)];
+  const bearingOf = a => (a + 360) % 360;
+  if (pts.length < 2) {
+    return { center: [l.lon, l.lat], zoom: 14, bearing: l.aspect != null ? bearingOf(l.aspect + 180) : 0, pitch: PITCH };
+  }
+  // Ground metres east and north of the first point, and height in metres (null when not known)
+  const lat0 = pts[0].lat, kx = 111320 * Math.cos(lat0 * rad), ky = 110540;
+  const xyz = pts.map((p, i) => ({ e: (p.lon - pts[0].lon) * kx, n: (p.lat - lat0) * ky, h: heights[i] != null ? heights[i] * 0.3048 : null }));
+  const known = xyz.filter(p => p.h != null);
+  let uphill = l.aspect != null ? bearingOf(l.aspect + 180) : null;
+  if (known.length >= 2) {
+    const lo = known.reduce((a, p) => (p.h < a.h ? p : a)), hi = known.reduce((a, p) => (p.h > a.h ? p : a));
+    if (hi.h - lo.h > 15) uphill = bearingOf(Math.atan2(hi.e - lo.e, hi.n - lo.n) / rad);
+  }
+  // Each point as the camera sees it, looking toward `bearing`: across the screen and up the screen
+  const hMean = known.length ? known.reduce((a, p) => a + p.h, 0) / known.length : 0;
+  const view = bearing => {
+    const s = Math.sin(bearing * rad), c = Math.cos(bearing * rad);
+    return xyz.map(p => {
+      const across = p.e * c - p.n * s, ahead = p.e * s + p.n * c;
+      return { x: across, y: ahead * Math.cos(PITCH * rad) + ((p.h ?? hMean) - hMean) * Math.sin(PITCH * rad) };
+    });
+  };
+  const drawnLength = v => v.slice(1).reduce((a, p, i) => a + Math.hypot(p.x - v[i].x, p.y - v[i].y), 0);
+  let bearing = uphill ?? 0;
+  if (uphill != null && known.length >= 2) {
+    let best = drawnLength(view(uphill)) * 1.15; // turning has to show clearly more of the line
+    for (let d = -45; d <= 45; d += 5) {
+      const score = drawnLength(view(uphill + d)) * (0.4 + 0.6 * Math.cos(d * rad));
+      if (score > best) { best = score; bearing = bearingOf(uphill + d); }
+    }
+  }
+  // Zoom so the line, as seen, fills about 60% of the width left of the panel and of the height
+  const v = view(bearing), span = k => Math.max(30, Math.max(...v.map(p => p[k])) - Math.min(...v.map(p => p[k])));
+  const size = map.getSize(), w = Math.max(200, size.x - reserve), hgt = Math.max(200, size.y);
+  // MapLibre's metres per pixel at zoom z is 78271.517 × cos(latitude) / 2^z (512-pixel squares)
+  const fit = Math.min(Math.log2(78271.517 * Math.cos(lat0 * rad) * w * 0.6 / span("x")),
+    Math.log2(78271.517 * Math.cos(lat0 * rad) * hgt * 0.6 / span("y")));
+  const b = L.latLngBounds(pts.map(p => [p.lat, p.lon])), c = b.getCenter();
+  return { center: [c.lng, c.lat], zoom: Math.max(11, Math.min(15.5, fit)), bearing, pitch: PITCH };
 }
 const trackFeature = (coords, color) => ({ type: "Feature", properties: { color }, geometry: { type: "LineString", coordinates: coords.map(([la, lo]) => [lo, la]) } });
 // Preview line, from a line's panel on the Ski Line Map: the 3D view on satellite pictures, facing
@@ -6989,8 +7192,9 @@ function skiLine3d(l, button) {
   const { path, tracks } = lineTrackShapes(line);
   const lines = () => { const fc = ski3dLines(); fc.features.push(...tracks.map(({ t, color }) => trackFeature(t.coords, color))); return fc; };
   // Already in 3D (the panel opened there): fly to the line, facing it, on satellite pictures, with its tracks
+  const reserve = () => matchMedia("(max-width: 700px)").matches ? 0 : Math.min(skiPanel?.offsetWidth ?? 0, skiMap.getSize().x / 2) + 20;
   if (ski3d && ski3dCtx?.from === skiMap) {
-    const cam = line3dCamera(line, path, tracks, skiMap);
+    const cam = line3dCamera(line, path, tracks, skiMap, reserve());
     ski3dBase("Hi-res satellite");
     ski3dCtx.lines = lines;
     ski3d.getSource("ski-lines")?.setData(lines());
@@ -7002,7 +7206,7 @@ function skiLine3d(l, button) {
   const phone = matchMedia("(max-width: 700px)").matches;
   const was = { center: skiMap.getCenter(), zoom: skiMap.getZoom() };
   showSki3d(true, {
-    button, base: "Hi-res satellite", camera: line3dCamera(line, path, tracks, skiMap), keepPanel: true, lines, preview: was,
+    button, base: "Hi-res satellite", camera: line3dCamera(line, path, tracks, skiMap, reserve()), keepPanel: true, lines, preview: was,
     panelOver: !phone,
     info: phone ? div => {
       const f = lineFacts(line);

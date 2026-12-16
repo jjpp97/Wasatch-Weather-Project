@@ -261,6 +261,14 @@ body.skimap-full #ski-map {
 }
 body.skimap-full #ski-map .leaflet-top { top: var(--map-top, 110px); }
 body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-height: calc(100% - var(--map-top, 110px) - 40px); }
+/* The Topo base map (detailTopo in app.js): the soft relief darkening the shaded sides in a cool grey,
+   the sunlit sides lifted gently, and the topo's dark lettering laid back over so names stay clear */
+.topo-soft { mix-blend-mode: multiply; }
+.topo-soft img { filter: brightness(1.3) contrast(1) sepia(0.25) hue-rotate(155deg) saturate(0.55); }
+.topo-glow { mix-blend-mode: screen; }
+.topo-glow img { filter: grayscale(1) brightness(0.8) contrast(1.5); }
+.topo-ink { mix-blend-mode: multiply; }
+.topo-ink img { filter: grayscale(1) brightness(1.2) contrast(5); }
 /* The slope shading's colour key (topoMap in app.js), above the layer switcher in the bottom left */
 .slope-key {
   display: flex; flex-direction: column; gap: 3px; padding: 7px 10px; font: 0.75rem/1.2 var(--body); color: #222;
@@ -455,7 +463,7 @@ body.map-mode footer { display: none; }
 .ski-wx-col { display: flex; flex-direction: column; align-items: center; min-width: 19px; line-height: 14px; }
 .ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
 .ski-wx-off .ski-wx-days { visibility: hidden; }
-.ski-expand-3d { margin-left: 6px; padding: 2px 9px; color: #fff; background: #2f7de1; border-color: #2f7de1; } /* a line's panel, after its last storm */
+.ski-expand-3d { margin-left: 6px; padding: 2px 9px; color: #fff; background: #2f7de1; border-color: #2f7de1; } /* a line's panel, after its height and aspect */
 .ski-storm { color: #9fd8ff; font: 700 11px/17px var(--body); padding: 0 3px; white-space: nowrap; } /* Line last storm */
 .ski-storm b { color: #ececed; font-weight: 600; }
 .ski-weekend-dates { padding: 4px 8px; font: 0.75rem/1.2 var(--body); color: #222; background: rgba(255, 255, 255, 0.92); border-radius: 6px; box-shadow: 0 1px 5px rgba(0, 0, 0, 0.4); white-space: nowrap; } /* shared with nearby lines, zoomed out (skiWxShare) */
