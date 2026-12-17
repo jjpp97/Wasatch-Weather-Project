@@ -463,6 +463,14 @@ body.map-mode footer { display: none; }
 .ski-wx-col { display: flex; flex-direction: column; align-items: center; min-width: 19px; line-height: 14px; }
 .ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
 .ski-wx-off .ski-wx-days { visibility: hidden; }
+/* Import GPX files, on the Ski Lines page */
+.ski-import-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.ski-import-head label { flex: none; cursor: pointer; }
+.ski-import-over { outline: 2px dashed #6cc3ff; outline-offset: -6px; }
+.ski-import-list { margin: 10px 0 0; padding-left: 18px; }
+.ski-import-list li { margin: 3px 0; }
+.ski-import-ok { color: #5fd3a3; }
+.ski-import-ok a { color: inherit; text-decoration: underline; }
 .ski-expand-3d { margin-left: 6px; padding: 2px 9px; color: #fff; background: #2f7de1; border-color: #2f7de1; } /* a line's panel, after its height and aspect */
 .ski-storm { color: #9fd8ff; font: 700 11px/17px var(--body); padding: 0 3px; white-space: nowrap; } /* Line last storm */
 .ski-storm b { color: #ececed; font-weight: 600; }

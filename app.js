@@ -3879,7 +3879,8 @@ function drawSkiMarkers() {
     const box = document.createElement("div");
     box.className = "ski-pop ski-pop-wide";
     box.innerHTML = `<div class="ski-pop-head"><b>${escHtml(l.name)}</b><span class="ski-avy-tags"></span></div>
-      <div class="muted small">${[l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null, l.aspect != null ? `${aspect8(l.aspect)}-facing` : null].filter(Boolean).join(" · ")}
+      <div class="muted small">${skiFilling.has(l.id) ? "Checking height and aspect…"
+        : [l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null, l.aspect != null ? `${aspect8(l.aspect)}-facing` : null].filter(Boolean).join(" · ")}
         <button type="button" class="fav-btn ski-expand-3d" title="See this line on satellite pictures in 3D, facing it, with its GPS tracks. Click the map to come back.">Preview line</button></div>
       <div class="ski-pop-days"><span class="muted small">Loading the forecast…</span></div>
       <div class="small ski-pop-storm"></div>
@@ -4436,17 +4437,19 @@ function newSkiLine(latlng, existing = null) {
   }
   let terrain = lookUpStart(existing ? Promise.resolve({ ft: existing.ft, aspect: existing.aspect, slope: existing.slope }) : terrainAt(lat, lon));
   if (matchMedia("(pointer: fine)").matches) input.focus(); // with a mouse; on a touch screen it would raise the keyboard over the map
+  // Save: the line is saved and the window closed at once, with whatever heights and aspects are
+  // known; any still being looked up are filled into the saved line when they come
+  // (fillSkiTerrain), so the next line can be started meanwhile
   let saving = false;
   const save = async () => {
     if (saving) return;
     saving = true;
-    const t = await terrain;
-    await Promise.all([...route, ...spots].map(p => p.terrain));
-    const round = v => (v == null ? null : Math.round(v));
-    const keep = list => list.map(p => ({ lat: p.lat, lon: p.lon, ft: round(p.ft), aspect: round(p.aspect), slope: round(p.slope) }));
+    // The start point's lookup if it's done (a settled promise wins the race), else nothing yet
+    const t = await Promise.race([terrain, Promise.resolve(null)]);
+    const keep = list => list.map(p => (p.ready ? skiTerrainPoint(p) : { lat: p.lat, lon: p.lon, ft: null, aspect: null, slope: null }));
     const lines = loadSkiLines();
     const line = { id: existing?.id ?? newId(), name: input.value.trim() || existing?.name || `Line ${lines.length + 1}`, lat, lon,
-      ft: round(t.ft), aspect: round(t.aspect), slope: round(t.slope),
+      ...(t ? skiTerrainPoint(t, false) : { ft: null, aspect: null, slope: null }),
       extraAspects: picked("aspects"), extraBands: picked("bands"),
       route: keep(route), mainAt: Math.min(mainAt, route.length), points: keep(spots),
       links: existing?.links || [], tracks: existing?.tracks || [] }; // added on the line's own page, and kept through Modify
@@ -4457,9 +4460,46 @@ function newSkiLine(latlng, existing = null) {
     skiData.delete(line.id); // its forecast is fetched again, in case the start point moved
     popup.close();
     drawSkiMarkers();
+    const waiting = [...route, ...spots].filter(p => !p.ready);
+    if (!t || waiting.length) fillSkiTerrain(line.id, t ? null : { lat, lon, terrain }, waiting);
   };
   box.querySelector('[data-go="save"]').onclick = save;
   input.addEventListener("keydown", e => { if (e.key === "Enter") save(); });
+}
+
+// A point's height, aspect and slope as a line keeps them (whole numbers); with `where`, its place too
+const skiTerrainPoint = (p, where = true) => {
+  const round = v => (v == null ? null : Math.round(v));
+  return { ...(where ? { lat: p.lat, lon: p.lon } : {}), ft: round(p.ft), aspect: round(p.aspect), slope: round(p.slope) };
+};
+// The heights and aspects still being looked up when a line was saved, put into the saved line as
+// they come: its main point (`start`: { lat, lon, terrain }, or null if it was known) and the
+// corners and spots in `waiting`, each matched by its place. A point moved or taken off in the
+// meantime (with Modify) is left alone, and nothing happens if the line was removed.
+const skiFilling = new Set(); // ids of lines still being filled in
+function fillSkiTerrain(id, start, waiting) {
+  skiFilling.add(id);
+  Promise.all([start?.terrain ?? null, ...waiting.map(p => p.terrain)]).then(([t]) => {
+    skiFilling.delete(id); // before redrawing, so its panel shows what's known
+    const lines = loadSkiLines(), l = lines.find(x => x.id === id);
+    if (!l) return;
+    let changed = false;
+    if (start && t && l.lat === start.lat && l.lon === start.lon && l.ft == null && l.aspect == null) {
+      Object.assign(l, skiTerrainPoint(t, false));
+      changed = true;
+    }
+    for (const p of waiting) {
+      const saved = [...(l.route || []), ...(l.points || [])].find(q => q.lat === p.lat && q.lon === p.lon && q.ft == null && q.aspect == null);
+      if (saved && p.ready) { Object.assign(saved, skiTerrainPoint(p)); changed = true; }
+    }
+    if (!changed) { if (skiMap) drawSkiMarkers(); return; }
+    saveSkiLines(lines);
+    skiData.delete(id); // its forecast again, now at the start point's height
+    if (skiMap) drawSkiMarkers();
+    if (skiPanelLine === id) skiOpeners.get(id)?.(); // its open panel, with the aspects now known
+    if (!document.getElementById("view-skilines").hidden) renderSkiLines();
+  }).catch(err => console.warn("Line's heights and aspects not filled in", err))
+    .finally(() => skiFilling.delete(id));
 }
 
 function removeSkiLine(id) {
@@ -4527,6 +4567,195 @@ document.getElementById("ski-restore").addEventListener("change", async e => {
   if (skiMap) drawSkiMarkers();
   renderSkiLines();
   if (photos) skiSyncSoon();
+});
+
+// ---------- GPS files into ski lines ----------
+// Import GPX files on the Ski Lines page: each file (GPX, KML or GeoJSON) becomes a line, saved and
+// synced like one made on the map. Heights along the track (Open-Meteo, about 90 m detail, at the
+// points trackVert uses) find its biggest descent: the track's turning points, wherever it turns
+// after rising or falling IMPORT_TURN_M, and the biggest drop from a top to the next bottom. That
+// descent, simplified to at most IMPORT_MAX_CORNERS corners, is the drawn line, from its top (the
+// main point) down, each corner with its height, aspect and slope (terrainAt, as when clicked). The
+// whole file is the line's GPS track. A file whose top is within IMPORT_SAME_M of a line already
+// saved (or one made earlier in the same import), or whose descent mostly runs along a drawn line
+// (or that line mostly along it: IMPORT_SAME_SHARE within IMPORT_NEAR_M), adds its track to that
+// line instead.
+const IMPORT_SAME_M = 150, IMPORT_NEAR_M = 80, IMPORT_SAME_SHARE = 0.7, IMPORT_TURN_M = 60, IMPORT_MIN_DROP_M = 60, IMPORT_MAX_CORNERS = 14;
+// The share of points (each [lat, lon]) within IMPORT_NEAR_M of a path, measured to its segments in ground metres
+function alongShare(points, path) {
+  const kx = 111320 * Math.cos(path[0][0] * Math.PI / 180), ky = 110540, xy = ([la, lo]) => [lo * kx, la * ky];
+  const segs = path.slice(1).map((p, i) => [xy(path[i]), xy(p)]);
+  const near = p => {
+    const [px, py] = xy(p);
+    return segs.some(([[ax, ay], [bx, by]]) => {
+      const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+      const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+      return Math.hypot(px - ax - t * dx, py - ay - t * dy) <= IMPORT_NEAR_M;
+    });
+  };
+  return points.filter(near).length / points.length;
+}
+async function elevationsM(pts) {
+  const out = [];
+  for (let i = 0; i < pts.length; i += 100) {
+    const part = pts.slice(i, i + 100);
+    const j = await apiJson(`https://api.open-meteo.com/v1/elevation?latitude=${part.map(p => p[0].toFixed(5)).join(",")}&longitude=${part.map(p => p[1].toFixed(5)).join(",")}`);
+    out.push(...j.elevation);
+  }
+  return out;
+}
+// [top, bottom] indices of the biggest descent in a list of heights, or null if none drops IMPORT_MIN_DROP_M
+function biggestDescent(elev) {
+  const peaks = [], troughs = [];
+  let mode = 0, hi = 0, lo = 0; // mode: 1 rising, -1 falling, 0 not known yet
+  for (let i = 1; i < elev.length; i++) {
+    if (mode !== -1) {
+      if (elev[i] > elev[hi]) hi = i;
+      if (elev[hi] - elev[i] >= IMPORT_TURN_M) { peaks.push(hi); mode = -1; lo = i; continue; }
+    }
+    if (mode !== 1) {
+      if (elev[i] < elev[lo]) lo = i;
+      if (elev[i] - elev[lo] >= IMPORT_TURN_M) { if (mode === -1) troughs.push(lo); mode = 1; hi = i; }
+    }
+  }
+  if (mode === -1) troughs.push(lo);
+  let best = null;
+  peaks.forEach(p => {
+    const t = troughs.find(k => k > p);
+    if (t != null && elev[p] - elev[t] >= IMPORT_MIN_DROP_M && (!best || elev[p] - elev[t] > elev[best[0]] - elev[best[1]])) best = [p, t];
+  });
+  return best;
+}
+// A path's corners (Douglas-Peucker, in ground metres), the tolerance doubled until there are at most `max`
+function simplifyPath(pts, max) {
+  const kx = 111320 * Math.cos(pts[0][0] * Math.PI / 180), ky = 110540;
+  const xy = pts.map(([la, lo]) => [lo * kx, la * ky]);
+  const off = (p, a, b) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+    return len ? Math.abs(dy * p[0] - dx * p[1] + b[0] * a[1] - b[1] * a[0]) / len : Math.hypot(p[0] - a[0], p[1] - a[1]);
+  };
+  for (let tol = 15; ; tol *= 2) {
+    const keep = new Set([0, pts.length - 1]);
+    const split = (i, j) => {
+      let far = -1, at = -1;
+      for (let k = i + 1; k < j; k++) { const d = off(xy[k], xy[i], xy[j]); if (d > far) { far = d; at = k; } }
+      if (far > tol) { keep.add(at); split(i, at); split(at, j); }
+    };
+    split(0, pts.length - 1);
+    if (keep.size <= max) return [...keep].sort((a, b) => a - b).map(k => pts[k]);
+  }
+}
+async function importGpsFile(file, say) {
+  const { coords, name } = readTrackFile(await file.text(), file.name);
+  say("finding the descent…");
+  const pts = sampleTrack(coords), elev = await elevationsM(pts);
+  // The track's climbing and descending, as trackVert works it out (the same points)
+  let gain = 0, loss = 0, ref = elev[0];
+  for (const e of elev.slice(1)) {
+    if (e - ref >= 2) { gain += e - ref; ref = e; } else if (ref - e >= 2) { loss += ref - e; ref = e; }
+  }
+  const track = { id: newId(), name, kind: "file", coords: thinTrack(coords), gain: Math.round(gain * 3.28084), loss: Math.round(loss * 3.28084) };
+  const run = biggestDescent(elev);
+  const top = run ? pts[run[0]] : pts[elev.indexOf(Math.max(...elev))], descent = run ? pts.slice(run[0], run[1] + 1) : null;
+  // Already a line here (its main point near this top, or most of either run along the other):
+  // its track goes with it
+  const lines = loadSkiLines();
+  const sameRun = l => {
+    const path = skiPath(l);
+    if (!descent || path.length < 2) return false;
+    return alongShare(descent, path) >= IMPORT_SAME_SHARE || alongShare(sampleTrack(path, 30, 200), descent) >= IMPORT_SAME_SHARE;
+  };
+  const near = lines.map(l => ({ l, d: metresBetween([l.lat, l.lon], top) })).filter(x => x.d <= IMPORT_SAME_M || sameRun(x.l))
+    .sort((a, b) => a.d - b.d)[0]?.l;
+  if (near) {
+    near.tracks ||= [];
+    if (near.tracks.some(t => t.name === track.name && t.coords?.length === track.coords.length)) return { line: near, already: true };
+    near.tracks.push(track);
+    saveSkiLines(lines);
+    return { line: near, attached: true };
+  }
+  say("reading the terrain…");
+  const corners = run ? simplifyPath(pts.slice(run[0], run[1] + 1), IMPORT_MAX_CORNERS) : [top];
+  const terr = await Promise.all(corners.map(([la, lo]) => terrainAt(la, lo)));
+  const round = v => (v == null ? null : Math.round(v));
+  const at = (k, [la, lo]) => ({ lat: Number(la.toFixed(5)), lon: Number(lo.toFixed(5)), ft: round(terr[k].ft), aspect: round(terr[k].aspect), slope: round(terr[k].slope) });
+  const main = at(0, corners[0]);
+  const line = { id: newId(), name, lat: main.lat, lon: main.lon, ft: main.ft, aspect: main.aspect, slope: main.slope,
+    extraAspects: [], extraBands: [], route: corners.slice(1).map((p, k) => at(k + 1, p)), mainAt: 0, points: [], links: [], tracks: [track] };
+  const fresh = loadSkiLines(); // read again: the terrain took a moment
+  fresh.push(line);
+  saveSkiLines(fresh);
+  return { line, made: true, dropFt: run ? Math.round((elev[run[0]] - elev[run[1]]) * 3.28084) : null };
+}
+async function importGpsLines(files) {
+  const list = document.getElementById("ski-import-list");
+  list.hidden = false;
+  list.innerHTML = "";
+  for (const file of files) {
+    const li = document.createElement("li");
+    li.innerHTML = `<b>${escHtml(file.name)}</b> <span class="muted">reading…</span>`;
+    list.append(li);
+    const say = (html, cls = "muted") => { li.querySelector("span").className = cls; li.querySelector("span").innerHTML = html; };
+    try {
+      const r = await importGpsFile(file, text => say(escHtml(text)));
+      const link = `<a href="${skiLineHref(r.line)}">${escHtml(r.line.name)}</a>`;
+      if (r.already) say(`already on ${link}, left as it is`);
+      else if (r.attached) say(`✓ track added to ${link}`, "ski-import-ok");
+      else say(`✓ new line ${link}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no clear descent, so just its top"}${
+        r.line.aspect != null ? `, ${aspect8(r.line.aspect)}-facing at the top` : ""}`, "ski-import-ok");
+      if (!r.already) skiData.delete(r.line.id);
+    } catch (err) {
+      console.warn(`Couldn't import ${file.name}`, err);
+      say(`couldn't import it: ${escHtml(err.message || String(err))}`, "sync-bad");
+    }
+  }
+  if (!syncConfig()) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Sync is off, so these lines are in this browser only. Connect above to send them to GitHub.";
+    list.append(li);
+  }
+  if (skiMap) drawSkiMarkers();
+  renderSkiLines();
+}
+// Files picked (several at once), a whole folder (its GPS files, subfolders too), or either dropped
+// on the import card. Anything that isn't a GPS file by its name is left out.
+const isGpsFile = f => /\.(gpx|kml|geojson|json)$/i.test(f.name);
+let importing = false;
+async function importPicked(files) {
+  const gps = files.filter(isGpsFile).sort((a, b) => a.name.localeCompare(b.name));
+  const list = document.getElementById("ski-import-list");
+  if (!gps.length) { list.hidden = false; list.innerHTML = '<li class="muted">No GPX, KML or GeoJSON files in that.</li>'; return; }
+  if (importing) return;
+  importing = true;
+  try { await importGpsLines(gps); } finally { importing = false; }
+}
+["ski-import", "ski-import-folder"].forEach(id => document.getElementById(id).addEventListener("change", e => {
+  const files = [...e.currentTarget.files];
+  e.currentTarget.value = "";
+  if (files.length) importPicked(files);
+}));
+// Dropped items: files as they are, folders opened (and their folders) for the files inside
+async function droppedFiles(items) {
+  const out = [];
+  const walk = async entry => {
+    if (!entry) return;
+    if (entry.isFile) { out.push(await new Promise((ok, no) => entry.file(ok, no))); return; }
+    const reader = entry.createReader();
+    for (let batch; (batch = await new Promise((ok, no) => reader.readEntries(ok, no))).length;) for (const e of batch) await walk(e);
+  };
+  for (const entry of [...items].map(i => i.webkitGetAsEntry?.())) await walk(entry);
+  return out;
+}
+const importCard = document.querySelector(".ski-import");
+importCard.addEventListener("dragover", e => { e.preventDefault(); importCard.classList.add("ski-import-over"); });
+importCard.addEventListener("dragleave", e => { if (!importCard.contains(e.relatedTarget)) importCard.classList.remove("ski-import-over"); });
+importCard.addEventListener("drop", async e => {
+  e.preventDefault();
+  importCard.classList.remove("ski-import-over");
+  const items = e.dataTransfer.items;
+  const files = items?.length && items[0].webkitGetAsEntry ? await droppedFiles(items) : [...e.dataTransfer.files];
+  importPicked(files);
 });
 
 document.getElementById("ski-jump").addEventListener("click", e =>
