@@ -2800,7 +2800,8 @@ function showSkiMap(on) {
   if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); return; }
   skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY, map => skiDotsControl().addTo(map));
   skiLocateControl().addTo(skiMap); // added last, so it sits above + and −
-  ski3dButton().addTo(skiMap); // and 3D above that
+  skiImportControl().addTo(skiMap); // Import GPX files above that
+  ski3dButton().addTo(skiMap); // and 3D above that (the weekend dates go just above it)
   drawSkiLegend();
   skiMap.on("zoomend", fitSkiLabels);
   // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
@@ -2894,7 +2895,12 @@ const SKI_WX_MODES = ["weekend", "nextsun"]; // the line modes showing forecast 
 // and snow at its main point, skiLineStorm)
 const LINE_STRIP_MODES = [...SKI_WX_MODES, "laststorm"];
 const ZONE_MODES = ["zone", "zoneweekend"]; // markers for the avalanche zones themselves (drawZoneMarkers)
-let skiDotMode = (() => { try { const m = localStorage.getItem(SKI_DOTS_KEY); return ["skied", ...ZONE_MODES, ...LINE_STRIP_MODES].includes(m) ? m : "avy"; } catch { return "avy"; } })();
+// "lines": every line in one light blue (as FATMAP drew its routes), drawn lines thicker with the
+// line's name along them and no dot; lines without a drawn line keep a dot, in the same blue
+const SKI_LINE_BLUE = "#4cb8ff";
+let skiDotMode = (() => { try { const m = localStorage.getItem(SKI_DOTS_KEY); return ["skied", "lines", ...ZONE_MODES, ...LINE_STRIP_MODES].includes(m) ? m : "avy"; } catch { return "avy"; } })();
+// Whether a line's dot is left off in the mode in use (Ski lines: a drawn line carries its name instead)
+const skiDotHidden = l => skiDotMode === "lines" && !!l.route?.length;
 // A storm's dates as "12/15-12/16" (one day: "12/15")
 const stormDates = s => { const md = k => `${Number(k.slice(5, 7))}/${Number(k.slice(8, 10))}`; return s.from === s.to ? md(s.from) : `${md(s.from)}-${md(s.to)}`; };
 const stormHtml = (text, inches, title) => `<span class="ski-storm" title="${escHtml(title)}"><b>${text}</b> ${inches}"</span>`;
@@ -2939,10 +2945,11 @@ function skiWxIcon(m, size) {
 }
 // A line marker's icon, its drawn line's colour, and its condition for grouping, in the mode picked
 const skiMarkIcon = (m, size) => (skiDotMode === "skied" ? skiPinIcon(size, null, false, skiedHex(m))
+  : skiDotMode === "lines" ? skiPinIcon(size, null, false, SKI_LINE_BLUE)
   : LINE_STRIP_MODES.includes(skiDotMode) ? skiWxIcon(m, size) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
-const skiMarkHex = m => (skiDotMode === "skied" ? skiedHex(m) : avyHex(m.skiLevel));
+const skiMarkHex = m => (skiDotMode === "skied" ? skiedHex(m) : skiDotMode === "lines" ? SKI_LINE_BLUE : avyHex(m.skiLevel));
 // (In the weather modes the dots group by danger alone: the weather is shared out separately, see skiWxShare)
-const skiCondOf = m => (skiDotMode === "skied" ? `skied|${!!m.skiSkied}` : m.skiCond ?? "");
+const skiCondOf = m => (skiDotMode === "skied" ? `skied|${!!m.skiSkied}` : skiDotMode === "lines" ? "lines" : m.skiCond ?? "");
 // The weather shown for several lines at once: in Next sunny days, the days sunny or partly cloudy
 // at half of them or more (failing any, the first line's); for the weekend, each day's most common symbol
 function skiWxCombined(members) {
@@ -3145,7 +3152,7 @@ function setSkiDotMode(mode) {
 }
 // The box (added between the layer switcher and + / −): the mode in use on two short lines;
 // clicked, it lists both, and picking one switches to it and folds the list away
-const SKI_DOT_MODES = { avy: "Avalanche<br>risk", skied: "Skied /<br>not skied", weekend: "Line<br>weekend", nextsun: "Line<br>sunny days", laststorm: "Line<br>last storm", zone: "Zone<br>sunny days", zoneweekend: "Zone<br>weekend" };
+const SKI_DOT_MODES = { avy: "Avalanche<br>risk", lines: "Ski<br>lines", skied: "Skied /<br>not skied", weekend: "Line<br>weekend", nextsun: "Line<br>sunny days", laststorm: "Line<br>last storm", zone: "Zone<br>sunny days", zoneweekend: "Zone<br>weekend" };
 function skiDotsControl() {
   const box = L.control({ position: "bottomleft" });
   box.onAdd = () => {
@@ -3245,6 +3252,59 @@ function ski3dButton() {
   };
   return ctl;
 }
+// Import GPX files from the Ski Line Map: a button (above 3D) to pick files, or files and folders
+// dropped on the map. They're imported as on the Ski Lines page (importGpsLines), each file's row
+// in a box at the top of the map, and the map then moves to show the lines made or added to.
+const UPLOAD_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>`;
+function skiImportControl() {
+  const ctl = L.control({ position: "bottomleft" });
+  ctl.onAdd = map => {
+    const div = L.DomUtil.create("div", "leaflet-bar ski-import-btn");
+    div.innerHTML = `<a href="#" role="button" title="Import GPX files as ski lines (or drop them on the map)" aria-label="Import GPX files as ski lines">${UPLOAD_ICON}</a>
+      <input type="file" multiple hidden accept=".gpx,.kml,.geojson,.json,application/gpx+xml,application/vnd.google-earth.kml+xml,application/geo+json">`;
+    const input = div.querySelector("input");
+    div.firstElementChild.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); input.click(); });
+    input.addEventListener("change", () => {
+      const files = [...input.files];
+      input.value = "";
+      if (files.length) skiMapImport(map, files);
+    });
+    L.DomEvent.disableClickPropagation(div);
+    // Dropped on the map: an outline while files are dragged over it
+    const box = map.getContainer();
+    box.addEventListener("dragover", e => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); box.classList.add("ski-import-over"); } });
+    box.addEventListener("dragleave", e => { if (!box.contains(e.relatedTarget)) box.classList.remove("ski-import-over"); });
+    box.addEventListener("drop", async e => {
+      if (![...e.dataTransfer.types].includes("Files")) return;
+      e.preventDefault();
+      box.classList.remove("ski-import-over");
+      const items = e.dataTransfer.items;
+      skiMapImport(map, items?.length && items[0].webkitGetAsEntry ? await droppedFiles(items) : [...e.dataTransfer.files]);
+    });
+    return div;
+  };
+  return ctl;
+}
+async function skiMapImport(map, files) {
+  const holder = map.getContainer();
+  let box = holder.querySelector(".ski-import-float");
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "ski-import-float";
+    box.innerHTML = `<div class="ski-import-float-head"><b>Importing GPX files</b><button type="button" class="link-remove" aria-label="Close">×</button></div>
+      <ul class="small ski-import-list"></ul>`;
+    box.querySelector("button").onclick = () => box.remove();
+    L.DomEvent.disableClickPropagation(box);
+    L.DomEvent.disableScrollPropagation(box);
+    holder.append(box);
+  }
+  const head = box.querySelector("b");
+  head.textContent = "Importing GPX files…";
+  const lines = await importPicked(files, box.querySelector("ul"));
+  head.textContent = lines.length ? `Imported ${files.filter(isGpsFile).length} file${files.filter(isGpsFile).length === 1 ? "" : "s"}` : "GPX import";
+  const corners = lines.flatMap(l => skiPath(loadSkiLines().find(x => x.id === l.id) ?? l));
+  if (corners.length) map.fitBounds(L.latLngBounds(corners).pad(0.3), { maxZoom: 15 });
+}
 // The lines as GeoJSON, coloured as on the 2D map
 function ski3dLines() {
   return { type: "FeatureCollection", features: [...skiMains.values()].filter(({ line }) => line.route?.length).map(({ line, main }) => ({
@@ -3258,7 +3318,7 @@ function ski3dDraw() {
   if (!ski3d) return;
   ski3d.getSource("ski-lines")?.setData((ski3dCtx?.lines ?? ski3dLines)()); // made with the lines, so only changes need this
   ski3dMarkers.forEach(m => m.remove());
-  ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line)).map(({ line, main }) => {
+  ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line) && !skiDotHidden(line)).map(({ line, main }) => {
     const el = document.createElement("div");
     el.className = "ski3d-pin";
     const icon = skiMarkIcon(main, 16).options;
@@ -3777,6 +3837,9 @@ function drawSkiLegend() {
       div.innerHTML = `<button type="button" class="ski-legend-head" aria-expanded="${skiLegendOpen}">Legend<span class="caret" aria-hidden="true">▾</span></button>
         ${!skiLegendOpen ? "" : skiDotMode === "skied"
           ? `<b>Ski lines</b><span>${dot(SKIED_HEX)}Skied</span><span>${dot(UNSKIED_HEX)}Not skied yet</span>`
+          : skiDotMode === "lines"
+          ? `<b>Ski lines</b><span><i class="ski-line-key" style="background:${SKI_LINE_BLUE}"></i>A drawn line, named along it</span>
+            <span>${dot(SKI_LINE_BLUE)}A line with no drawn line</span><span class="muted">Click one for its forecast and avalanche danger</span>`
           : `${skiDotMode === "weekend" ? `<b>Line weekend</b><span class="muted">Sat, then Sun, over each dot</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · ☁️ Cloudy</span><span class="ski-wx-key">🌨️ Snow · ❄️ Heavy snow · 🌧️ Rain</span>`
             : skiDotMode === "nextsun" ? `<b>Line sunny days</b><span class="muted">Each one in the next 7 days, over each dot</span>
@@ -3817,9 +3880,9 @@ const avyHex = lvl => AVY_HEX[lvl] ?? "#a3a5aa";
 // edge, so it shows on imagery and topo alike. With `open`, a wider see-through line over it takes
 // clicks (opening the line; or, while points are being picked, adding one there) and shows `name` on
 // hover. Returns { move(corners), color(hex) }.
-const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "") => {
-  const edge = L.polyline(latlngs, { color: "#141517", weight: 4, opacity: 0.45, interactive: false }).addTo(layer);
-  const line = L.polyline(latlngs, { color, weight: 2, opacity: 1, interactive: false }).addTo(layer);
+const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bold = false) => {
+  const edge = L.polyline(latlngs, { color: "#141517", weight: bold ? 6 : 4, opacity: 0.45, interactive: false }).addTo(layer);
+  const line = L.polyline(latlngs, { color, weight: bold ? 4 : 2, opacity: 1, interactive: false }).addTo(layer);
   const hit = open && L.polyline(latlngs, { color: "#000", weight: 16, opacity: 0, bubblingMouseEvents: false })
     .on("click", e => (skiPointPicker ? skiPointPicker(e.latlng.wrap()) : open()))
     .bindTooltip(name, { sticky: true, direction: "right", offset: [12, 0], className: "ski-label" })
@@ -3829,6 +3892,37 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "") => 
     color: hex => line.setStyle({ color: hex }),
   };
 };
+// A line's name written along it (Ski lines), in the middle of the line, reading left to right: an
+// unseen copy of the line, run west to east, carries the words (an SVG textPath). Hidden while the
+// line is drawn too short on screen for the whole name; it never takes clicks (the line under it does).
+function skiNameAlong(latlngs, name, layer) {
+  const pts = latlngs[0][1] <= latlngs[latlngs.length - 1][1] ? latlngs : [...latlngs].reverse();
+  const guide = L.polyline(pts, { opacity: 0, weight: 1, interactive: false });
+  let text = null, map = null;
+  const fit = () => {
+    if (!text || !guide._path) return;
+    text.style.visibility = text.getComputedTextLength() + 24 <= guide._path.getTotalLength() ? "" : "hidden";
+  };
+  guide.on("add", () => {
+    map = guide._map;
+    const svg = "http://www.w3.org/2000/svg", id = `ski-name-${L.stamp(guide)}`;
+    guide._path.id = id;
+    text = document.createElementNS(svg, "text");
+    text.setAttribute("class", "ski-line-name");
+    text.setAttribute("dy", "0.35em");
+    const along = document.createElementNS(svg, "textPath");
+    along.setAttribute("href", `#${id}`);
+    along.setAttribute("startOffset", "50%");
+    along.setAttribute("text-anchor", "middle");
+    along.textContent = name;
+    text.append(along);
+    guide._path.after(text);
+    fit();
+    map.on("moveend", fit); // after a zoom, once Leaflet has drawn the lines at the new size (zoomend is too soon)
+  });
+  guide.on("remove", () => { text?.remove(); text = null; map?.off("moveend", fit); });
+  return guide.addTo(layer);
+}
 // Each saved line's opener (its side panel), whether or not its marker is on the map
 const skiOpeners = new Map();
 const skiMains = new Map(); // line id -> { line, main marker }, for the 3D view's colours
@@ -3873,7 +3967,9 @@ function drawSkiMarkers() {
   skiMains.clear();
   ski3dSoon();
   loadSkiLines().filter(l => l.id !== skiEditingId).forEach(l => {
-    const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers, undefined, () => main.skiOpen(), escHtml(l.name)) : null;
+    const linesMode = skiDotMode === "lines";
+    const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers, linesMode ? SKI_LINE_BLUE : undefined, () => main.skiOpen(), escHtml(l.name), linesMode) : null;
+    if (route && linesMode) skiNameAlong(skiPath(l), l.name, skiMarkers);
     const extras = L.layerGroup(); // shown only while the line's window is open
     const dots = (l.points || []).map(pt => L.marker([pt.lat, pt.lon], { icon: skiPinIcon(13), interactive: false, keyboard: false }).addTo(extras));
     const box = document.createElement("div");
@@ -3912,7 +4008,7 @@ function drawSkiMarkers() {
           skiMap.fitBounds(L.latLngBounds(main.skiGroup.map(m => m.skiHome)).pad(0.6), { maxZoom: 16 });
         } else main.skiOpen();
       });
-    if (skiPinShown(l)) main.addTo(skiMarkers); // otherwise kept off the map, for its danger and opener
+    if (skiPinShown(l) && !skiDotHidden(l)) main.addTo(skiMarkers); // otherwise kept off the map, for its danger and opener
     Object.assign(main, look);
     main.skiSize = skiPinSize();
     if (skiDotMode === "skied") route?.color(skiMarkHex(main));
@@ -4687,10 +4783,12 @@ async function importGpsFile(file, say) {
   saveSkiLines(fresh);
   return { line, made: true, dropFt: run ? Math.round((elev[run[0]] - elev[run[1]]) * 3.28084) : null };
 }
-async function importGpsLines(files) {
-  const list = document.getElementById("ski-import-list");
+// Imports the files one by one, a row for each in `list` (the Ski Lines page's, or the map's box);
+// returns the lines made or added to
+async function importGpsLines(files, list = document.getElementById("ski-import-list")) {
   list.hidden = false;
   list.innerHTML = "";
+  const touched = [];
   for (const file of files) {
     const li = document.createElement("li");
     li.innerHTML = `<b>${escHtml(file.name)}</b> <span class="muted">reading…</span>`;
@@ -4704,6 +4802,7 @@ async function importGpsLines(files) {
       else say(`✓ new line ${link}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no clear descent, so just its top"}${
         r.line.aspect != null ? `, ${aspect8(r.line.aspect)}-facing at the top` : ""}`, "ski-import-ok");
       if (!r.already) skiData.delete(r.line.id);
+      touched.push(r.line);
     } catch (err) {
       console.warn(`Couldn't import ${file.name}`, err);
       say(`couldn't import it: ${escHtml(err.message || String(err))}`, "sync-bad");
@@ -4712,23 +4811,23 @@ async function importGpsLines(files) {
   if (!syncConfig()) {
     const li = document.createElement("li");
     li.className = "muted";
-    li.textContent = "Sync is off, so these lines are in this browser only. Connect above to send them to GitHub.";
+    li.textContent = "Sync is off, so these lines are in this browser only. Connect sync on the Ski Lines page to send them to GitHub.";
     list.append(li);
   }
   if (skiMap) drawSkiMarkers();
-  renderSkiLines();
+  if (!document.getElementById("view-skilines").hidden) renderSkiLines();
+  return touched;
 }
 // Files picked (several at once), a whole folder (its GPS files, subfolders too), or either dropped
-// on the import card. Anything that isn't a GPS file by its name is left out.
+// on the import card or the map. Anything that isn't a GPS file by its name is left out.
 const isGpsFile = f => /\.(gpx|kml|geojson|json)$/i.test(f.name);
 let importing = false;
-async function importPicked(files) {
+async function importPicked(files, list = document.getElementById("ski-import-list")) {
   const gps = files.filter(isGpsFile).sort((a, b) => a.name.localeCompare(b.name));
-  const list = document.getElementById("ski-import-list");
-  if (!gps.length) { list.hidden = false; list.innerHTML = '<li class="muted">No GPX, KML or GeoJSON files in that.</li>'; return; }
-  if (importing) return;
+  if (!gps.length) { list.hidden = false; list.innerHTML = '<li class="muted">No GPX, KML or GeoJSON files in that.</li>'; return []; }
+  if (importing) return [];
   importing = true;
-  try { await importGpsLines(gps); } finally { importing = false; }
+  try { return await importGpsLines(gps, list); } finally { importing = false; }
 }
 ["ski-import", "ski-import-folder"].forEach(id => document.getElementById(id).addEventListener("change", e => {
   const files = [...e.currentTarget.files];
@@ -4761,8 +4860,10 @@ importCard.addEventListener("drop", async e => {
 document.getElementById("ski-jump").addEventListener("click", e =>
   document.querySelector(`.tab[data-view="${e.currentTarget.dataset.to}"]`)?.click());
 
-// Opens the Ski Lines page, scrolled to one line
+// Opens the Ski Lines page, scrolled to one line (its zone opened)
 function openSkiLines(id) {
+  const line = loadSkiLines().find(l => l.id === id);
+  if (line && avyZonesData) { skiGroupsOpen.add(skiGroupKey(line)); saveGroupsOpen(); }
   document.querySelector('.tab[data-view="skilines"]').click();
   setTimeout(() => document.querySelector(`.ski-card[data-id="${id}"]`)?.scrollIntoView({ block: "start" }), 50);
 }
@@ -4774,31 +4875,55 @@ function showSkiLineOnMap(id) {
   skiOpeners.get(id)?.();
 }
 
+// The Ski Lines page lists the lines by avalanche forecast zone: a row for each zone (its name,
+// center, today's danger and how many lines), opened with a click to show its lines' cards (and
+// closed again the same way). Which zones are open is kept in this browser. Only open zones' lines
+// have their forecasts downloaded. Lines no avalanche center forecasts go together at the end.
+const SKI_GROUPS_KEY = "wasatch-ski-groups-open-v1";
+const skiGroupsOpen = new Set((() => { try { return JSON.parse(localStorage.getItem(SKI_GROUPS_KEY)) || []; } catch { return []; } })());
+const saveGroupsOpen = () => { try { localStorage.setItem(SKI_GROUPS_KEY, JSON.stringify([...skiGroupsOpen])); } catch { /* this visit only */ } };
+// A line's zone (null for none), from the zones' outlines once they're in (avyZonesData)
+const skiZoneOf = l => (avyZonesData ? zoneAt(avyZonesData, l.lat, l.lon) : null);
+const skiGroupKey = l => String(skiZoneOf(l)?.id ?? "none");
+// The lines in groups: [{ key, zone, lines }], by center and then zone name, "none" last
+function skiGroups(lines) {
+  const groups = new Map();
+  lines.forEach(l => {
+    const key = skiGroupKey(l);
+    if (!groups.has(key)) groups.set(key, { key, zone: skiZoneOf(l), lines: [] });
+    groups.get(key).lines.push(l);
+  });
+  const label = g => (g.zone ? `${g.zone.properties.center} ${g.zone.properties.name}` : "￿");
+  return [...groups.values()].sort((a, b) => label(a).localeCompare(label(b)));
+}
 async function renderSkiLines(refresh = false) {
   const holder = document.getElementById("ski-lines");
   if (!holder) return;
   if (refresh) { skiData.clear(); skiUrls = []; avyForecasts.clear(); avyZones = null; await avyForget(); }
-  const missing = loadSkiLines().filter(l => !skiData.has(l.id));
-  if (missing.length) {
+  if (!avyZonesData) {
     holder.innerHTML = '<p class="muted">Loading your ski lines…</p>';
-    await Promise.all(missing.map(async l => {
-      try {
-        await skiLineForecast(l);
-      } catch (err) {
-        console.warn(`Forecast unavailable for ${l.name}`, err);
-        skiData.set(l.id, { failed: true });
-      }
-    }));
+    await avyAllZones().catch(err => console.warn("Avalanche zones unavailable", err)); // without them, one group
   }
+  drawSkiLines();
+  // The open zones' lines' forecasts, then the page again with them
+  const missing = loadSkiLines().filter(l => skiGroupsOpen.has(skiGroupKey(l)) && !skiData.has(l.id));
+  if (!missing.length) return;
+  await Promise.all(missing.map(async l => {
+    try {
+      await skiLineForecast(l);
+    } catch (err) {
+      console.warn(`Forecast unavailable for ${l.name}`, err);
+      skiData.set(l.id, { failed: true });
+    }
+  }));
   drawSkiLines();
 }
 
 function drawSkiLines() {
   const holder = document.getElementById("ski-lines");
-  const lines = loadSkiLines();
-  holder.innerHTML = (!lines.length ? `<section class="card"><p class="muted">No ski lines yet. Open the <b>Ski Line Map</b> from this menu,
-      click a spot, name it and press <b>Save</b>.</p></section>` : "") +
-    lines.map(l => {
+  const all = loadSkiLines(), groups = skiGroups(all);
+  const lines = groups.filter(g => skiGroupsOpen.has(g.key)).flatMap(g => g.lines); // the ones with cards
+  const card = l => {
       const d = skiData.get(l.id), full = skiLineHref(l);
       return `<section class="card mtn-card ski-card" data-id="${l.id}">
         <div class="storm-head fav-head">
@@ -4819,7 +4944,7 @@ function drawSkiLines() {
             l.extraBands?.length ? `${l.extraBands.join(", ")} band${l.extraBands.length > 1 ? "s" : ""}` : null,
             l.points?.length ? `${l.points.length} avy spot${l.points.length > 1 ? "s" : ""} (${l.points.map(p =>
               `${aspect8(p.aspect) ?? "flat"}${p.ft ? ` ${p.ft.toLocaleString()} ft` : ""}`).join(", ")})` : null].filter(Boolean).join(" · ")}` : ""}</p>
-        ${!d || d.failed ? '<p class="muted small">No forecast right now.</p>' : `
+        ${!d ? '<p class="muted small">Loading the forecast…</p>' : d.failed ? '<p class="muted small">No forecast right now.</p>' : `
         <div class="temp-axis-wrap">
           <div id="ski-${l.id}-taxis" class="temp-axis" aria-hidden="true"></div>
           <div id="ski-${l.id}-scroll" class="summary-scroll" tabindex="0" aria-label="${escHtml(l.name)} snow summary, scrolls sideways">
@@ -4828,10 +4953,34 @@ function drawSkiLines() {
         </div>`}
         <div class="avy" id="avy-${l.id}"><p class="muted small">Loading the avalanche forecast…</p></div>
       </section>`;
-    }).join("") +
+  };
+  // A zone's row: its name and center, today's overall danger, and how many lines; its lines' cards under it when open
+  const group = g => {
+    const open = skiGroupsOpen.has(g.key), p = g.zone?.properties, n = g.lines.length;
+    const pill = p && p.danger_level >= 1 ? `<span class="avy-pill${p.danger_level === 5 ? " dark" : ""}" style="background:${avyFill(p.danger_level)}">${p.danger_level} · ${avyWord(p.danger_level)}</span>` : "";
+    return `<section class="ski-group${open ? " open" : ""}" data-group="${escHtml(g.key)}">
+        <button type="button" class="card ski-group-head" aria-expanded="${open}">
+          <span class="caret" aria-hidden="true">▸</span>
+          <span class="ski-group-name"><b>${escHtml(p ? p.name : "No avalanche forecast")}</b>
+            <span class="muted small">${p ? `${escHtml(p.center)} · ` : ""}${n} line${n === 1 ? "" : "s"}</span></span>
+          ${pill}
+        </button>
+        ${open ? g.lines.map(card).join("") : ""}
+      </section>`;
+  };
+  holder.innerHTML = (!all.length ? `<section class="card"><p class="muted">No ski lines yet. Open the <b>Ski Line Map</b> from this menu,
+      click a spot, name it and press <b>Save</b>.</p></section>` : "") +
+    groups.map(group).join("") +
     (lines.length ? skiLineKey() : "") +
     `<p class="source">Saved in this browser only. Slope from USGS 3DEP elevation data · avalanche forecasts from the avalanche centers through avalanche.org · models: forecast is the average of ${SNOW_MODELS}</p>`;
 
+  // A zone's row opens or closes it; opening loads its lines' forecasts (renderSkiLines)
+  holder.querySelectorAll(".ski-group-head").forEach(head => head.addEventListener("click", () => {
+    const key = head.closest(".ski-group").dataset.group;
+    if (skiGroupsOpen.has(key)) skiGroupsOpen.delete(key); else skiGroupsOpen.add(key);
+    saveGroupsOpen();
+    renderSkiLines();
+  }));
   holder.querySelectorAll(".ski-card").forEach(card => {
     const id = card.dataset.id;
     // A click anywhere on the card opens the line's own page, as on Forecast Summaries; its buttons,

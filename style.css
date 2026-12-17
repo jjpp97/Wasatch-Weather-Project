@@ -463,6 +463,27 @@ body.map-mode footer { display: none; }
 .ski-wx-col { display: flex; flex-direction: column; align-items: center; min-width: 19px; line-height: 14px; }
 .ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
 .ski-wx-off .ski-wx-days { visibility: hidden; }
+/* Ski lines mode: each drawn line's name along it, white with a dark edge so it reads on any map */
+.ski-line-name { fill: #fff; font: 700 12px/1 var(--body); letter-spacing: 0.02em; paint-order: stroke; stroke: #0d2b45; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.ski-line-key { display: inline-block; width: 18px; height: 4px; border-radius: 2px; margin-right: 6px; vertical-align: middle; box-shadow: 0 0 0 1px rgba(20, 21, 23, 0.45); }
+/* Ski Lines page: a row for each avalanche forecast zone, opened to show its lines' cards */
+.ski-group-head { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; cursor: pointer; font: inherit; color: var(--text); }
+.ski-group-head:hover { border-color: var(--muted); }
+.ski-group-head .caret { flex: none; width: 1em; color: var(--muted); transition: transform 0.15s; }
+.ski-group.open .ski-group-head .caret { transform: rotate(90deg); }
+.ski-group-name { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ski-group-head .avy-pill { flex: none; }
+.ski-group.open { margin-bottom: 18px; }
+.ski-group.open .ski-card { margin-left: 14px; border-left: 3px solid var(--border); }
+/* Import GPX files on the Ski Line Map: its button, the map outlined while files are dragged over
+   it, and the box of each file's progress at the top of the map */
+.ski-import-btn a { display: flex; align-items: center; justify-content: center; color: #444; }
+.leaflet-container.ski-import-over { outline: 3px dashed #4cb8ff; outline-offset: -8px; }
+.ski-import-float { position: absolute; z-index: 1000; top: calc(var(--map-top, 80px) + 4px); left: 50%; transform: translateX(-50%);
+  width: min(460px, calc(100% - 24px)); max-height: 40vh; overflow: auto; padding: 10px 12px; background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); }
+.ski-import-float-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ski-import-float .ski-import-list { margin-top: 6px; }
 /* Import GPX files, on the Ski Lines page */
 .ski-import-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .ski-import-head label { flex: none; cursor: pointer; }
