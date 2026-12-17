@@ -3893,15 +3893,23 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bol
   };
 };
 // A line's name written along it (Ski lines), in the middle of the line, reading left to right: an
-// unseen copy of the line, run west to east, carries the words (an SVG textPath). Hidden while the
-// line is drawn too short on screen for the whole name; it never takes clicks (the line under it does).
+// unseen copy of the line, run west to east, carries the words (an SVG textPath), made smaller
+// as the line gets shorter on screen (fit); it never takes clicks (the line under it does).
 function skiNameAlong(latlngs, name, layer) {
   const pts = latlngs[0][1] <= latlngs[latlngs.length - 1][1] ? latlngs : [...latlngs].reverse();
   const guide = L.polyline(pts, { opacity: 0, weight: 1, interactive: false });
   let text = null, map = null;
+  // The name's size for the line's length on screen: 12 px where it fits, smaller as the map zooms
+  // out so the whole name stays within the line's ends (a little room left at each), down to 5 px;
+  // only a line too short even for that hides its name
   const fit = () => {
     if (!text || !guide._path) return;
-    text.style.visibility = text.getComputedTextLength() + 24 <= guide._path.getTotalLength() ? "" : "hidden";
+    text.style.fontSize = "12px";
+    const room = guide._path.getTotalLength() - 10, need = text.getComputedTextLength();
+    const size = need > 0 ? Math.min(12, (12 * room) / need) : 12;
+    text.style.visibility = size >= 5 ? "" : "hidden";
+    text.style.fontSize = `${size.toFixed(1)}px`;
+    text.style.strokeWidth = `${Math.max(1.5, size / 4).toFixed(1)}px`; // the dark edge thinner with the letters
   };
   guide.on("add", () => {
     map = guide._map;
@@ -4691,6 +4699,45 @@ function alongShare(points, path) {
   };
   return points.filter(near).length / points.length;
 }
+// Names compared loosely: lower case, accents, punctuation, "the" and file-ish bits (dates, "gpx",
+// "track") left out. Two names are alike (0–1) by the better of: how few letters must change to
+// turn one into the other (typos: "Amore Vida" and "Amora Vida" 0.9), and their words, 0.9 when
+// every word of the shorter one (two words or more, each allowing a typo) is in the longer ("Baldy
+// Chute" and "Baldy Main Chute"), or when a single longer word is ("Superior" and "Mount Superior").
+const IMPORT_NAME_M = 1500, IMPORT_NAME_ALIKE = 0.75;
+const plainName = s => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+  .replace(/\.(gpx|kml|geojson|json)$/, "").replace(/\b(\d{4}[-_]?\d{2}[-_]?\d{2}|gpx|track|activity|the)\b/g, " ")
+  .replace(/[^a-z0-9]+/g, " ").trim();
+function nameAlike(a, b) {
+  a = plainName(a); b = plainName(b);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const [few, many] = [a.split(" "), b.split(" ")].sort((x, y) => x.length - y.length);
+  const wordIn = w => many.some(m => m === w || (w.length >= 5 && m.length >= 5 && letterAlike(w, m) >= 0.8));
+  if ((few.length >= 2 || few[0].length >= 6) && few.every(wordIn)) return 0.9;
+  return letterAlike(a, b);
+}
+// 1 − (letters changed, added or taken away to turn one into the other) / the longer's length
+function letterAlike(a, b) {
+  const d = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = d[0];
+    d[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const keep = d[j];
+      d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = keep;
+    }
+  }
+  return 1 - d[b.length] / Math.max(a.length, b.length);
+}
+// The nearest any of `points` comes to a line (its drawn line, or its main point), in metres
+function nearestTo(points, l) {
+  const path = skiPath(l), along = path.length > 1 ? sampleTrack(path, 50, 120) : path;
+  let best = Infinity;
+  for (const p of points) for (const q of along) best = Math.min(best, metresBetween(p, q));
+  return best;
+}
 async function elevationsM(pts) {
   const out = [];
   for (let i = 0; i < pts.length; i += 100) {
@@ -4753,22 +4800,28 @@ async function importGpsFile(file, say) {
   const track = { id: newId(), name, kind: "file", coords: thinTrack(coords), gain: Math.round(gain * 3.28084), loss: Math.round(loss * 3.28084) };
   const run = biggestDescent(elev);
   const top = run ? pts[run[0]] : pts[elev.indexOf(Math.max(...elev))], descent = run ? pts.slice(run[0], run[1] + 1) : null;
-  // Already a line here (its main point near this top, or most of either run along the other):
-  // its track goes with it
+  // Already a line for this file, whose track then goes with it. First by name: of your lines the
+  // file passes within IMPORT_NAME_M of, the one whose name is most like the file's (its track's
+  // name or its file name). Failing that, by place: a line whose main point is near this top, or
+  // with most of either run along the other; of several, the one with the most alike name, then the nearest.
   const lines = loadSkiLines();
+  const alike = l => Math.max(nameAlike(name, l.name), nameAlike(file.name, l.name));
+  const named = lines.map(l => ({ l, a: alike(l) })).filter(x => x.a >= IMPORT_NAME_ALIKE)
+    .map(x => ({ ...x, d: nearestTo(pts, x.l) })).filter(x => x.d <= IMPORT_NAME_M)
+    .sort((x, y) => y.a - x.a || x.d - y.d)[0]?.l;
   const sameRun = l => {
     const path = skiPath(l);
     if (!descent || path.length < 2) return false;
     return alongShare(descent, path) >= IMPORT_SAME_SHARE || alongShare(sampleTrack(path, 30, 200), descent) >= IMPORT_SAME_SHARE;
   };
-  const near = lines.map(l => ({ l, d: metresBetween([l.lat, l.lon], top) })).filter(x => x.d <= IMPORT_SAME_M || sameRun(x.l))
-    .sort((a, b) => a.d - b.d)[0]?.l;
+  const near = named ?? lines.map(l => ({ l, d: metresBetween([l.lat, l.lon], top) })).filter(x => x.d <= IMPORT_SAME_M || sameRun(x.l))
+    .sort((a, b) => alike(b.l) - alike(a.l) || a.d - b.d)[0]?.l;
   if (near) {
     near.tracks ||= [];
     if (near.tracks.some(t => t.name === track.name && t.coords?.length === track.coords.length)) return { line: near, already: true };
     near.tracks.push(track);
     saveSkiLines(lines);
-    return { line: near, attached: true };
+    return { line: near, attached: true, byName: !!named };
   }
   say("reading the terrain…");
   const corners = run ? simplifyPath(pts.slice(run[0], run[1] + 1), IMPORT_MAX_CORNERS) : [top];
@@ -4798,7 +4851,7 @@ async function importGpsLines(files, list = document.getElementById("ski-import-
       const r = await importGpsFile(file, text => say(escHtml(text)));
       const link = `<a href="${skiLineHref(r.line)}">${escHtml(r.line.name)}</a>`;
       if (r.already) say(`already on ${link}, left as it is`);
-      else if (r.attached) say(`✓ track added to ${link}`, "ski-import-ok");
+      else if (r.attached) say(`✓ track added to ${link}${r.byName ? " (its name matches, and it's nearby)" : " (it skis the same run)"}`, "ski-import-ok");
       else say(`✓ new line ${link}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no clear descent, so just its top"}${
         r.line.aspect != null ? `, ${aspect8(r.line.aspect)}-facing at the top` : ""}`, "ski-import-ok");
       if (!r.already) skiData.delete(r.line.id);
