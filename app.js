@@ -4680,10 +4680,11 @@ document.getElementById("ski-restore").addEventListener("change", async e => {
 // after rising or falling IMPORT_TURN_M, and the biggest drop from a top to the next bottom. That
 // descent, simplified to at most IMPORT_MAX_CORNERS corners, is the drawn line, from its top (the
 // main point) down, each corner with its height, aspect and slope (terrainAt, as when clicked). The
-// whole file is the line's GPS track. A file whose top is within IMPORT_SAME_M of a line already
-// saved (or one made earlier in the same import), or whose descent mostly runs along a drawn line
-// (or that line mostly along it: IMPORT_SAME_SHARE within IMPORT_NEAR_M), adds its track to that
-// line instead.
+// whole file is the line's GPS track. A file that skis lines already saved (or made earlier in the
+// same import) adds its track to them instead, one line per place (see importGpsFile): matched by
+// name nearby, or by each descent's top within IMPORT_SAME_M of a line's main point, or the run
+// mostly along a drawn line (or that line mostly along it: IMPORT_SAME_SHARE within IMPORT_NEAR_M).
+const IMPORT_AREA_M = 400; // lines closer than this are one place: a track goes to only one of them
 const IMPORT_SAME_M = 150, IMPORT_NEAR_M = 80, IMPORT_SAME_SHARE = 0.7, IMPORT_TURN_M = 60, IMPORT_MIN_DROP_M = 60, IMPORT_MAX_CORNERS = 14;
 // The share of points (each [lat, lon]) within IMPORT_NEAR_M of a path, measured to its segments in ground metres
 function alongShare(points, path) {
@@ -4748,7 +4749,9 @@ async function elevationsM(pts) {
   return out;
 }
 // [top, bottom] indices of the biggest descent in a list of heights, or null if none drops IMPORT_MIN_DROP_M
-function biggestDescent(elev) {
+const biggestDescent = elev => allDescents(elev)[0] ?? null;
+// Every descent (a top to the next bottom, dropping IMPORT_MIN_DROP_M or more), biggest first
+function allDescents(elev) {
   const peaks = [], troughs = [];
   let mode = 0, hi = 0, lo = 0; // mode: 1 rising, -1 falling, 0 not known yet
   for (let i = 1; i < elev.length; i++) {
@@ -4762,12 +4765,9 @@ function biggestDescent(elev) {
     }
   }
   if (mode === -1) troughs.push(lo);
-  let best = null;
-  peaks.forEach(p => {
-    const t = troughs.find(k => k > p);
-    if (t != null && elev[p] - elev[t] >= IMPORT_MIN_DROP_M && (!best || elev[p] - elev[t] > elev[best[0]] - elev[best[1]])) best = [p, t];
-  });
-  return best;
+  return peaks.map(p => [p, troughs.find(k => k > p)])
+    .filter(([p, t]) => t != null && elev[p] - elev[t] >= IMPORT_MIN_DROP_M)
+    .sort((a, b) => (elev[b[0]] - elev[b[1]]) - (elev[a[0]] - elev[a[1]]));
 }
 // A path's corners (Douglas-Peucker, in ground metres), the tolerance doubled until there are at most `max`
 function simplifyPath(pts, max) {
@@ -4798,30 +4798,46 @@ async function importGpsFile(file, say) {
     if (e - ref >= 2) { gain += e - ref; ref = e; } else if (ref - e >= 2) { loss += ref - e; ref = e; }
   }
   const track = { id: newId(), name, kind: "file", coords: thinTrack(coords), gain: Math.round(gain * 3.28084), loss: Math.round(loss * 3.28084) };
-  const run = biggestDescent(elev);
-  const top = run ? pts[run[0]] : pts[elev.indexOf(Math.max(...elev))], descent = run ? pts.slice(run[0], run[1] + 1) : null;
-  // Already a line for this file, whose track then goes with it. First by name: of your lines the
+  const runs = allDescents(elev), run = runs[0] ?? null;
+  const top = run ? pts[run[0]] : pts[elev.indexOf(Math.max(...elev))];
+  // The lines of yours this file skis, whose track then goes with each. By name: of your lines the
   // file passes within IMPORT_NAME_M of, the one whose name is most like the file's (its track's
-  // name or its file name). Failing that, by place: a line whose main point is near this top, or
-  // with most of either run along the other; of several, the one with the most alike name, then the nearest.
+  // name or its file name). By place, for each of its descents (a long day can ski several): the
+  // line whose main point is near that descent's top, or with most of either run along the other.
+  // Lines within IMPORT_AREA_M of each other count as one place (the same gully or face), where
+  // only the best-matched one gets the track: the named line, then the most of the run along it.
   const lines = loadSkiLines();
   const alike = l => Math.max(nameAlike(name, l.name), nameAlike(file.name, l.name));
   const named = lines.map(l => ({ l, a: alike(l) })).filter(x => x.a >= IMPORT_NAME_ALIKE)
     .map(x => ({ ...x, d: nearestTo(pts, x.l) })).filter(x => x.d <= IMPORT_NAME_M)
     .sort((x, y) => y.a - x.a || x.d - y.d)[0]?.l;
-  const sameRun = l => {
+  const runAlong = (seg, l) => { // how well a descent matches a line (0: not at all)
     const path = skiPath(l);
-    if (!descent || path.length < 2) return false;
-    return alongShare(descent, path) >= IMPORT_SAME_SHARE || alongShare(sampleTrack(path, 30, 200), descent) >= IMPORT_SAME_SHARE;
+    let s = metresBetween([l.lat, l.lon], seg[0]) <= IMPORT_SAME_M ? IMPORT_SAME_SHARE : 0;
+    if (path.length > 1) s = Math.max(s, alongShare(seg, path), alongShare(sampleTrack(path, 30, 200), seg));
+    return s >= IMPORT_SAME_SHARE ? s : 0;
   };
-  const near = named ?? lines.map(l => ({ l, d: metresBetween([l.lat, l.lon], top) })).filter(x => x.d <= IMPORT_SAME_M || sameRun(x.l))
-    .sort((a, b) => alike(b.l) - alike(a.l) || a.d - b.d)[0]?.l;
-  if (near) {
-    near.tracks ||= [];
-    if (near.tracks.some(t => t.name === track.name && t.coords?.length === track.coords.length)) return { line: near, already: true };
-    near.tracks.push(track);
-    saveSkiLines(lines);
-    return { line: near, attached: true, byName: !!named };
+  const found = named ? [{ l: named, score: 2 }] : [];
+  for (const seg of runs.length ? runs.map(([p, t]) => pts.slice(p, t + 1)) : [[top]]) {
+    const best = lines.map(l => ({ l, score: runAlong(seg, l) })).filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score || alike(b.l) - alike(a.l))[0];
+    if (best) found.push(best);
+  }
+  const ends = l => { const path = skiPath(l); return path.length > 1 ? sampleTrack(path, 50, 120) : path; };
+  const keep = [];
+  found.sort((a, b) => b.score - a.score).forEach(f => {
+    if (!keep.some(k => k.l.id === f.l.id || nearestTo(ends(f.l), k.l) <= IMPORT_AREA_M)) keep.push(f);
+  });
+  if (keep.length) {
+    const added = [], already = [];
+    keep.forEach(({ l }) => {
+      l.tracks ||= [];
+      if (l.tracks.some(t => t.name === track.name && t.coords?.length === track.coords.length)) { already.push(l); return; }
+      l.tracks.push({ ...track, id: newId() }); // each line its own copy
+      added.push(l);
+    });
+    if (added.length) saveSkiLines(lines);
+    return { lines: added, already, attached: true, byName: !!named, named };
   }
   say("reading the terrain…");
   const corners = run ? simplifyPath(pts.slice(run[0], run[1] + 1), IMPORT_MAX_CORNERS) : [top];
@@ -4849,13 +4865,21 @@ async function importGpsLines(files, list = document.getElementById("ski-import-
     const say = (html, cls = "muted") => { li.querySelector("span").className = cls; li.querySelector("span").innerHTML = html; };
     try {
       const r = await importGpsFile(file, text => say(escHtml(text)));
-      const link = `<a href="${skiLineHref(r.line)}">${escHtml(r.line.name)}</a>`;
-      if (r.already) say(`already on ${link}, left as it is`);
-      else if (r.attached) say(`✓ track added to ${link}${r.byName ? " (its name matches, and it's nearby)" : " (it skis the same run)"}`, "ski-import-ok");
-      else say(`✓ new line ${link}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no clear descent, so just its top"}${
-        r.line.aspect != null ? `, ${aspect8(r.line.aspect)}-facing at the top` : ""}`, "ski-import-ok");
-      if (!r.already) skiData.delete(r.line.id);
-      touched.push(r.line);
+      const link = l => `<a href="${skiLineHref(l)}">${escHtml(l.name)}</a>`;
+      if (r.attached) {
+        // Added to one line or several (a long day), and any it was already on
+        const why = l => (l.id === r.named?.id ? " (its name matches, and it's nearby)" : " (it skis the same run)");
+        const parts = [r.lines.length ? `✓ track added to ${r.lines.map(l => link(l) + why(l)).join(", ")}` : "",
+          r.already.length ? `already on ${r.already.map(link).join(", ")}, left as it is` : ""].filter(Boolean);
+        say(parts.join(" · "), r.lines.length ? "ski-import-ok" : "muted");
+        r.lines.forEach(l => skiData.delete(l.id));
+        touched.push(...r.lines, ...r.already);
+      } else {
+        say(`✓ new line ${link(r.line)}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no clear descent, so just its top"}${
+          r.line.aspect != null ? `, ${aspect8(r.line.aspect)}-facing at the top` : ""}`, "ski-import-ok");
+        skiData.delete(r.line.id);
+        touched.push(r.line);
+      }
     } catch (err) {
       console.warn(`Couldn't import ${file.name}`, err);
       say(`couldn't import it: ${escHtml(err.message || String(err))}`, "sync-bad");
