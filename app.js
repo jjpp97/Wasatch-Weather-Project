@@ -3943,17 +3943,42 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bol
 // A line's name written along it (Ski lines), in the middle of the line, reading left to right: an
 // unseen copy of the line, run west to east, carries the words (an SVG textPath), made smaller
 // as the line gets shorter on screen (fit); it never takes clicks (the line under it does).
+// The words follow a smoothed copy of the line (skiSmoothD), so on a zig-zag line the letters
+// keep in a steady row along it instead of each tilting with every little bend.
+const SKI_NAME_SMOOTH_PX = 24; // how far each way, on screen, a point is averaged with its neighbours
+function skiSmoothD(ring) {
+  if (!ring || ring.length < 2) return "";
+  // Points every 3 px along the line, so the averaging is even however the corners are spaced
+  const even = [ring[0]];
+  for (let i = 1; i < ring.length; i++) {
+    const a = ring[i - 1], b = ring[i], len = a.distanceTo(b), n = Math.max(1, Math.ceil(len / 3));
+    for (let k = 1; k <= n; k++) even.push(L.point(a.x + ((b.x - a.x) * k) / n, a.y + ((b.y - a.y) * k) / n));
+  }
+  // Each point averaged with those within SKI_NAME_SMOOTH_PX of it (fewer near the ends, which stay put), twice
+  const reach = Math.round(SKI_NAME_SMOOTH_PX / 3);
+  let pts = even;
+  for (let pass = 0; pass < 2; pass++) {
+    pts = pts.map((p, i) => {
+      const w = Math.min(reach, i, pts.length - 1 - i);
+      let x = 0, y = 0;
+      for (let k = i - w; k <= i + w; k++) { x += pts[k].x; y += pts[k].y; }
+      return L.point(x / (2 * w + 1), y / (2 * w + 1));
+    });
+  }
+  return pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("");
+}
 function skiNameAlong(latlngs, name, layer) {
   const pts = latlngs[0][1] <= latlngs[latlngs.length - 1][1] ? latlngs : [...latlngs].reverse();
   const guide = L.polyline(pts, { opacity: 0, weight: 1, interactive: false });
-  let text = null, map = null;
+  let text = null, map = null, smooth = null;
   // The name's size for the line's length on screen: 12 px where it fits, smaller as the map zooms
   // out so the whole name stays within the line's ends (a little room left at each), down to 5 px;
   // only a line too short even for that hides its name
   const fit = () => {
     if (!text || !guide._path) return;
+    smooth.setAttribute("d", skiSmoothD(guide._rings?.[0])); // the line as now drawn on screen, smoothed
     text.style.fontSize = "12px";
-    const room = guide._path.getTotalLength() - 10, need = text.getComputedTextLength();
+    const room = smooth.getTotalLength() - 10, need = text.getComputedTextLength();
     const size = need > 0 ? Math.min(12, (12 * room) / need) : 12;
     text.style.visibility = size >= 5 ? "" : "hidden";
     text.style.fontSize = `${size.toFixed(1)}px`;
@@ -3962,7 +3987,11 @@ function skiNameAlong(latlngs, name, layer) {
   guide.on("add", () => {
     map = guide._map;
     const svg = "http://www.w3.org/2000/svg", id = `ski-name-${L.stamp(guide)}`;
-    guide._path.id = id;
+    smooth = document.createElementNS(svg, "path"); // unseen: only carries the words
+    smooth.id = id;
+    smooth.setAttribute("fill", "none");
+    smooth.setAttribute("stroke", "none");
+    guide._path.after(smooth);
     text = document.createElementNS(svg, "text");
     text.setAttribute("class", "ski-line-name");
     text.setAttribute("dy", "0.35em");
@@ -3972,11 +4001,11 @@ function skiNameAlong(latlngs, name, layer) {
     along.setAttribute("text-anchor", "middle");
     along.textContent = name;
     text.append(along);
-    guide._path.after(text);
+    smooth.after(text);
     fit();
     map.on("moveend", fit); // after a zoom, once Leaflet has drawn the lines at the new size (zoomend is too soon)
   });
-  guide.on("remove", () => { text?.remove(); text = null; map?.off("moveend", fit); });
+  guide.on("remove", () => { text?.remove(); smooth?.remove(); text = smooth = null; map?.off("moveend", fit); });
   return guide.addTo(layer);
 }
 // Each saved line's opener (its side panel), whether or not its marker is on the map
