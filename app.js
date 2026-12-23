@@ -3296,10 +3296,15 @@ function skiImportControl() {
   const ctl = L.control({ position: "bottomleft" });
   ctl.onAdd = map => {
     const div = L.DomUtil.create("div", "leaflet-bar ski-import-btn");
-    div.innerHTML = `<a href="#" role="button" title="Import GPX files as ski lines (or drop them on the map)" aria-label="Import GPX files as ski lines">${UPLOAD_ICON}</a>
-      <input type="file" multiple hidden>`; // no file-type filter: iPhones grey out GPX files with one; what's picked is checked when read
-    const input = div.querySelector("input");
-    div.firstElementChild.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); input.click(); });
+    // The button opens a small menu beside it: "Always make a new line", and Choose files
+    div.innerHTML = `<a href="#" role="button" title="Import GPX files as ski lines (or drop them on the map)" aria-label="Import GPX files as ski lines" aria-expanded="false">${UPLOAD_ICON}</a>
+      <input type="file" class="ski-import-pick" multiple hidden>
+      <div class="ski-import-menu" hidden>${importNewBox()}<button type="button" class="fav-btn ski-save">Choose files</button></div>`; // no file-type filter: iPhones grey out GPX files with one; what's picked is checked when read
+    const input = div.querySelector(".ski-import-pick"), menu = div.querySelector(".ski-import-menu"), btn = div.firstElementChild;
+    const showMenu = on => { menu.hidden = !on; btn.setAttribute("aria-expanded", on); };
+    btn.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); showMenu(menu.hidden); });
+    menu.querySelector("button").addEventListener("click", () => { showMenu(false); input.click(); });
+    map.on("click movestart", () => showMenu(false));
     input.addEventListener("change", () => {
       const files = [...input.files];
       input.value = "";
@@ -3940,12 +3945,13 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bol
     color: hex => line.setStyle({ color: hex }),
   };
 };
-// A line's name written along it (Ski lines), in the middle of the line, reading left to right: an
-// unseen copy of the line, run west to east, carries the words (an SVG textPath), made smaller
-// as the line gets shorter on screen (fit); it never takes clicks (the line under it does).
+// A line's name written along it (Ski lines), reading left to right, all names the same size and
+// repeated down long lines (fit): an unseen copy of the line, run west to east, carries the words
+// (SVG textPaths); they never take clicks (the line under them does).
 // The words follow a smoothed copy of the line (skiSmoothD), so on a zig-zag line the letters
 // keep in a steady row along it instead of each tilting with every little bend.
 const SKI_NAME_SMOOTH_PX = 24; // how far each way, on screen, a point is averaged with its neighbours
+const SKI_NAME_EVERY_PX = 320; // on a long line, about how far apart on screen the name repeats
 function skiSmoothD(ring) {
   if (!ring || ring.length < 2) return "";
   // Points every 3 px along the line, so the averaging is even however the corners are spaced
@@ -3970,42 +3976,48 @@ function skiSmoothD(ring) {
 function skiNameAlong(latlngs, name, layer) {
   const pts = latlngs[0][1] <= latlngs[latlngs.length - 1][1] ? latlngs : [...latlngs].reverse();
   const guide = L.polyline(pts, { opacity: 0, weight: 1, interactive: false });
-  let text = null, map = null, smooth = null;
-  // The name's size for the line's length on screen: 12 px where it fits, smaller as the map zooms
-  // out so the whole name stays within the line's ends (a little room left at each), down to 5 px;
-  // only a line too short even for that hides its name
+  const svg = "http://www.w3.org/2000/svg";
+  let texts = [], map = null, smooth = null, id = "";
+  // One copy of the name, centred `at` px along the smoothed line
+  const copy = at => {
+    const text = document.createElementNS(svg, "text");
+    text.setAttribute("class", "ski-line-name");
+    text.setAttribute("dy", "0.35em");
+    const along = document.createElementNS(svg, "textPath");
+    along.setAttribute("href", `#${id}`);
+    along.setAttribute("startOffset", at.toFixed(1));
+    along.setAttribute("text-anchor", "middle");
+    along.textContent = name;
+    text.append(along);
+    return text;
+  };
+  // Every name the same size (11 px, .ski-line-name in style.css), never scaled. The name is written
+  // once in the middle of a line just long enough for it, and again every SKI_NAME_EVERY_PX or so
+  // down a longer one (the copies spread evenly); a line too short on screen for the name has none.
   const fit = () => {
-    if (!text || !guide._path) return;
+    if (!smooth || !guide._path) return;
     smooth.setAttribute("d", skiSmoothD(guide._rings?.[0])); // the line as now drawn on screen, smoothed
-    text.style.fontSize = "12px";
-    const room = smooth.getTotalLength() - 10, need = text.getComputedTextLength();
-    const size = need > 0 ? Math.min(12, (12 * room) / need) : 12;
-    text.style.visibility = size >= 5 ? "" : "hidden";
-    text.style.fontSize = `${size.toFixed(1)}px`;
-    text.style.strokeWidth = `${Math.max(1.5, size / 4).toFixed(1)}px`; // the dark edge thinner with the letters
+    texts.forEach(t => t.remove());
+    const first = copy(0);
+    smooth.after(first);
+    const need = first.getComputedTextLength(), length = smooth.getTotalLength();
+    first.remove();
+    const n = need > 0 && length >= need + 10 ? Math.max(1, Math.floor(length / Math.max(SKI_NAME_EVERY_PX, need + 60))) : 0;
+    texts = Array.from({ length: n }, (_, k) => copy(((k + 0.5) * length) / n));
+    smooth.after(...texts);
   };
   guide.on("add", () => {
     map = guide._map;
-    const svg = "http://www.w3.org/2000/svg", id = `ski-name-${L.stamp(guide)}`;
+    id = `ski-name-${L.stamp(guide)}`;
     smooth = document.createElementNS(svg, "path"); // unseen: only carries the words
     smooth.id = id;
     smooth.setAttribute("fill", "none");
     smooth.setAttribute("stroke", "none");
     guide._path.after(smooth);
-    text = document.createElementNS(svg, "text");
-    text.setAttribute("class", "ski-line-name");
-    text.setAttribute("dy", "0.35em");
-    const along = document.createElementNS(svg, "textPath");
-    along.setAttribute("href", `#${id}`);
-    along.setAttribute("startOffset", "50%");
-    along.setAttribute("text-anchor", "middle");
-    along.textContent = name;
-    text.append(along);
-    smooth.after(text);
     fit();
     map.on("moveend", fit); // after a zoom, once Leaflet has drawn the lines at the new size (zoomend is too soon)
   });
-  guide.on("remove", () => { text?.remove(); smooth?.remove(); text = smooth = null; map?.off("moveend", fit); });
+  guide.on("remove", () => { texts.forEach(t => t.remove()); texts = []; smooth?.remove(); smooth = null; map?.off("moveend", fit); });
   return guide.addTo(layer);
 }
 // Each saved line's opener (its side panel), whether or not its marker is on the map
@@ -4865,6 +4877,19 @@ function simplifyPath(pts, max) {
     if (keep.size <= max) return [...keep].sort((a, b) => a - b).map(k => pts[k]);
   }
 }
+// "Always make a new line": a checkbox by the import buttons (Ski Lines page, and the map's upload
+// menu), kept between visits. Ticked, every file becomes a new line, even one that matches a line
+// you already have by name or place (which otherwise gets the file's track instead).
+const IMPORT_NEW_KEY = "wasatch-ski-import-new-v1";
+let importAlwaysNew = (() => { try { return localStorage.getItem(IMPORT_NEW_KEY) === "1"; } catch { return false; } })();
+function setImportAlwaysNew(on) {
+  importAlwaysNew = on;
+  try { localStorage.setItem(IMPORT_NEW_KEY, on ? "1" : "0"); } catch {}
+  document.querySelectorAll(".import-always-new").forEach(box => { box.checked = on; });
+}
+const importNewBox = () => `<label class="small import-new-label"><input type="checkbox" class="import-always-new"${importAlwaysNew ? " checked" : ""}> Always make a new line</label>`;
+document.addEventListener("change", e => { if (e.target.classList?.contains("import-always-new")) setImportAlwaysNew(e.target.checked); });
+setImportAlwaysNew(importAlwaysNew); // the Ski Lines page's box, as last left
 async function importGpsFile(file, say) {
   const { coords, name } = readTrackFile(await file.text(), file.name);
   say("finding the descent…");
@@ -4876,7 +4901,9 @@ async function importGpsFile(file, say) {
   }
   const track = { id: newId(), name, kind: "file", coords: thinTrack(coords), gain: Math.round(gain * 3.28084), loss: Math.round(loss * 3.28084) };
   const runs = allDescents(elev), run = runs[0] ?? null;
-  const top = run ? pts[run[0]] : pts[elev.indexOf(Math.max(...elev))];
+  // No descent big enough (a short or flat file): the whole file is the line, from its higher end
+  const whole = elev[0] >= elev[elev.length - 1] ? pts : [...pts].reverse();
+  const top = run ? pts[run[0]] : whole[0];
   // The lines of yours this file skis, whose track then goes with each. By name: of your lines the
   // file passes within IMPORT_NAME_M of, the one whose name is most like the file's (its track's
   // name or its file name). By place, for each of its descents (a long day can ski several): the
@@ -4895,7 +4922,7 @@ async function importGpsFile(file, say) {
     return s >= IMPORT_SAME_SHARE ? s : 0;
   };
   const found = named ? [{ l: named, score: 2 }] : [];
-  for (const seg of runs.length ? runs.map(([p, t]) => pts.slice(p, t + 1)) : [[top]]) {
+  for (const seg of runs.length ? runs.map(([p, t]) => pts.slice(p, t + 1)) : [whole]) {
     const best = lines.map(l => ({ l, score: runAlong(seg, l) })).filter(x => x.score > 0)
       .sort((a, b) => b.score - a.score || alike(b.l) - alike(a.l))[0];
     if (best) found.push(best);
@@ -4905,7 +4932,7 @@ async function importGpsFile(file, say) {
   found.sort((a, b) => b.score - a.score).forEach(f => {
     if (!keep.some(k => k.l.id === f.l.id || nearestTo(ends(f.l), k.l) <= IMPORT_AREA_M)) keep.push(f);
   });
-  if (keep.length) {
+  if (keep.length && !importAlwaysNew) { // "Always make a new line" ticked: no matching, a new line each time
     const added = [], already = [];
     keep.forEach(({ l }) => {
       l.tracks ||= [];
@@ -4913,11 +4940,28 @@ async function importGpsFile(file, say) {
       l.tracks.push({ ...track, id: newId() }); // each line its own copy
       added.push(l);
     });
-    if (added.length) saveSkiLines(lines);
-    return { lines: added, already, attached: true, byName: !!named, named };
+    // A matched line that's only a dot (no drawn line yet) gets this file's path as its line, from
+    // its main point (or the path's top, if the main point isn't at either end of it)
+    const dots = keep.map(k => k.l).filter(l => !l.route?.length);
+    let drawn = 0;
+    if (dots.length) {
+      say("drawing the line…");
+      const corners = simplifyPath(run ? pts.slice(run[0], run[1] + 1) : whole, IMPORT_MAX_CORNERS);
+      const terr = await Promise.all(corners.map(([la, lo]) => terrainAt(la, lo).catch(() => ({ ft: null, aspect: null, slope: null }))));
+      const round = v => (v == null ? null : Math.round(v));
+      const route = corners.map(([la, lo], k) => ({ lat: Number(la.toFixed(5)), lon: Number(lo.toFixed(5)), ft: round(terr[k].ft), aspect: round(terr[k].aspect), slope: round(terr[k].slope) }));
+      dots.forEach(l => {
+        const near = p => metresBetween([l.lat, l.lon], [p.lat, p.lon]) <= IMPORT_NEAR_M;
+        l.route = near(route[0]) ? route.slice(1) : near(route[route.length - 1]) ? route.slice(0, -1).reverse() : route;
+        l.mainAt = 0;
+        drawn++;
+      });
+    }
+    if (added.length || drawn) saveSkiLines(lines);
+    return { lines: added, already, dotted: dots, attached: true, byName: !!named, named };
   }
   say("reading the terrain…");
-  const corners = run ? simplifyPath(pts.slice(run[0], run[1] + 1), IMPORT_MAX_CORNERS) : [top];
+  const corners = simplifyPath(run ? pts.slice(run[0], run[1] + 1) : whole, IMPORT_MAX_CORNERS); // always a drawn line
   const terr = await Promise.all(corners.map(([la, lo]) => terrainAt(la, lo)));
   const round = v => (v == null ? null : Math.round(v));
   const at = (k, [la, lo]) => ({ lat: Number(la.toFixed(5)), lon: Number(lo.toFixed(5)), ft: round(terr[k].ft), aspect: round(terr[k].aspect), slope: round(terr[k].slope) });
@@ -4947,12 +4991,13 @@ async function importGpsLines(files, list = document.getElementById("ski-import-
         // Added to one line or several (a long day), and any it was already on
         const why = l => (l.id === r.named?.id ? " (its name matches, and it's nearby)" : " (it skis the same run)");
         const parts = [r.lines.length ? `✓ track added to ${r.lines.map(l => link(l) + why(l)).join(", ")}` : "",
-          r.already.length ? `already on ${r.already.map(link).join(", ")}, left as it is` : ""].filter(Boolean);
-        say(parts.join(" · "), r.lines.length ? "ski-import-ok" : "muted");
-        r.lines.forEach(l => skiData.delete(l.id));
+          r.already.length ? `track already on ${r.already.map(link).join(", ")}` : "",
+          r.dotted.length ? `line drawn from the file for ${r.dotted.map(link).join(", ")} (it was just a dot)` : ""].filter(Boolean);
+        say(parts.join(" · "), r.lines.length || r.dotted.length ? "ski-import-ok" : "muted");
+        [...r.lines, ...r.dotted].forEach(l => skiData.delete(l.id));
         touched.push(...r.lines, ...r.already);
       } else {
-        say(`✓ new line ${link(r.line)}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no clear descent, so just its top"}${
+        say(`✓ new line ${link(r.line)}${r.dropFt ? ` · ${r.dropFt.toLocaleString()} ft descent` : " · no big descent, so the whole file is the line"}${
           r.line.aspect != null ? `, ${aspect8(r.line.aspect)}-facing at the top` : ""}`, "ski-import-ok");
         skiData.delete(r.line.id);
         touched.push(r.line);

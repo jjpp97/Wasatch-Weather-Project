@@ -464,7 +464,7 @@ body.map-mode footer { display: none; }
 .ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
 .ski-wx-off .ski-wx-days { visibility: hidden; }
 /* Ski lines mode: each drawn line's name along it, white with a dark edge so it reads on any map */
-.ski-line-name { fill: #fff; font: 700 12px/1 var(--body); letter-spacing: 0.02em; paint-order: stroke; stroke: #0d2b45; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.ski-line-name { fill: #fff; font: 700 11px/1 var(--body); /* every line's name this one size (skiNameAlong) */ letter-spacing: 0.02em; paint-order: stroke; stroke: #0d2b45; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 .ski-line-key { display: inline-block; width: 18px; height: 4px; border-radius: 2px; margin-right: 6px; vertical-align: middle; box-shadow: 0 0 0 1px rgba(20, 21, 23, 0.45); }
 /* Ski Lines page: a row for each avalanche forecast zone, opened to show its lines' cards */
 .ski-group-head { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; cursor: pointer; font: inherit; color: var(--text); }
@@ -478,6 +478,13 @@ body.map-mode footer { display: none; }
 /* Import GPX files on the Ski Line Map: its button, the map outlined while files are dragged over
    it, and the box of each file's progress at the top of the map */
 .ski-import-btn a { display: flex; align-items: center; justify-content: center; color: #444; }
+/* The map's upload menu, to the right of its button; and the "Always make a new line" box (also on the Ski Lines page) */
+.ski-import-btn { position: relative; }
+.ski-import-menu { position: absolute; left: calc(100% + 8px); bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); white-space: nowrap; }
+.ski-import-menu[hidden] { display: none; }
+.import-new-label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+.import-new-label input { width: 16px; height: 16px; margin: 0; accent-color: #4cb8ff; cursor: pointer; }
 .leaflet-container.ski-import-over { outline: 3px dashed #4cb8ff; outline-offset: -8px; }
 /* + (new line) above 3D: pink while waiting for the tap that starts the line, with a hint at the top */
 .ski-add-btn a, .ski-add-3d button { display: flex; align-items: center; justify-content: center; color: #e8336a; } /* pink, unlike zoom's + */
