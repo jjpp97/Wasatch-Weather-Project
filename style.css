@@ -464,7 +464,7 @@ body.map-mode footer { display: none; }
 .ski-wx-col b { color: #ececed; font: 700 9px/12px var(--body); }
 .ski-wx-off .ski-wx-days { visibility: hidden; }
 /* Ski lines mode: each drawn line's name along it, white with a dark edge so it reads on any map */
-.ski-line-name { fill: #fff; font: 700 11px/1 var(--body); /* every line's name this one size (skiNameAlong) */ letter-spacing: 0.02em; paint-order: stroke; stroke: #0d2b45; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.ski-line-name { fill: #fff; font: 700 11px/1 var(--body); /* sized by zoom in skiNameAlong (skiNamePx), 11 px at most */ letter-spacing: 0.02em; paint-order: stroke; stroke: #0d2b45; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 .ski-line-key { display: inline-block; width: 18px; height: 4px; border-radius: 2px; margin-right: 6px; vertical-align: middle; box-shadow: 0 0 0 1px rgba(20, 21, 23, 0.45); }
 /* Ski Lines page: a row for each avalanche forecast zone, opened to show its lines' cards */
 .ski-group-head { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; cursor: pointer; font: inherit; color: var(--text); }
@@ -486,6 +486,22 @@ body.map-mode footer { display: none; }
 .import-new-label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
 .import-new-label input { width: 16px; height: 16px; margin: 0; accent-color: #4cb8ff; cursor: pointer; }
 .leaflet-container.ski-import-over { outline: 3px dashed #4cb8ff; outline-offset: -8px; }
+/* Area names (Aa): "zone caps", quiet wide-spaced capitals pinned to the map, dark on maps and white
+   on imagery (.on-imagery, set by topoMap); while one is edited, a dashed outline and a round handle to turn it */
+.ski-name-btn a { display: flex; align-items: center; justify-content: center; color: #333; font: 800 0.8rem/1 var(--body); }
+.ski-name-btn a[aria-pressed="true"] { background: #ff5c8a; color: #fff; }
+.map-name { background: none; border: 0; }
+.map-name span { position: absolute; left: 0; top: 0; white-space: pre; text-align: center; cursor: pointer;
+  font: 700 13px/1.1 "Barlow Condensed", var(--body); letter-spacing: 0.28em; padding-left: 0.28em; text-transform: uppercase;
+  color: rgba(20, 24, 30, 0.72); text-shadow: 0 0 2px rgba(255, 255, 255, 0.9), 0 0 4px rgba(255, 255, 255, 0.7); }
+.on-imagery .map-name span { color: rgba(255, 255, 255, 0.9); text-shadow: 0 0 2px rgba(0, 0, 0, 0.9), 0 0 5px rgba(0, 0, 0, 0.6); }
+.map-name-editing span { outline: 1.5px dashed #ff5c8a; outline-offset: 4px; cursor: move; }
+.map-name-handle { background: none; border: 0; }
+.map-name-handle span { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%;
+  background: #fff; color: #e8336a; border: 2px solid #ff5c8a; font: 700 15px/1 var(--body); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); cursor: grab; }
+.map-name-pad { display: grid; grid-template-columns: repeat(3, 40px); gap: 4px; }
+.map-name-pad .fav-btn { height: 34px; padding: 0; display: flex; align-items: center; justify-content: center; font-size: 1rem; }
+.map-name-text { resize: none; }
 /* + (new line) above 3D: pink while waiting for the tap that starts the line, with a hint at the top */
 .ski-add-btn a, .ski-add-3d button { display: flex; align-items: center; justify-content: center; color: #e8336a; } /* pink, unlike zoom's + */
 .ski-add-btn a[aria-pressed="true"], .ski-add-3d button[aria-pressed="true"] { background: #ff5c8a; color: #fff; }

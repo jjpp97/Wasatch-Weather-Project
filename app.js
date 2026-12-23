@@ -1696,8 +1696,11 @@ function topoMap(elId, viewKey, between = null) {
   const sun = sunLayer(map, "sun"), sunHours = sunLayer(map, "hours");
   // Every SNOTEL station, coloured by today's snow water as a percent of normal (snotelLayer)
   const snotel = snotelLayer(map);
+  // Your own area names (Aa on the Ski Line Map; mapNamesLayer), on unless turned off
+  const areaNames = mapNamesLayer(map);
   const overlays = { "Recent satellite": sat, "Contour lines": contours, "Slope angle": slope, "Slope aspect": aspect,
-    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy, SNOTEL: snotel };
+    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy, SNOTEL: snotel, "Area names": areaNames };
+  if (view.names !== false) areaNames.addTo(map);
   if (view.avy) avy.addTo(map);
   if (view.snotel) snotel.addTo(map);
   if (view.sun) sun.addTo(map);
@@ -1745,11 +1748,14 @@ function topoMap(elId, viewKey, between = null) {
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
-        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), hires: true, topoHr: true }));
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames), hires: true, topoHr: true }));
     } catch { /* not saved */ }
   };
+  // Light lettering over imagery, dark over maps (the area names; .on-imagery in style.css)
+  const imagery = () => map.getContainer().classList.toggle("on-imagery", /satellite|Hybrid/i.test(base));
+  imagery();
   map.on("moveend", save);
-  map.on("baselayerchange", e => { base = e.name; save(); });
+  map.on("baselayerchange", e => { base = e.name; imagery(); save(); });
   map.on("overlayadd overlayremove", () => { save(); showKey(); });
   showKey();
   // The same base map and layers for the 3D view (showSki3d), as MapLibre tile addresses: the
@@ -1778,7 +1784,7 @@ function topoMap(elId, viewKey, between = null) {
   // Back from 3D: its base map and layers, as they were left there, and the sun layers drawn for
   // the day and time picked there
   map.apply3d = (baseName, on) => {
-    if (baseName !== base && bases[baseName]) { map.removeLayer(bases[base]); bases[baseName].addTo(map); base = baseName; }
+    if (baseName !== base && bases[baseName]) { map.removeLayer(bases[base]); bases[baseName].addTo(map); base = baseName; imagery(); }
     Object.entries(on).forEach(([id, yes]) => { const l = byId[id]; if (l && yes !== map.hasLayer(l)) (yes ? l.addTo(map) : map.removeLayer(l)); });
     sun.refresh();
     sunHours.refresh();
@@ -2592,6 +2598,14 @@ async function syncOnce() {
     lines.forEach(l => { if (JSON.stringify(l) !== JSON.stringify(localById.get(l.id))) skiData.delete(l.id); }); // its forecast again
     saveSkiLines(lines, false);
   }
+  // Area names (Aa): merged the same way as the lines
+  const remoteNames = Array.isArray(remote.names) ? remote.names : [], localNames = loadMapNames();
+  const localNameById = new Map(localNames.map(n => [n.id, n]));
+  const names = [...remoteNames.map(r => {
+    const n = localNameById.get(r.id);
+    return n && (n.updated || 0) > (r.updated || 0) ? n : r;
+  }), ...localNames.filter(n => !remoteNames.some(r => r.id === n.id))].filter(n => !(gone[n.id] != null && gone[n.id] >= (n.updated || 0)));
+  if (JSON.stringify(names) !== JSON.stringify(localNames)) saveMapNames(names, false);
 
   // Photos: upload new ones from here, download new ones from elsewhere, remove removed ones on both
   let localPhotos = [];
@@ -2621,8 +2635,8 @@ async function syncOnce() {
 
   // The file, written back when it differs
   const sorted = obj => Object.fromEntries(Object.entries(obj).sort(([a], [b]) => (a < b ? -1 : 1)));
-  const doc = { version: 1, lines, photos: [...index.values()].sort((a, b) => a.added - b.added || (a.id < b.id ? -1 : 1)), gone: sorted(gone) };
-  const was = { version: 1, lines: remoteLines, photos: remotePhotos, gone: sorted(remote.gone || {}) };
+  const doc = { version: 1, lines, names, photos: [...index.values()].sort((a, b) => a.added - b.added || (a.id < b.id ? -1 : 1)), gone: sorted(gone) };
+  const was = { version: 1, lines: remoteLines, names: remoteNames, photos: remotePhotos, gone: sorted(remote.gone || {}) };
   if (file && JSON.stringify(doc) === JSON.stringify(was)) return true;
   return (await ghWrite(SYNC_FILE, new TextEncoder().encode(JSON.stringify(doc, null, 1)), file?.sha, "Ski lines updated")) != null;
 }
@@ -2802,7 +2816,8 @@ function showSkiMap(on) {
   skiLocateControl().addTo(skiMap); // added last, so it sits above + and −
   skiImportControl().addTo(skiMap); // Import GPX files above that
   ski3dButton().addTo(skiMap); // and 3D above that
-  skiAddControl().addTo(skiMap); // + (new line) above 3D (the weekend dates go just above it)
+  skiAddControl().addTo(skiMap); // + (new line) above 3D
+  skiNameControl().addTo(skiMap); // Aa (area name) above + (the weekend dates go just above it)
   drawSkiLegend();
   skiMap.on("zoomend", fitSkiLabels);
   // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
@@ -2821,7 +2836,11 @@ function showSkiMap(on) {
     if (skiPopupOpen) { closeSkiSheet(); skiMap.closePopup(); return; }
     if (skiPanelLine) { closeSkiPanel(); return; }
     // A new line only after + was pressed, so taps (and double-taps to zoom) just move about
-    if (skiAdding) { setSkiAdding(false); newSkiLine(e.latlng.wrap()); }
+    if (skiAdding) {
+      const kind = skiAdding;
+      setSkiAdding(false);
+      if (kind === "name") editMapName(e.latlng.wrap()); else newSkiLine(e.latlng.wrap());
+    }
   });
   drawSkiMarkers();
 }
@@ -3247,17 +3266,18 @@ const CUBE_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="
 // and pressing + again calls it off). Without it a tap only closes what's open, so double-tapping
 // to zoom on a phone doesn't start lines.
 const PLUS_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
-let skiAdding = false;
-function setSkiAdding(on) {
-  skiAdding = on;
-  document.querySelectorAll(".ski-add-btn a, .ski-add-3d button").forEach(b => b.setAttribute("aria-pressed", on));
+let skiAdding = false; // false, or what the next tap adds: "line", or "name" (an area name, Aa)
+function setSkiAdding(on, kind = "line") {
+  skiAdding = on ? kind : false;
+  document.querySelectorAll(".ski-add-btn a, .ski-add-3d button").forEach(b => b.setAttribute("aria-pressed", skiAdding === "line"));
+  document.querySelectorAll(".ski-name-btn a").forEach(b => b.setAttribute("aria-pressed", skiAdding === "name"));
   document.querySelectorAll(".ski-add-hint").forEach(h => h.remove());
-  skiMap?.getContainer().classList.toggle("ski-adding", on);
-  document.getElementById("ski-map-3d")?.classList.toggle("ski-adding", on);
-  if (!on || !skiMap) return;
+  skiMap?.getContainer().classList.toggle("ski-adding", !!skiAdding);
+  document.getElementById("ski-map-3d")?.classList.toggle("ski-adding", !!skiAdding);
+  if (!skiAdding || !skiMap) return;
   const hint = document.createElement("div");
   hint.className = "ski-add-hint";
-  hint.innerHTML = 'Tap the map where the line starts <button type="button">Cancel</button>';
+  hint.innerHTML = `Tap the map where ${skiAdding === "name" ? "the name goes" : "the line starts"} <button type="button">Cancel</button>`;
   hint.querySelector("button").onclick = e => { e.stopPropagation(); setSkiAdding(false); };
   ["click", "dblclick", "mousedown", "touchstart", "pointerdown", "wheel"].forEach(t => hint.addEventListener(t, e => e.stopPropagation()));
   skiOverlayHost().append(hint);
@@ -3269,13 +3289,221 @@ function skiAddControl() {
     div.innerHTML = `<a href="#" role="button" title="Add a ski line" aria-label="Add a ski line" aria-pressed="false">${PLUS_ICON}</a>`;
     div.firstChild.addEventListener("click", e => {
       e.preventDefault(); e.stopPropagation();
-      if (!skiAdding) { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
-      setSkiAdding(!skiAdding);
+      if (skiAdding !== "line") { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
+      setSkiAdding(skiAdding !== "line");
     });
     L.DomEvent.disableClickPropagation(div);
     return div;
   };
   return ctl;
+}
+// Aa above +: pressed, the next tap on the map places an area name there (editMapName)
+function skiNameControl() {
+  const ctl = L.control({ position: "bottomleft" });
+  ctl.onAdd = () => {
+    const div = L.DomUtil.create("div", "leaflet-bar ski-name-btn");
+    div.innerHTML = `<a href="#" role="button" title="Add an area name to the map" aria-label="Add an area name to the map" aria-pressed="false"><b>Aa</b></a>`;
+    div.firstChild.addEventListener("click", e => {
+      e.preventDefault(); e.stopPropagation();
+      if (skiAdding !== "name") { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
+      setSkiAdding(skiAdding !== "name", "name");
+    });
+    L.DomEvent.disableClickPropagation(div);
+    return div;
+  };
+  return ctl;
+}
+
+// ---------- Area names: your own names written on the map (Aa) ----------
+// Each name sits at a spot, turned to an angle, in the "zone caps" style (wide-spaced capitals, dark
+// on maps and white on imagery), and is pinned to the ground like a printed map's: written `size` px
+// tall at the zoom it was placed at (`zoom`), growing and shrinking with the map from there (up to
+// MAP_NAME_MAX_PX; under MAP_NAME_MIN_PX it hides). A new name starts turned across the slope there,
+// along the contours (mapNameAcross), and is moved and turned on the map while it's edited: drag it
+// to move it, drag the round handle at its end to turn it, or nudge it with the arrow buttons. The
+// names are the "Area names" layer on the maps (mapNamesLayer), kept in this browser and synced with
+// the lines (syncOnce), and changed on the Ski Line Map: click one to edit or remove it.
+const MAP_NAMES_KEY = "wasatch-map-names-v1", MAP_NAME_MIN_PX = 6, MAP_NAME_MAX_PX = 36;
+const MAP_NAME_SIZES = [["S", 10], ["M", 13], ["L", 16], ["XL", 21]];
+const MAP_NAME_NUDGE_PX = 4, MAP_NAME_NUDGE_DEG = 3; // one press of a move or turn button
+const loadMapNames = () => { try { const n = JSON.parse(localStorage.getItem(MAP_NAMES_KEY)); return Array.isArray(n) ? n : []; } catch { return []; } };
+// Saves the names; an edit stamps changed ones with `updated`, notes removed ones, and syncs (as saveSkiLines)
+function saveMapNames(names, edited = true) {
+  if (edited) {
+    const now = Date.now(), before = new Map(loadMapNames().map(n => [n.id, n]));
+    names.forEach(n => { const was = before.get(n.id); if (!was || JSON.stringify({ ...was, updated: 0 }) !== JSON.stringify({ ...n, updated: 0 })) n.updated = now; });
+    noteGone([...before.keys()].filter(id => !names.some(n => n.id === id)));
+    skiSyncSoon();
+  }
+  try { localStorage.setItem(MAP_NAMES_KEY, JSON.stringify(names)); } catch { alert("This browser wouldn't save the area name."); }
+  redrawMapNames();
+}
+// An angle turned so the words read left to right: between -90 (exclusive) and 90 degrees
+const readableAngle = a => { let r = ((a % 360) + 540) % 360 - 180; if (r > 90) r -= 180; if (r <= -90) r += 180; return Math.round(r); };
+// Across the slope (along the contours) for a slope facing `aspect` (compass degrees): the words run
+// at right angles to the way it faces. Level on flat ground or with no aspect known.
+const mapNameAcross = t => (t?.aspect == null || (t.slope ?? 0) < 8 ? 0 : readableAngle(t.aspect));
+const mapNamePx = (n, zoom) => Math.min(MAP_NAME_MAX_PX, n.size * 2 ** (zoom - n.zoom));
+const mapNameIcon = n => L.divIcon({ className: "map-name", iconSize: [0, 0], iconAnchor: [0, 0],
+  html: `<span style="transform:translate(-50%,-50%) rotate(${Number(n.angle) || 0}deg)">${escHtml(n.text || "Name")}</span>` });
+// `animate`: eased into its new size over Leaflet's zoom animation (zoomanim), else at once
+const sizeMapName = (marker, n, zoom, animate = false) => {
+  const span = marker.getElement()?.firstElementChild;
+  if (!span) return;
+  const px = mapNamePx(n, zoom);
+  span.style.transition = animate ? ZOOM_EASE : "none";
+  span.style.fontSize = `${px.toFixed(1)}px`;
+  span.style.visibility = px >= MAP_NAME_MIN_PX ? "" : "hidden";
+};
+const mapNameLayers = new Set();
+const redrawMapNames = () => mapNameLayers.forEach(g => g.draw());
+function mapNamesLayer(map) {
+  const group = L.layerGroup();
+  group.editingId = null; // the name being edited, drawn by its editor instead
+  const fit = () => group.eachLayer(m => sizeMapName(m, m.nameData, map.getZoom()));
+  group.draw = () => {
+    group.clearLayers();
+    loadMapNames().filter(n => n.id !== group.editingId).forEach(n => {
+      const m = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), keyboard: false, zIndexOffset: -1000 }); // under the lines' markers
+      m.nameData = n;
+      m.on("click", e => {
+        if (map !== skiMap) return; // changed on the Ski Line Map only
+        if (skiPointPicker) { skiPointPicker(e.latlng.wrap()); return; } // drawing a line: the tap is its point
+        if (skiAdding || skiPopupOpen || skiPanelLine) return;
+        editMapName(L.latLng(n.lat, n.lon), n);
+      });
+      m.addTo(group);
+      sizeMapName(m, n, map.getZoom());
+    });
+  };
+  // Sized smoothly while zooming: eased to the new zoom's size as an animated zoom starts, and
+  // with the map as fingers pinch (fractional zooms), then exactly once it ends
+  const ease = e => group.eachLayer(m => sizeMapName(m, m.nameData, e.zoom, true));
+  const pinch = () => { if (!map._animatingZoom) fit(); };
+  group.on("add", () => { mapNameLayers.add(group); group.draw(); map.on("zoomend", fit); map.on("zoomanim", ease); map.on("zoom", pinch); });
+  group.on("remove", () => { mapNameLayers.delete(group); map.off("zoomend", fit); map.off("zoomanim", ease); map.off("zoom", pinch); });
+  return group;
+}
+// The window for a new area name (at `latlng`) or a saved one: its words (two lines with Enter),
+// moving and turning, and size, shown on the map as they're changed
+function editMapName(latlng, existing = null) {
+  const map = skiMap;
+  const n = existing ? { ...existing }
+    : { id: newId(), text: "", lat: Number(latlng.lat.toFixed(6)), lon: Number(latlng.lng.toFixed(6)), zoom: map.getZoom(), size: 13, angle: 0 };
+  const names = [...mapNameLayers].filter(g => g._map === map);
+  names.forEach(g => { g.editingId = n.id; g.draw(); });
+  // The name as it will look, dragged to move it, and the round handle at its end, dragged to turn it
+  const preview = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), draggable: true, keyboard: false, zIndexOffset: 1000 }).addTo(map);
+  const handle = L.marker([n.lat, n.lon], { draggable: true, keyboard: false, zIndexOffset: 1100,
+    icon: L.divIcon({ className: "map-name-handle", iconSize: [26, 26], iconAnchor: [13, 13], html: '<span title="Drag to turn">⟳</span>' }) }).addTo(map);
+  const placeHandle = () => { // just past the name's right-hand end, along it
+    const span = preview.getElement()?.firstElementChild, half = (span?.offsetWidth ?? 40) / 2;
+    const c = map.latLngToLayerPoint(preview.getLatLng()), r = (n.angle * Math.PI) / 180, d = half + 18;
+    handle.setLatLng(map.layerPointToLatLng(c.add(L.point(Math.cos(r) * d, Math.sin(r) * d))));
+  };
+  const show = () => {
+    preview.setIcon(mapNameIcon(n));
+    preview.getElement()?.classList.add("map-name-editing");
+    sizeMapName(preview, n, map.getZoom());
+    placeHandle();
+  };
+  const moveTo = ll => { ll = ll.wrap(); n.lat = Number(ll.lat.toFixed(6)); n.lon = Number(ll.lng.toFixed(6)); };
+  preview.on("drag", placeHandle);
+  preview.on("dragend", () => { moveTo(preview.getLatLng()); placeHandle(); });
+  let turned = !!existing; // a new name's angle is set from the slope until it's turned by hand
+  handle.on("drag", () => {
+    const c = map.latLngToLayerPoint(preview.getLatLng()), p = map.latLngToLayerPoint(handle.getLatLng());
+    turned = true;
+    setAngle(readableAngle((Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI), false);
+  });
+  handle.on("dragend", placeHandle);
+  const onZoom = () => { sizeMapName(preview, n, map.getZoom()); placeHandle(); };
+  map.on("zoomend", onZoom);
+
+  const box = document.createElement("div");
+  box.className = "ski-pop ski-sheet-body";
+  const shownSize = () => Math.round(mapNamePx(n, map.getZoom()));
+  box.innerHTML = `<section class="ski-sheet-part">
+      <b>${existing ? "Area name" : "New area name"}</b>
+      <textarea class="fav-name map-name-text" rows="2" maxlength="60" placeholder="Name (Enter for a second line)" aria-label="Area name"></textarea>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${existing ? '<button type="button" class="fav-btn" data-go="remove">Remove</button>' : ""}</div>
+      <span class="muted small map-name-note">${existing ? "Drag the name to move it, and its round handle to turn it." : "Turning it across the slope here…"}</span>
+    </section>
+    <section class="ski-sheet-part">
+      <span class="muted small">Move and turn <b class="map-name-angle">${n.angle}°</b></span>
+      <div class="map-name-pad">
+        <button type="button" class="fav-btn" data-turn="-1" aria-label="Turn left" title="Turn left">⟲</button>
+        <button type="button" class="fav-btn" data-move="0,-1" aria-label="Move up" title="Move up">↑</button>
+        <button type="button" class="fav-btn" data-turn="1" aria-label="Turn right" title="Turn right">⟳</button>
+        <button type="button" class="fav-btn" data-move="-1,0" aria-label="Move left" title="Move left">←</button>
+        <button type="button" class="fav-btn" data-move="0,1" aria-label="Move down" title="Move down">↓</button>
+        <button type="button" class="fav-btn" data-move="1,0" aria-label="Move right" title="Move right">→</button>
+      </div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="across">Across the slope</button><button type="button" class="fav-btn" data-go="flat">Level</button></div>
+    </section>
+    <section class="ski-sheet-part">
+      <span class="muted small">Size <i>(at this zoom; it grows and shrinks with the map)</i></span>
+      <div class="ski-chips" data-kind="size">${MAP_NAME_SIZES.map(([label, px]) =>
+        `<button type="button" class="fav-btn ski-chip" data-value="${px}" aria-pressed="${px === shownSize()}">${label}</button>`).join("")}</div>
+    </section>`;
+  const text = box.querySelector("textarea"), angleLabel = box.querySelector(".map-name-angle"), note = box.querySelector(".map-name-note");
+  text.value = n.text;
+  text.addEventListener("input", () => { n.text = text.value.trim() ? text.value : ""; show(); });
+  function setAngle(a, redraw = true) {
+    n.angle = a;
+    angleLabel.textContent = `${a}°`;
+    if (redraw) show();
+    else preview.getElement()?.firstElementChild?.style.setProperty("transform", `translate(-50%,-50%) rotate(${a}deg)`); // while the handle is dragged
+  }
+  // Across the slope at the name's spot (its aspect and steepness looked up)
+  const across = () => terrainAt(n.lat, n.lon).catch(() => null).then(t => {
+    if (t?.aspect == null) { note.textContent = "Couldn't find the slope here. Drag the round handle to turn it."; return null; }
+    note.textContent = "Drag the name to move it, and its round handle to turn it.";
+    return mapNameAcross(t);
+  });
+  if (!existing) across().then(a => { if (a != null && !turned) setAngle(a); });
+  box.querySelector(".ski-chips").addEventListener("click", e => {
+    const chip = e.target.closest(".ski-chip");
+    if (!chip) return;
+    box.querySelectorAll(".ski-chip").forEach(c => c.setAttribute("aria-pressed", c === chip));
+    n.size = Number(chip.dataset.value);
+    n.zoom = map.getZoom(); // that size as the map is now
+    show();
+  });
+  const sheet = skiSheet(box, () => {
+    preview.remove();
+    handle.remove();
+    map.off("zoomend", onZoom);
+    names.forEach(g => { g.editingId = null; g.draw(); });
+  });
+  box.addEventListener("click", e => {
+    const move = e.target.closest("[data-move]")?.dataset.move, turn = e.target.closest("[data-turn]")?.dataset.turn;
+    if (move) {
+      const [dx, dy] = move.split(",").map(Number);
+      const ll = map.containerPointToLatLng(map.latLngToContainerPoint(preview.getLatLng()).add(L.point(dx * MAP_NAME_NUDGE_PX, dy * MAP_NAME_NUDGE_PX)));
+      preview.setLatLng(ll);
+      moveTo(ll);
+      placeHandle();
+    }
+    if (turn) { turned = true; setAngle(readableAngle(n.angle + Number(turn) * MAP_NAME_NUDGE_DEG)); }
+    const go = e.target.closest("[data-go]")?.dataset.go;
+    if (go === "flat") { turned = true; setAngle(0); }
+    if (go === "across") across().then(a => { if (a != null) setAngle(a); });
+    if (go === "save") {
+      const words = text.value.split("\n").map(s => s.trim()).filter(Boolean).slice(0, 2).join("\n");
+      if (!words) { text.focus(); text.placeholder = "Type a name first"; return; }
+      n.text = words;
+      sheet.close();
+      saveMapNames([...loadMapNames().filter(x => x.id !== n.id), n]);
+    }
+    if (go === "remove" && confirm(`Remove "${n.text.replace(/\n/g, " ")}" from the map?`)) {
+      sheet.close();
+      saveMapNames(loadMapNames().filter(x => x.id !== n.id));
+    }
+  });
+  sheet.open();
+  show();
+  if (!existing) setTimeout(() => text.focus(), 50);
 }
 function ski3dButton() {
   const ctl = L.control({ position: "bottomleft" });
@@ -3933,9 +4161,27 @@ const avyHex = lvl => AVY_HEX[lvl] ?? "#a3a5aa";
 // edge, so it shows on imagery and topo alike. With `open`, a wider see-through line over it takes
 // clicks (opening the line; or, while points are being picked, adding one there) and shows `name` on
 // hover. Returns { move(corners), color(hex) }.
+// Its width (skiRouteWidth) is thin, and thinner still as the map zooms out, so a line never looks
+// fatter against the ground from further away: full width from SKI_ROUTE_FULL_ZOOM in, three
+// quarters as wide for each zoom level out from there, down to a hairline.
+const SKI_ROUTE_FULL_ZOOM = 15;
+const skiRouteWidth = (zoom, bold) => {
+  const f = Math.min(1, 0.75 ** (SKI_ROUTE_FULL_ZOOM - zoom));
+  const line = Math.max(1, (bold ? 2.5 : 1.75) * f);
+  return { line, edge: line + Math.max(1, 1.5 * f) }; // the dark edge a little wider than the line
+};
 const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bold = false) => {
-  const edge = L.polyline(latlngs, { color: "#141517", weight: bold ? 6 : 4, opacity: 0.45, interactive: false }).addTo(layer);
-  const line = L.polyline(latlngs, { color, weight: bold ? 4 : 2, opacity: 1, interactive: false }).addTo(layer);
+  const edge = L.polyline(latlngs, { color: "#141517", weight: 1, opacity: 0.45, interactive: false }).addTo(layer);
+  const line = L.polyline(latlngs, { color, weight: 1, opacity: 1, interactive: false });
+  let map = null;
+  const widths = () => {
+    const w = skiRouteWidth(map.getZoom(), bold);
+    edge.setStyle({ weight: w.edge });
+    line.setStyle({ weight: w.line });
+  };
+  line.on("add", () => { map = line._map; widths(); map.on("zoomend", widths); });
+  line.on("remove", () => { map?.off("zoomend", widths); });
+  line.addTo(layer);
   const hit = open && L.polyline(latlngs, { color: "#000", weight: 16, opacity: 0, bubblingMouseEvents: false })
     .on("click", e => (skiPointPicker ? skiPointPicker(e.latlng.wrap()) : open()))
     .bindTooltip(name, { sticky: true, direction: "right", offset: [12, 0], className: "ski-label" })
@@ -3952,6 +4198,12 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bol
 // keep in a steady row along it instead of each tilting with every little bend.
 const SKI_NAME_SMOOTH_PX = 24; // how far each way, on screen, a point is averaged with its neighbours
 const SKI_NAME_EVERY_PX = 320; // on a long line, about how far apart on screen the name repeats
+// The names' size: SKI_NAME_MAX_PX from SKI_ROUTE_FULL_ZOOM in (never bigger), a tenth smaller for
+// each zoom level out from there, down to SKI_NAME_MIN_PX, like the lines' width (skiRouteWidth)
+const SKI_NAME_MAX_PX = 11, SKI_NAME_MIN_PX = 7;
+// Leaflet's own zoom animation (a quarter second, eased), for words sized along with it
+const ZOOM_EASE = "font-size 0.25s cubic-bezier(0,0,0.25,1), stroke-width 0.25s cubic-bezier(0,0,0.25,1)";
+const skiNamePx = zoom => Math.max(SKI_NAME_MIN_PX, SKI_NAME_MAX_PX * Math.min(1, 0.9 ** (SKI_ROUTE_FULL_ZOOM - zoom)));
 function skiSmoothD(ring) {
   if (!ring || ring.length < 2) return "";
   // Points every 3 px along the line, so the averaging is even however the corners are spaced
@@ -3979,9 +4231,11 @@ function skiNameAlong(latlngs, name, layer) {
   const svg = "http://www.w3.org/2000/svg";
   let texts = [], map = null, smooth = null, id = "";
   // One copy of the name, centred `at` px along the smoothed line
-  const copy = at => {
+  const copy = (at, size) => {
     const text = document.createElementNS(svg, "text");
     text.setAttribute("class", "ski-line-name");
+    text.style.fontSize = `${size.toFixed(1)}px`;
+    text.style.strokeWidth = `${Math.max(1.5, size / 3.7).toFixed(1)}px`; // the dark edge thinner with the letters
     text.setAttribute("dy", "0.35em");
     const along = document.createElementNS(svg, "textPath");
     along.setAttribute("href", `#${id}`);
@@ -3991,21 +4245,40 @@ function skiNameAlong(latlngs, name, layer) {
     text.append(along);
     return text;
   };
-  // Every name the same size (11 px, .ski-line-name in style.css), never scaled. The name is written
-  // once in the middle of a line just long enough for it, and again every SKI_NAME_EVERY_PX or so
-  // down a longer one (the copies spread evenly); a line too short on screen for the name has none.
+  // Every name the same size at a zoom (skiNamePx): SKI_NAME_MAX_PX at most, smaller as the map zooms
+  // out with the lines. The name is written once in the middle of a line just long enough for it,
+  // and again every SKI_NAME_EVERY_PX or so down a longer one (the copies spread evenly); a line too
+  // short on screen for the name has none.
   const fit = () => {
     if (!smooth || !guide._path) return;
     smooth.setAttribute("d", skiSmoothD(guide._rings?.[0])); // the line as now drawn on screen, smoothed
     texts.forEach(t => t.remove());
-    const first = copy(0);
+    const size = skiNamePx(map.getZoom()), first = copy(0, size);
     smooth.after(first);
     const need = first.getComputedTextLength(), length = smooth.getTotalLength();
     first.remove();
     const n = need > 0 && length >= need + 10 ? Math.max(1, Math.floor(length / Math.max(SKI_NAME_EVERY_PX, need + 60))) : 0;
-    texts = Array.from({ length: n }, (_, k) => copy(((k + 0.5) * length) / n));
+    texts = Array.from({ length: n }, (_, k) => copy(((k + 0.5) * length) / n, size));
     smooth.after(...texts);
+    drawnZoom = map.getZoom();
   };
+  // While zooming, the words go smoothly to their new size instead of jumping once it's done. Leaflet
+  // stretches the drawn lines (and these words with them) to the new zoom, by 2 ** (zoom change), so
+  // the letters are set to the new size divided by that stretch, which shows them at the new size:
+  // eased over the zoom's quarter second when it's animated (buttons, double-tap, the wheel), or
+  // straight away as fingers pinch. fit then draws them afresh at the new zoom.
+  let drawnZoom = null;
+  const live = (zoom, animate) => {
+    if (drawnZoom == null || !texts.length) return;
+    const stretch = 2 ** (zoom - drawnZoom), size = skiNamePx(zoom);
+    texts.forEach(t => {
+      t.style.transition = animate ? ZOOM_EASE : "none";
+      t.style.fontSize = `${(size / stretch).toFixed(2)}px`;
+      t.style.strokeWidth = `${(Math.max(1.5, size / 3.7) / stretch).toFixed(2)}px`;
+    });
+  };
+  const onZoomAnim = e => live(e.zoom, true);
+  const onPinch = () => { if (!map._animatingZoom) live(map.getZoom(), false); };
   guide.on("add", () => {
     map = guide._map;
     id = `ski-name-${L.stamp(guide)}`;
@@ -4016,8 +4289,13 @@ function skiNameAlong(latlngs, name, layer) {
     guide._path.after(smooth);
     fit();
     map.on("moveend", fit); // after a zoom, once Leaflet has drawn the lines at the new size (zoomend is too soon)
+    map.on("zoomanim", onZoomAnim);
+    map.on("zoom", onPinch);
   });
-  guide.on("remove", () => { texts.forEach(t => t.remove()); texts = []; smooth?.remove(); smooth = null; map?.off("moveend", fit); });
+  guide.on("remove", () => {
+    texts.forEach(t => t.remove()); texts = []; smooth?.remove(); smooth = null;
+    map?.off("moveend", fit); map?.off("zoomanim", onZoomAnim); map?.off("zoom", onPinch);
+  });
   return guide.addTo(layer);
 }
 // Each saved line's opener (its side panel), whether or not its marker is on the map
@@ -4167,7 +4445,7 @@ function drawWeekendDates() {
   };
   skiWeekendCtl.addTo(skiMap);
   // Right above the 3D button, under any boxes stacked over it (the slope key, Satellite's…)
-  const three = skiMap.getContainer().querySelector(".ski-add-btn, .ski-3d-btn"); // above + (itself above 3D)
+  const three = skiMap.getContainer().querySelector(".ski-name-btn, .ski-add-btn, .ski-3d-btn"); // above Aa (itself above + and 3D)
   if (three) three.before(skiWeekendCtl.getContainer());
 }
 // Zoomed out, the line markers are laid out again after each zoom (and as their danger comes in),
