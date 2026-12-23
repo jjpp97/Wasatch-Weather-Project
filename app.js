@@ -2795,13 +2795,14 @@ window.addEventListener("resize", () => {
 
 function showSkiMap(on) {
   skiMapFull(on);
-  if (!on) { showSki3d(false); skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel(); skiStopLocating?.(); return; }
+  if (!on) { setSkiAdding(false); showSki3d(false); skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel(); skiStopLocating?.(); return; }
   window.scrollTo(0, 0);
   if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); return; }
   skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY, map => skiDotsControl().addTo(map));
   skiLocateControl().addTo(skiMap); // added last, so it sits above + and −
   skiImportControl().addTo(skiMap); // Import GPX files above that
-  ski3dButton().addTo(skiMap); // and 3D above that (the weekend dates go just above it)
+  ski3dButton().addTo(skiMap); // and 3D above that
+  skiAddControl().addTo(skiMap); // + (new line) above 3D (the weekend dates go just above it)
   drawSkiLegend();
   skiMap.on("zoomend", fitSkiLabels);
   // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
@@ -2819,7 +2820,8 @@ function showSkiMap(on) {
     if (skiPointPicker) { skiPointPicker(e.latlng.wrap()); return; }
     if (skiPopupOpen) { closeSkiSheet(); skiMap.closePopup(); return; }
     if (skiPanelLine) { closeSkiPanel(); return; }
-    newSkiLine(e.latlng.wrap());
+    // A new line only after + was pressed, so taps (and double-taps to zoom) just move about
+    if (skiAdding) { setSkiAdding(false); newSkiLine(e.latlng.wrap()); }
   });
   drawSkiMarkers();
 }
@@ -3241,6 +3243,40 @@ const loadMapLibre = () => maplibreLoading ??= new Promise((ok, fail) => {
   document.head.append(css, js);
 });
 const CUBE_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>`;
+// + above the 3D button: pressed, the next tap on the map starts a new line there (a hint says so,
+// and pressing + again calls it off). Without it a tap only closes what's open, so double-tapping
+// to zoom on a phone doesn't start lines.
+const PLUS_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
+let skiAdding = false;
+function setSkiAdding(on) {
+  skiAdding = on;
+  document.querySelectorAll(".ski-add-btn a, .ski-add-3d button").forEach(b => b.setAttribute("aria-pressed", on));
+  document.querySelectorAll(".ski-add-hint").forEach(h => h.remove());
+  skiMap?.getContainer().classList.toggle("ski-adding", on);
+  document.getElementById("ski-map-3d")?.classList.toggle("ski-adding", on);
+  if (!on || !skiMap) return;
+  const hint = document.createElement("div");
+  hint.className = "ski-add-hint";
+  hint.innerHTML = 'Tap the map where the line starts <button type="button">Cancel</button>';
+  hint.querySelector("button").onclick = e => { e.stopPropagation(); setSkiAdding(false); };
+  ["click", "dblclick", "mousedown", "touchstart", "pointerdown", "wheel"].forEach(t => hint.addEventListener(t, e => e.stopPropagation()));
+  skiOverlayHost().append(hint);
+}
+function skiAddControl() {
+  const ctl = L.control({ position: "bottomleft" });
+  ctl.onAdd = () => {
+    const div = L.DomUtil.create("div", "leaflet-bar ski-add-btn");
+    div.innerHTML = `<a href="#" role="button" title="Add a ski line" aria-label="Add a ski line" aria-pressed="false">${PLUS_ICON}</a>`;
+    div.firstChild.addEventListener("click", e => {
+      e.preventDefault(); e.stopPropagation();
+      if (!skiAdding) { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
+      setSkiAdding(!skiAdding);
+    });
+    L.DomEvent.disableClickPropagation(div);
+    return div;
+  };
+  return ctl;
+}
 function ski3dButton() {
   const ctl = L.control({ position: "bottomleft" });
   ctl.onAdd = () => {
@@ -3261,13 +3297,13 @@ function skiImportControl() {
   ctl.onAdd = map => {
     const div = L.DomUtil.create("div", "leaflet-bar ski-import-btn");
     div.innerHTML = `<a href="#" role="button" title="Import GPX files as ski lines (or drop them on the map)" aria-label="Import GPX files as ski lines">${UPLOAD_ICON}</a>
-      <input type="file" multiple hidden accept=".gpx,.kml,.geojson,.json,application/gpx+xml,application/vnd.google-earth.kml+xml,application/geo+json">`;
+      <input type="file" multiple hidden>`; // no file-type filter: iPhones grey out GPX files with one; what's picked is checked when read
     const input = div.querySelector("input");
     div.firstElementChild.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); input.click(); });
     input.addEventListener("change", () => {
       const files = [...input.files];
       input.value = "";
-      if (files.length) skiMapImport(map, files);
+      if (files.length) skiMapImport(map, files, false);
     });
     L.DomEvent.disableClickPropagation(div);
     // Dropped on the map: an outline while files are dragged over it
@@ -3285,7 +3321,7 @@ function skiImportControl() {
   };
   return ctl;
 }
-async function skiMapImport(map, files) {
+async function skiMapImport(map, files, onlyGps = true) {
   const holder = map.getContainer();
   let box = holder.querySelector(".ski-import-float");
   if (!box) {
@@ -3300,8 +3336,9 @@ async function skiMapImport(map, files) {
   }
   const head = box.querySelector("b");
   head.textContent = "Importing GPX files…";
-  const lines = await importPicked(files, box.querySelector("ul"));
-  head.textContent = lines.length ? `Imported ${files.filter(isGpsFile).length} file${files.filter(isGpsFile).length === 1 ? "" : "s"}` : "GPX import";
+  const lines = await importPicked(files, box.querySelector("ul"), onlyGps);
+  const tried = onlyGps ? files.filter(isGpsFile).length : files.length;
+  head.textContent = lines.length ? `Imported ${tried} file${tried === 1 ? "" : "s"}` : "GPX import";
   const corners = lines.flatMap(l => skiPath(loadSkiLines().find(x => x.id === l.id) ?? l));
   if (corners.length) map.fitBounds(L.latLngBounds(corners).pad(0.3), { maxZoom: 15 });
 }
@@ -3660,6 +3697,7 @@ function ski3dDrawBoxes() {
 // info(element): fills a box for the bottom right corner }.
 async function showSki3d(on, opts = {}) {
   const holder = document.getElementById("ski-map-3d");
+  if (skiAdding && (on || ski3d)) setSkiAdding(false); // switching 2D/3D calls off a pending +
   if (!on) {
     if (!ski3d) return;
     // Back to 2D where 3D was looking (MapLibre's zoom is one less than Leaflet's for the same view),
@@ -3765,6 +3803,16 @@ async function showSki3d(on, opts = {}) {
   ski3d.addControl(ski3dLayersControl(), "bottom-left");
   ski3d.addControl(new maplibregl.GeolocateControl({ positionOptions: { enableHighAccuracy: true }, trackUserLocation: true }), "bottom-left");
   ski3d.addControl(back, "bottom-left");
+  if (ofSkiMap && !opts.preview) ski3d.addControl({ // + (new line) just above 2D, as above 3D on the flat map
+    onAdd() {
+      this.el = document.createElement("div");
+      this.el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-add-3d";
+      this.el.innerHTML = `<button type="button" title="Add a ski line" aria-label="Add a ski line" aria-pressed="${skiAdding}">${PLUS_ICON}</button>`;
+      this.el.firstChild.onclick = () => setSkiAdding(!skiAdding);
+      return this.el;
+    },
+    onRemove() { this.el.remove(); },
+  }, "bottom-left");
   ski3d.addControl(ski3dMoveControl(), "bottom-left");
   // The bottom right: the caller's box (a line's name and buttons) at the bottom, the layers' boxes above it
   if (opts.info) {
@@ -3791,7 +3839,7 @@ async function showSki3d(on, opts = {}) {
   } else if (ofSkiMap) {
     // Clicking in 3D works as in 2D: while a new line is picking points, the click is its point (or,
     // choosing the main point, the corner nearest it); a click on a line opens it; with a new line's
-    // window open, a click elsewhere closes it; anywhere else starts a new line there
+    // window open, a click elsewhere closes it; after + was pressed, anywhere else starts a new line there
     ski3d.on("click", e => {
       const ll = L.latLng(e.lngLat.lat, e.lngLat.lng).wrap();
       if (skiPointPicker) { if (!skiDraftChoose?.(e.point)) skiPointPicker(ll); return; }
@@ -3801,7 +3849,7 @@ async function showSki3d(on, opts = {}) {
       if (ski3d.getContainer().querySelector(".maplibregl-popup")) return;
       if (skiSheetNow?.shown) { closeSkiSheet(); return; }
       if (skiPanelLine) { closeSkiPanel(); return; } // a line's panel open: the click closes it, as in 2D
-      newSkiLine(ll);
+      if (skiAdding) { setSkiAdding(false); newSkiLine(ll); } // only after + was pressed, as in 2D
     });
     ski3d.on("click", "ski-hit", e => { if (!skiPointPicker) ski3dOpenLine(e.features[0].properties.id); });
     ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
@@ -4078,7 +4126,7 @@ function drawWeekendDates() {
   };
   skiWeekendCtl.addTo(skiMap);
   // Right above the 3D button, under any boxes stacked over it (the slope key, Satellite's…)
-  const three = skiMap.getContainer().querySelector(".ski-3d-btn");
+  const three = skiMap.getContainer().querySelector(".ski-add-btn, .ski-3d-btn"); // above + (itself above 3D)
   if (three) three.before(skiWeekendCtl.getContainer());
 }
 // Zoomed out, the line markers are laid out again after each zoom (and as their danger comes in),
@@ -4349,7 +4397,7 @@ function newSkiLine(latlng, existing = null) {
     if (skiEditingId) { skiEditingId = null; drawSkiMarkers(); } // the saved line shows again (changed, if saved)
   });
   popup.open();
-  skiSpotToTop(latlng);
+  if (existing) skiSpotToTop(latlng); // a new line leaves the map where it is
 
   // Clicking on the map for this line, in one of two ways: drawing the rest of the line (each click
   // adds a point joined to the last, Undo takes the last off), or adding extra avalanche spots
@@ -4896,11 +4944,13 @@ async function importGpsLines(files, list = document.getElementById("ski-import-
   return touched;
 }
 // Files picked (several at once), a whole folder (its GPS files, subfolders too), or either dropped
-// on the import card or the map. Anything that isn't a GPS file by its name is left out.
+// on the import card or the map. In folders and drops, anything that isn't a GPS file by its name
+// is left out; files picked one by one are all tried (a phone may name them oddly), and any that
+// can't be read say so in the list.
 const isGpsFile = f => /\.(gpx|kml|geojson|json)$/i.test(f.name);
 let importing = false;
-async function importPicked(files, list = document.getElementById("ski-import-list")) {
-  const gps = files.filter(isGpsFile).sort((a, b) => a.name.localeCompare(b.name));
+async function importPicked(files, list = document.getElementById("ski-import-list"), onlyGps = true) {
+  const gps = (onlyGps ? files.filter(isGpsFile) : files).sort((a, b) => a.name.localeCompare(b.name));
   if (!gps.length) { list.hidden = false; list.innerHTML = '<li class="muted">No GPX, KML or GeoJSON files in that.</li>'; return []; }
   if (importing) return [];
   importing = true;
@@ -4909,7 +4959,7 @@ async function importPicked(files, list = document.getElementById("ski-import-li
 ["ski-import", "ski-import-folder"].forEach(id => document.getElementById(id).addEventListener("change", e => {
   const files = [...e.currentTarget.files];
   e.currentTarget.value = "";
-  if (files.length) importPicked(files);
+  if (files.length) importPicked(files, undefined, e.currentTarget.id === "ski-import-folder");
 }));
 // Dropped items: files as they are, folders opened (and their folders) for the files inside
 async function droppedFiles(items) {
@@ -7324,7 +7374,7 @@ function drawLineTracks(holder) {
     <div class="track-map" aria-label="Map of this line's GPS tracks"></div>
     <div class="track-tools">
       <button type="button" class="fav-btn" data-act="draw">✎ Draw a track</button>
-      <label class="fav-btn track-upload">⇪ Upload a file<input type="file" accept=".gpx,.kml,.geojson,.json,application/gpx+xml,application/vnd.google-earth.kml+xml,application/geo+json" hidden></label>
+      <label class="fav-btn track-upload">⇪ Upload a file<input type="file" hidden></label>
       <button type="button" class="fav-btn" data-act="link">+ Add a link</button>
     </div>
     <div class="track-draw" hidden>

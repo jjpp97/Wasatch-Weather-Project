@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
-  <link rel="stylesheet" href="style.css?v=20261216-9">
+  <link rel="stylesheet" href="style.css?v=20261216-11">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
@@ -313,10 +313,10 @@
     <div id="all-stations"></div>
    </div>
 
-   <!-- Ski Line Map (from the Locations menu): click a spot to name and save a ski line (showSkiMap in app.js) -->
+   <!-- Ski Line Map (from the Locations menu): press + then click a spot to name and save a ski line (showSkiMap in app.js) -->
    <div id="view-skimap" hidden>
     <div class="map-frame">
-     <div id="ski-map" class="map" aria-label="Map of your ski lines. Click a spot to add one."></div>
+     <div id="ski-map" class="map" aria-label="Map of your ski lines. Press the plus button, then click a spot to add one."></div>
     </div>
    </div>
 
@@ -331,7 +331,7 @@
     <!-- GPS files made into ski lines, saved and synced like drawn ones (importGpsLines in app.js) -->
     <section class="card ski-import">
       <div class="ski-import-head">
-        <label class="fav-btn ski-save">⇪ Import GPX files<input type="file" id="ski-import" multiple accept=".gpx,.kml,.geojson,.json,application/gpx+xml,application/vnd.google-earth.kml+xml,application/geo+json" hidden></label>
+        <label class="fav-btn ski-save">⇪ Import GPX files<input type="file" id="ski-import" multiple hidden></label>
         <label class="fav-btn">⇪ Import a folder<input type="file" id="ski-import-folder" webkitdirectory multiple hidden></label>
         <span class="muted small">Or drop files or folders here. Each file becomes a ski line: its biggest descent is the line, the whole file its GPS track. A file that skis lines you already have (several, on a long day; one per gully or face), or is near one with the same or a similar name, adds its track to them.</span>
       </div>
@@ -740,7 +740,7 @@
     <section class="card">
       <h2>Ski Line Map</h2>
       <ul class="legend">
-        <li><span class="sym">📍</span><span>Click a spot to name it and save it as a ski line. You can draw the rest of the line, add avalanche-risk spots, and pick extra aspects and elevation bands before saving.</span></li>
+        <li><span class="sym">📍</span><span>Press <b>+</b> (above the 3D button), then click a spot to name it and save it as a ski line. Without +, clicking or double-tapping the map just moves around it. You can draw the rest of the line, add avalanche-risk spots, and pick extra aspects and elevation bands before saving.</span></li>
         <li><span class="sym">🎨</span><span>Each pin and drawn line is colored by the avalanche danger where it sits. A red slash marks a persistent weak layer problem.</span></li>
         <li><span class="sym">👀</span><span>Click a line's marker to see its forecast and avalanche details at the side, then <b>Details</b> to open its own page, <b>Modify</b> to change it, or <b>Remove</b> to delete it.</span></li>
         <li><span class="sym">💾</span><span>Lines are saved in this browser. Turn on <b>Sync between devices</b> on the Ski Lines page to see them on your phone and laptop, and use <b>Back up lines</b> to keep a copy.</span></li>
@@ -1005,6 +1005,6 @@
     </footer>
   </main>
 
-  <script src="app.js?v=20261216-9"></script>
+  <script src="app.js?v=20261216-11"></script>
 </body>
 </html>
