@@ -1624,11 +1624,24 @@ function addTopoProtocol() {
   });
 }
 // `between`, if given, adds a control of the caller's between the layer switcher and + / −
+// leaflet-rotate gives every map a compass and turning by default; only the Ski Line Map turns (topoMap)
+L.Map.mergeOptions({ rotateControl: false, shiftKeyRotate: false, pitchDrag: false, touchRotate: false, touchPitch: false });
 function topoMap(elId, viewKey, between = null) {
   let view = { lat: 40.595, lon: -111.62, zoom: 12 }; // the Cottonwoods
   try { Object.assign(view, JSON.parse(localStorage.getItem(viewKey)) || {}); } catch { /* first visit */ }
-  // Popups are closed by hand, so a click that closes one does not open another
-  const map = L.map(elId, { closePopupOnClick: false, zoomControl: false }).setView([view.lat, view.lon], view.zoom);
+  // Popups are closed by hand, so a click that closes one does not open another.
+  // The Ski Line Map turns (the leaflet-rotate plugin, loaded in index.html): two fingers twisting,
+  // Shift + the mouse wheel, dragging with the right mouse button, or dragging the compass (added
+  // in showSkiMap), whose tap turns it back to north. It only turns, never tilts (3D does that), and
+  // opens turned as it was left (`bearing`). The other maps don't turn.
+  const turns = viewKey === SKI_MAP_VIEW_KEY && !!L.Control.Rotate;
+  const map = L.map(elId, { closePopupOnClick: false, zoomControl: false, rotateControl: false, touchPitch: false,
+    ...(turns ? { rotate: true, bearing: Number(view.bearing) || 0, touchRotate: true, shiftKeyRotate: true, pitchDrag: true }
+      : { shiftKeyRotate: false, pitchDrag: false, touchRotate: false }) }).setView([view.lat, view.lon], view.zoom);
+  if (turns && map.shiftKeyRotate) { // right-drag: the sideways part turns it, the up-and-down part (tilting) is dropped
+    const drag = map.shiftKeyRotate;
+    drag._applyBound = () => { drag._pitchDelta = 0; drag._apply(); };
+  }
   // The National Map's base maps, picked with the switcher in the top right corner of the map.
   // Topo opens first. Hybrid is the imagery with roads, trails, place names and contour lines drawn over it. All
   // have detail down to zoom 16; one level more just enlarges it.
@@ -1748,13 +1761,16 @@ function topoMap(elId, viewKey, between = null) {
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
-        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames), hires: true, topoHr: true }));
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames),
+        bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true }));
     } catch { /* not saved */ }
   };
   // Light lettering over imagery, dark over maps (the area names; .on-imagery in style.css)
   const imagery = () => map.getContainer().classList.toggle("on-imagery", /satellite|Hybrid/i.test(base));
   imagery();
   map.on("moveend", save);
+  let turnSave = null;
+  map.on("rotate", () => { clearTimeout(turnSave); turnSave = setTimeout(save, 400); }); // once turning stops
   map.on("baselayerchange", e => { base = e.name; imagery(); save(); });
   map.on("overlayadd overlayremove", () => { save(); showKey(); });
   showKey();
@@ -2817,7 +2833,10 @@ function showSkiMap(on) {
   skiImportControl().addTo(skiMap); // Import GPX files above that
   ski3dButton().addTo(skiMap); // and 3D above that
   skiAddControl().addTo(skiMap); // + (new line) above 3D
-  skiNameControl().addTo(skiMap); // Aa (area name) above + (the weekend dates go just above it)
+  skiNameControl().addTo(skiMap); // Aa (area name) above +
+  // The compass on top (turning the map: see topoMap): drag it to turn, tap it for north up. Its
+  // needle points north as the map turns. (The weekend dates go just above it.)
+  if (skiMap._rotate && L.control.rotate) L.control.rotate({ position: "bottomleft", closeOnZeroBearing: false, visualizePitch: false }).addTo(skiMap);
   drawSkiLegend();
   skiMap.on("zoomend", fitSkiLabels);
   // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
@@ -3318,9 +3337,11 @@ function skiNameControl() {
 // Each name sits at a spot, turned to an angle, in the "zone caps" style (wide-spaced capitals, dark
 // on maps and white on imagery), and is pinned to the ground like a printed map's: written `size` px
 // tall at the zoom it was placed at (`zoom`), growing and shrinking with the map from there (up to
-// MAP_NAME_MAX_PX; under MAP_NAME_MIN_PX it hides). A new name starts turned across the slope there,
-// along the contours (mapNameAcross), and is moved and turned on the map while it's edited: drag it
-// to move it, drag the round handle at its end to turn it, or nudge it with the arrow buttons. The
+// MAP_NAME_MAX_PX; under MAP_NAME_MIN_PX it hides). A new name starts facing uphill there (the tops of
+// its letters up the slope, so it reads looking up it: mapNameUphill), and is moved and turned on the
+// map while it's edited: drag it to move it, drag the round handle at its end to turn it (any way
+// round), or nudge it with the arrow buttons. On the turning Ski Line Map the names turn with the
+// map, staying as they were set on the ground. The
 // names are the "Area names" layer on the maps (mapNamesLayer), kept in this browser and synced with
 // the lines (syncOnce), and changed on the Ski Line Map: click one to edit or remove it.
 const MAP_NAMES_KEY = "wasatch-map-names-v1", MAP_NAME_MIN_PX = 6, MAP_NAME_MAX_PX = 36;
@@ -3338,11 +3359,12 @@ function saveMapNames(names, edited = true) {
   try { localStorage.setItem(MAP_NAMES_KEY, JSON.stringify(names)); } catch { alert("This browser wouldn't save the area name."); }
   redrawMapNames();
 }
-// An angle turned so the words read left to right: between -90 (exclusive) and 90 degrees
-const readableAngle = a => { let r = ((a % 360) + 540) % 360 - 180; if (r > 90) r -= 180; if (r <= -90) r += 180; return Math.round(r); };
-// Across the slope (along the contours) for a slope facing `aspect` (compass degrees): the words run
-// at right angles to the way it faces. Level on flat ground or with no aspect known.
-const mapNameAcross = t => (t?.aspect == null || (t.slope ?? 0) < 8 ? 0 : readableAngle(t.aspect));
+// An angle (degrees clockwise, 0 the words level and upright with north up) between -180 (exclusive) and 180
+const wrapAngle = a => { const r = ((((a + 180) % 360) + 360) % 360) - 180; return Math.round(r === -180 ? 180 : r); };
+// Facing uphill on a slope facing `aspect` (compass degrees, the way it drops): the words run across
+// the slope with their tops pointing up it (the opposite way to the aspect), so someone below looking
+// up it reads them. Level on flat ground or with no aspect known.
+const mapNameUphill = t => (t?.aspect == null || (t.slope ?? 0) < 8 ? 0 : wrapAngle(t.aspect + 180));
 const mapNamePx = (n, zoom) => Math.min(MAP_NAME_MAX_PX, n.size * 2 ** (zoom - n.zoom));
 const mapNameIcon = n => L.divIcon({ className: "map-name", iconSize: [0, 0], iconAnchor: [0, 0],
   html: `<span style="transform:translate(-50%,-50%) rotate(${Number(n.angle) || 0}deg)">${escHtml(n.text || "Name")}</span>` });
@@ -3364,7 +3386,7 @@ function mapNamesLayer(map) {
   group.draw = () => {
     group.clearLayers();
     loadMapNames().filter(n => n.id !== group.editingId).forEach(n => {
-      const m = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), keyboard: false, zIndexOffset: -1000 }); // under the lines' markers
+      const m = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), keyboard: false, zIndexOffset: -1000, rotateWithView: true }); // under the lines' markers; turning with the map, so pinned to the ground
       m.nameData = n;
       m.on("click", e => {
         if (map !== skiMap) return; // changed on the Ski Line Map only
@@ -3393,7 +3415,7 @@ function editMapName(latlng, existing = null) {
   const names = [...mapNameLayers].filter(g => g._map === map);
   names.forEach(g => { g.editingId = n.id; g.draw(); });
   // The name as it will look, dragged to move it, and the round handle at its end, dragged to turn it
-  const preview = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), draggable: true, keyboard: false, zIndexOffset: 1000 }).addTo(map);
+  const preview = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), draggable: true, keyboard: false, zIndexOffset: 1000, rotateWithView: true }).addTo(map);
   const handle = L.marker([n.lat, n.lon], { draggable: true, keyboard: false, zIndexOffset: 1100,
     icon: L.divIcon({ className: "map-name-handle", iconSize: [26, 26], iconAnchor: [13, 13], html: '<span title="Drag to turn">⟳</span>' }) }).addTo(map);
   const placeHandle = () => { // just past the name's right-hand end, along it
@@ -3414,7 +3436,7 @@ function editMapName(latlng, existing = null) {
   handle.on("drag", () => {
     const c = map.latLngToLayerPoint(preview.getLatLng()), p = map.latLngToLayerPoint(handle.getLatLng());
     turned = true;
-    setAngle(readableAngle((Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI), false);
+    setAngle(wrapAngle((Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI), false); // any way round, upside down too
   });
   handle.on("dragend", placeHandle);
   const onZoom = () => { sizeMapName(preview, n, map.getZoom()); placeHandle(); };
@@ -3427,7 +3449,7 @@ function editMapName(latlng, existing = null) {
       <b>${existing ? "Area name" : "New area name"}</b>
       <textarea class="fav-name map-name-text" rows="2" maxlength="60" placeholder="Name (Enter for a second line)" aria-label="Area name"></textarea>
       <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${existing ? '<button type="button" class="fav-btn" data-go="remove">Remove</button>' : ""}</div>
-      <span class="muted small map-name-note">${existing ? "Drag the name to move it, and its round handle to turn it." : "Turning it across the slope here…"}</span>
+      <span class="muted small map-name-note">${existing ? "Drag the name to move it, and its round handle to turn it." : "Turning it to face uphill here…"}</span>
     </section>
     <section class="ski-sheet-part">
       <span class="muted small">Move and turn <b class="map-name-angle">${n.angle}°</b></span>
@@ -3439,7 +3461,7 @@ function editMapName(latlng, existing = null) {
         <button type="button" class="fav-btn" data-move="0,1" aria-label="Move down" title="Move down">↓</button>
         <button type="button" class="fav-btn" data-move="1,0" aria-label="Move right" title="Move right">→</button>
       </div>
-      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="across">Across the slope</button><button type="button" class="fav-btn" data-go="flat">Level</button></div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="across">Face uphill</button><button type="button" class="fav-btn" data-go="flat">Level</button></div>
     </section>
     <section class="ski-sheet-part">
       <span class="muted small">Size <i>(at this zoom; it grows and shrinks with the map)</i></span>
@@ -3455,11 +3477,11 @@ function editMapName(latlng, existing = null) {
     if (redraw) show();
     else preview.getElement()?.firstElementChild?.style.setProperty("transform", `translate(-50%,-50%) rotate(${a}deg)`); // while the handle is dragged
   }
-  // Across the slope at the name's spot (its aspect and steepness looked up)
+  // Facing uphill at the name's spot (its aspect and steepness looked up)
   const across = () => terrainAt(n.lat, n.lon).catch(() => null).then(t => {
     if (t?.aspect == null) { note.textContent = "Couldn't find the slope here. Drag the round handle to turn it."; return null; }
     note.textContent = "Drag the name to move it, and its round handle to turn it.";
-    return mapNameAcross(t);
+    return mapNameUphill(t);
   });
   if (!existing) across().then(a => { if (a != null && !turned) setAngle(a); });
   box.querySelector(".ski-chips").addEventListener("click", e => {
@@ -3485,7 +3507,7 @@ function editMapName(latlng, existing = null) {
       moveTo(ll);
       placeHandle();
     }
-    if (turn) { turned = true; setAngle(readableAngle(n.angle + Number(turn) * MAP_NAME_NUDGE_DEG)); }
+    if (turn) { turned = true; setAngle(wrapAngle(n.angle + Number(turn) * MAP_NAME_NUDGE_DEG)); }
     const go = e.target.closest("[data-go]")?.dataset.go;
     if (go === "flat") { turned = true; setAngle(0); }
     if (go === "across") across().then(a => { if (a != null) setAngle(a); });
@@ -3946,6 +3968,7 @@ async function showSki3d(on, opts = {}) {
     } else {
       const c = ski3d.getCenter();
       from.setView([c.lat, c.lng], Math.round(ski3d.getZoom() + 1), { animate: false });
+      if (from._rotate) from.setBearing(-ski3d.getBearing()); // turned as 3D was (leaflet-rotate counts its turn the other way to MapLibre)
       from.apply3d?.(layers.base, layers.on);
     }
     ski3dMarkers.forEach(m => m.remove());
@@ -3981,7 +4004,7 @@ async function showSki3d(on, opts = {}) {
   const shown = yes => ({ visibility: yes ? "visible" : "none" });
   const tiled = info.overlays.filter(o => o.tiles);
   const c = from.getCenter();
-  const cam = opts.camera ?? { center: [c.lng, c.lat], zoom: from.getZoom() - 1 };
+  const cam = opts.camera ?? { center: [c.lng, c.lat], zoom: from.getZoom() - 1, bearing: from._rotate ? -from.getBearing() : 0 }; // turned as 2D is (leaflet-rotate counts the other way)
   addTopoProtocol(); // the Topo base map's squares (detailTopo)
   ski3d = new maplibregl.Map({
     container: div,
@@ -4249,9 +4272,18 @@ function skiNameAlong(latlngs, name, layer) {
   // out with the lines. The name is written once in the middle of a line just long enough for it,
   // and again every SKI_NAME_EVERY_PX or so down a longer one (the copies spread evenly); a line too
   // short on screen for the name has none.
+  // Whether the line's west end shows right of its east end (the map turned past sideways), when the
+  // words are run the other way along it so they still read left to right
+  const backwards = () => {
+    const ll = guide.getLatLngs();
+    return map.latLngToContainerPoint(ll[0]).x > map.latLngToContainerPoint(ll[ll.length - 1]).x;
+  };
+  let flipped = false;
   const fit = () => {
     if (!smooth || !guide._path) return;
-    smooth.setAttribute("d", skiSmoothD(guide._rings?.[0])); // the line as now drawn on screen, smoothed
+    flipped = backwards();
+    const ring = guide._rings?.[0];
+    smooth.setAttribute("d", skiSmoothD(ring && flipped ? [...ring].reverse() : ring)); // the line as now drawn on screen, smoothed
     texts.forEach(t => t.remove());
     const size = skiNamePx(map.getZoom()), first = copy(0, size);
     smooth.after(first);
@@ -4279,6 +4311,7 @@ function skiNameAlong(latlngs, name, layer) {
   };
   const onZoomAnim = e => live(e.zoom, true);
   const onPinch = () => { if (!map._animatingZoom) live(map.getZoom(), false); };
+  const onTurn = () => { if (backwards() !== flipped) fit(); }; // the map turned: the words turned round if they'd read upside down
   guide.on("add", () => {
     map = guide._map;
     id = `ski-name-${L.stamp(guide)}`;
@@ -4291,10 +4324,11 @@ function skiNameAlong(latlngs, name, layer) {
     map.on("moveend", fit); // after a zoom, once Leaflet has drawn the lines at the new size (zoomend is too soon)
     map.on("zoomanim", onZoomAnim);
     map.on("zoom", onPinch);
+    map.on("rotate", onTurn);
   });
   guide.on("remove", () => {
     texts.forEach(t => t.remove()); texts = []; smooth?.remove(); smooth = null;
-    map?.off("moveend", fit); map?.off("zoomanim", onZoomAnim); map?.off("zoom", onPinch);
+    map?.off("moveend", fit); map?.off("zoomanim", onZoomAnim); map?.off("zoom", onPinch); map?.off("rotate", onTurn);
   });
   return guide.addTo(layer);
 }
@@ -4445,7 +4479,7 @@ function drawWeekendDates() {
   };
   skiWeekendCtl.addTo(skiMap);
   // Right above the 3D button, under any boxes stacked over it (the slope key, Satellite's…)
-  const three = skiMap.getContainer().querySelector(".ski-name-btn, .ski-add-btn, .ski-3d-btn"); // above Aa (itself above + and 3D)
+  const three = skiMap.getContainer().querySelector(".leaflet-bottom.leaflet-left .leaflet-control-rotate, .ski-name-btn, .ski-add-btn, .ski-3d-btn"); // above the compass (itself above Aa, + and 3D)
   if (three) three.before(skiWeekendCtl.getContainer());
 }
 // Zoomed out, the line markers are laid out again after each zoom (and as their danger comes in),
