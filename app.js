@@ -1536,12 +1536,82 @@ function exportedSquareUrl(url, c, params, px = 512) {
   return `${url}?` + new URLSearchParams({ bbox: [xmin, ymax - size, xmin + size, ymax].join(","), bboxSR: 3857, imageSR: 3857, size: `${px},${px}`, f: "image", ...params });
 }
 const exportedLayer = (url, params, opts) => new (L.TileLayer.extend({ getTileUrl(c) { return exportedSquareUrl(url, c, params); } }))("", { maxZoom: 18, ...opts });
+// The USGS Topo's green boundary lines (national forest edges and the squares of private land
+// inside them) are painted into its pictures, so they're taken out pixel by pixel: their green is
+// stronger than the forest's pale green tint, and each such pixel (and the one around it, the
+// picture's blur) gets the average of the pixels near it that aren't line. "lines" keeps only those
+// pixels instead, on a clear background: the "Forest boundaries" layer, over any base map.
+function forestLinesMask(d, w, h) {
+  const line = new Uint8Array(w * h), out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const r = d[i * 4], g = d[i * 4 + 1], b = d[i * 4 + 2];
+    if (g - r >= 34 && g - b >= 40 && g >= 150) line[i] = 1;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (!line[y * w + x]) continue;
+    for (let yy = Math.max(0, y - 1); yy <= Math.min(h - 1, y + 1); yy++)
+      for (let xx = Math.max(0, x - 1); xx <= Math.min(w - 1, x + 1); xx++) out[yy * w + xx] = 1;
+  }
+  return out;
+}
+function forestLinesFilter(img, mode) { // img: ImageData, changed in place
+  const { data: d, width: w, height: h } = img, m = forestLinesMask(d, w, h);
+  if (mode === "lines") {
+    for (let i = 0; i < w * h; i++) if (!m[i]) d[i * 4 + 3] = 0;
+    return img;
+  }
+  // Sums of the non-line pixels' colours and counts over every rectangle from the corner, so each
+  // line pixel's neighbourhood average is four lookups
+  const W = w + 1, R = 4, sr = new Int32Array(W * (h + 1)), sg = new Int32Array(W * (h + 1)), sb = new Int32Array(W * (h + 1)), sn = new Int32Array(W * (h + 1));
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, k = (y + 1) * W + x + 1, v = m[i] ? 0 : 1;
+    sr[k] = d[i * 4] * v + sr[k - 1] + sr[k - W] - sr[k - W - 1];
+    sg[k] = d[i * 4 + 1] * v + sg[k - 1] + sg[k - W] - sg[k - W - 1];
+    sb[k] = d[i * 4 + 2] * v + sb[k - 1] + sb[k - W] - sb[k - W - 1];
+    sn[k] = v + sn[k - 1] + sn[k - W] - sn[k - W - 1];
+  }
+  const box = (s, x0, y0, x1, y1) => s[y1 * W + x1] - s[y0 * W + x1] - s[y1 * W + x0] + s[y0 * W + x0];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (!m[i]) continue;
+    const x0 = Math.max(0, x - R), y0 = Math.max(0, y - R), x1 = Math.min(w, x + R + 1), y1 = Math.min(h, y + R + 1), n = box(sn, x0, y0, x1, y1);
+    if (!n) continue;
+    d[i * 4] = box(sr, x0, y0, x1, y1) / n; d[i * 4 + 1] = box(sg, x0, y0, x1, y1) / n; d[i * 4 + 2] = box(sb, x0, y0, x1, y1) / n;
+  }
+  return img;
+}
+// A Topo square with the filter applied, as a canvas (null if the picture didn't load)
+async function forestLinesTile(url, mode, size = 256) {
+  const blob = await fetch(url).then(r => (r.ok ? r.blob() : null)).catch(() => null);
+  const pic = blob && await createImageBitmap(blob).catch(() => null);
+  if (!pic) return null;
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(pic, 0, 0, size, size);
+  g.putImageData(forestLinesFilter(g.getImageData(0, 0, size, size), mode), 0, 0);
+  return c;
+}
+// The Leaflet layer for it: `forest: "clean"` (no boundary lines) or "lines" (only them)
+const ForestTopo = L.TileLayer.extend({
+  createTile(coords, done) {
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = 256;
+    forestLinesTile(this.getTileUrl(coords), this.options.forest).then(c => {
+      if (c) tile.getContext("2d").drawImage(c, 0, 0);
+      done(c ? null : new Error("tile"), tile);
+    });
+    return tile;
+  },
+});
+const forestTopo = (url, forest, opts) => new ForestTopo(url, { forest, ...opts });
 // Past zoom 16: the USGS Topo's own colours (white open ground, green forest, grey towns) kept under
 // what's drawn fresh, from its zoom 16 picture enlarged and blurred so its oversized lettering melts
 // away; more blur the further in (the picture is enlarged more)
-const TopoTint = L.TileLayer.extend({
+const TopoTint = ForestTopo.extend({
+  options: { forest: "clean" },
   onAdd(map) {
-    L.TileLayer.prototype.onAdd.call(this, map);
+    ForestTopo.prototype.onAdd.call(this, map);
     this._blur = () => { const el = this.getContainer(); if (el) el.style.filter = `blur(${map.getZoom() >= 18 ? 14 : 7}px)`; };
     map.on("zoomend", this._blur);
     this._blur();
@@ -1557,10 +1627,10 @@ function detailTopo() {
   // The colours past 16 first: the map takes its deepest zoom from the first layer it meets, and this one goes to 18
   const group = L.layerGroup([
     new TopoTint(TOPO_TILE, { maxNativeZoom: 16, minZoom: 17, maxZoom: 18 }),
-    L.tileLayer(TOPO_TILE, { maxNativeZoom: 16, maxZoom: 16, attribution: usgsCredit }),
+    forestTopo(TOPO_TILE, "clean", { maxNativeZoom: 16, maxZoom: 16, attribution: usgsCredit }), // without its green boundary lines (forestLinesFilter)
     relief("topo-soft", 0.6, 1),
     relief("topo-glow", 0.28, 0),
-    L.tileLayer(TOPO_TILE, { maxNativeZoom: 16, maxZoom: 16, className: "topo-ink", opacity: 0.75 }),
+    forestTopo(TOPO_TILE, "clean", { maxNativeZoom: 16, maxZoom: 16, className: "topo-ink", opacity: 0.75 }),
     // Streams, and lakes drawn crisp in the topo's own soft blue (as zoom 16 shows them, not NHD's
     // strong blue) with a darker shoreline, over the blurred picture's soft-edged ones and their old labels
     fresh("https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/export", { dynamicLayers: JSON.stringify([
@@ -1591,6 +1661,14 @@ function addTopoProtocol() {
     if (img) g.drawImage(img, 0, 0, size, size);
     return g.getImageData(0, 0, size, size);
   };
+  // The plain Topo without its boundary lines, and the lines alone: wtforest://clean/{z}/{x}/{y}, wtforest://lines/...
+  maplibregl.addProtocol("wtforest", async params => {
+    const [mode, z, x, y] = params.url.replace("wtforest://", "").split("/");
+    const c = await forestLinesTile(TOPO_TILE.replace("{z}", z).replace("{y}", y).replace("{x}", x), mode);
+    if (!c) throw new Error("tile");
+    const blob = await new Promise(ok => c.toBlob(ok, "image/png"));
+    return { data: await blob.arrayBuffer() };
+  });
   maplibregl.addProtocol("wttopo", async params => {
     const [z, x, y] = params.url.replace("wttopo://", "").split("/").map(Number), c = { z, x, y }, size = 256;
     const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
@@ -1599,7 +1677,7 @@ function addTopoProtocol() {
       z >= 11 ? picture(exportedSquareUrl(elevation, c, { format: "png", noData: 0, renderingRule: topoReliefRule(1) }, size)) : null,
       z >= 11 ? picture(exportedSquareUrl(elevation, c, { format: "png", noData: 0, renderingRule: topoReliefRule(0) }, size)) : null,
     ]);
-    const out = pixels(topo, size), s = soft && pixels(soft, size).data, l = glow && pixels(glow, size).data, d = out.data;
+    const out = forestLinesFilter(pixels(topo, size), "clean"), s = soft && pixels(soft, size).data, l = glow && pixels(glow, size).data, d = out.data;
     const clamp = v => (v < 0 ? 0 : v > 1 ? 1 : v);
     const TINT = [0.95, 0.99, 1]; // the shading's cool grey
     for (let i = 0; i < d.length; i += 4) {
@@ -1646,7 +1724,7 @@ function topoMap(elId, viewKey, between = null) {
   // Topo opens first. Hybrid is the imagery with roads, trails, place names and contour lines drawn over it. All
   // have detail down to zoom 16; one level more just enlarges it.
   const usgs = (service, credit) => L.tileLayer(`https://basemap.nationalmap.gov/arcgis/rest/services/${service}/MapServer/tile/{z}/{y}/{x}`, {
-    maxNativeZoom: 16, maxZoom: 17,
+    maxNativeZoom: 16, maxZoom: 17, keepBuffer: 4,
     attribution: `${credit}: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>`,
   });
   // Hi-res satellite: Esri's World Imagery, much sharper than the National Map's in places (the
@@ -1655,13 +1733,16 @@ function topoMap(elId, viewKey, between = null) {
     Hybrid: usgs("USGSImageryTopo", "Imagery and topo"),
     Satellite: usgs("USGSImageryOnly", "Imagery"),
     "Hi-res satellite": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
-      maxNativeZoom: 19, maxZoom: 19, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics',
+      maxNativeZoom: 19, maxZoom: 19, keepBuffer: 4, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics',
     }),
     // Topo: the National Map's own topo as it comes; Topo high res: that topo with fine relief
     // and labels drawn fresh close in
-    Topo: usgs("USGSTopo", "Topo"),
+    // Both without the topo's green forest boundary lines; the "Forest boundaries" layer puts them back
+    Topo: forestTopo(TOPO_TILE, "clean", { maxNativeZoom: 16, maxZoom: 17, keepBuffer: 4,
+      attribution: 'Topo: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>' }),
     "Topo high res": detailTopo(),
   };
+  bases.Topo.url3d = "wtforest://clean/{z}/{x}/{y}";
   // Hi-res satellite opens first; a map left on another base before it existed moves to it once
   // (`hires` marks the views saved since), then keeps whatever is picked
   if (!view.hires) view.base = "Hi-res satellite";
@@ -1711,7 +1792,10 @@ function topoMap(elId, viewKey, between = null) {
   const snotel = snotelLayer(map);
   // Your own area names (Aa on the Ski Line Map; mapNamesLayer), on unless turned off
   const areaNames = mapNamesLayer(map);
-  const overlays = { "Recent satellite": sat, "Contour lines": contours, "Slope angle": slope, "Slope aspect": aspect,
+  // The Topo's green national forest boundaries and private land squares, taken from its pictures
+  // (forestLinesFilter), so they show over any base map; off unless turned on
+  const forest = forestTopo(TOPO_TILE, "lines", { maxNativeZoom: 16, maxZoom: 18, keepBuffer: 4 });
+  const overlays = { "Recent satellite": sat, "Forest boundaries": forest, "Contour lines": contours, "Slope angle": slope, "Slope aspect": aspect,
     "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy, SNOTEL: snotel, "Area names": areaNames };
   if (view.names !== false) areaNames.addTo(map);
   if (view.avy) avy.addTo(map);
@@ -1719,6 +1803,7 @@ function topoMap(elId, viewKey, between = null) {
   if (view.sun) sun.addTo(map);
   if (view.sunHours) sunHours.addTo(map);
   if (view.sat) sat.addTo(map);
+  if (view.forest) forest.addTo(map);
   if (view.contours !== false) contours.addTo(map);
   if (view.slope) slope.addTo(map);
   if (view.aspect) aspect.addTo(map);
@@ -1760,7 +1845,7 @@ function topoMap(elId, viewKey, between = null) {
     const c = map.getCenter();
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
-        contours: map.hasLayer(contours), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
+        contours: map.hasLayer(contours), forest: map.hasLayer(forest), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
         sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames),
         bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true }));
     } catch { /* not saved */ }
@@ -1780,13 +1865,14 @@ function topoMap(elId, viewKey, between = null) {
   const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
   // Every layer, in the 2D order (bottom to top), whether it's on, and how 3D draws it: raster tiles,
   // or "sun" / "hours" / "avy", which the 3D view draws itself. Recent satellite only once a pass is picked.
-  const byId = { sat, contours, slope, aspect, sun, hours: sunHours, avy, snotel };
+  const byId = { sat, forest, contours, slope, aspect, sun, hours: sunHours, avy, snotel, names: areaNames };
   map.layers3d = () => ({
     base,
     bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.url3d ?? l._url])), // Topo's built square by square (detailTopo)
     baseMax: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.options?.maxNativeZoom ?? 16])), // how far each has detail
     overlays: [
       { id: "sat", name: "Recent satellite", tiles: sat.template3d(), maxzoom: 12, opacity: 1 },
+      { id: "forest", name: "Forest boundaries", tiles: "wtforest://lines/{z}/{x}/{y}", maxzoom: 16, opacity: 1 },
       { id: "contours", name: "Contour lines", opacity: 0.3, minzoom: 10,
         tiles: exportTiles("https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export", { size: "256,256", format: "png32", transparent: true }) },
       ...[[SLOPE_RULE, "slope", "Slope angle"], [ASPECT_RULE, "aspect", "Slope aspect"]].map(([rule, id, name]) => ({
@@ -1795,6 +1881,7 @@ function topoMap(elId, viewKey, between = null) {
       { id: "hours", name: "Sun hours", kind: "hours", opacity: 0.62 },
       { id: "avy", name: "Avalanche danger", kind: "avy" },
       { id: "snotel", name: "SNOTEL", kind: "snotel" },
+      { id: "names", name: "Area names", kind: "names" }, // drawn by the smooth Ski Line Map only (glDrawMapNames)
     ].map(o => ({ ...o, on: map.hasLayer(byId[o.id]) })).filter(o => o.kind || o.tiles),
   });
   // Back from 3D: its base map and layers, as they were left there, and the sun layers drawn for
@@ -2314,7 +2401,7 @@ function sunLayer(map, mode) {
   // The value under the pointer, or at the middle of the map
   let pointer = null;
   function valueAt(ll) {
-    const z = map.getZoom(), p = map.project(ll, z), tx = Math.floor(p.x / 256), ty = Math.floor(p.y / 256);
+    const z = Math.round(map.getZoom()), p = map.project(ll, z), tx = Math.floor(p.x / 256), ty = Math.floor(p.y / 256);
     const vals = values.get(`${z}/${tx}/${ty}`);
     if (!vals) return null;
     const c = Math.min(N - 1, Math.floor(((p.x - tx * 256) / 256) * N)), r = Math.min(N - 1, Math.floor(((p.y - ty * 256) / 256) * N));
@@ -2363,7 +2450,8 @@ async function openSpotForecast(latlng, onMap = map, topGap = 16) {
   const map = onMap;
   const id = `mapspot-${++mapPopupSeq}`;
   const lat = Number(latlng.lat.toFixed(4)), lon = Number(latlng.lng.toFixed(4));
-  const width = Math.min(560, map.getSize().x - 70);
+  const gl = map === skiMap && skiGlMain(); // on the smooth Ski Line Map, its own window
+  const width = Math.min(560, (gl ? ski3d.getContainer().clientWidth : map.getSize().x) - 70);
   const box = document.createElement("div");
   box.className = "map-spot";
   box.style.width = `${width}px`;
@@ -2373,10 +2461,26 @@ async function openSpotForecast(latlng, onMap = map, topGap = 16) {
     </div>
     <p class="muted small map-spot-note">Loading the snow forecast for this spot…</p>
     <div class="map-spot-save"></div>`;
-  const popup = L.popup({ minWidth: width, maxWidth: width, autoPanPadding: [16, 16], autoPanPaddingTopLeft: [16, topGap], className: "map-popup" })
-    .setLatLng(latlng).setContent(box);
-  popup.chartId = id;
-  popup.openOn(map);
+  let isOpen;
+  if (gl) {
+    skiGlPopup?.remove();
+    const popup = skiGlPopup = new maplibregl.Popup({ maxWidth: `${width + 30}px`, className: "map-popup", focusAfterOpen: false })
+      .setLngLat([latlng.lng, latlng.lat]).setDOMContent(box).addTo(ski3d);
+    skiPopupOpen = true;
+    popup.on("close", () => {
+      if (skiGlPopup === popup) { skiGlPopup = null; skiPopupOpen = false; }
+      if (charts[`chart-${id}`]) { charts[`chart-${id}`].destroy(); delete charts[`chart-${id}`]; } // its chart goes with it
+    });
+    isOpen = () => popup.isOpen();
+    // The spot moved down, so the window above it has room under the page title
+    ski3d.easeTo({ center: [latlng.lng, latlng.lat], offset: [0, ski3d.getContainer().clientHeight * 0.25], duration: 400 });
+  } else {
+    const popup = L.popup({ minWidth: width, maxWidth: width, autoPanPadding: [16, 16], autoPanPaddingTopLeft: [16, topGap], className: "map-popup" })
+      .setLatLng(latlng).setContent(box);
+    popup.chartId = id;
+    popup.openOn(map);
+    isOpen = () => map.hasLayer(popup);
+  }
   const note = box.querySelector(".map-spot-note");
   try {
     const ft = await pointElevationFt(lat, lon);
@@ -2388,7 +2492,7 @@ async function openSpotForecast(latlng, onMap = map, topGap = 16) {
       apiJson(modelsUrl([loc]), { cache: "no-store" }).then(d => modelsWithRuns(loc, d)).catch(() => null), // GFS alone if it fails
       apiJson(historyUrl(loc), { cache: "no-store" }).then(rowsOf).catch(() => []),
     ]);
-    if (!map.hasLayer(popup)) return; // closed while it loaded
+    if (!isOpen()) return; // closed while it loaded
     const rows = processForecast(fc);
     const series = modelSeries(rows, 0, md);
     summaryChart({ id, rows, history: hist, series });
@@ -2827,8 +2931,12 @@ function showSkiMap(on) {
   skiMapFull(on);
   if (!on) { setSkiAdding(false); showSki3d(false); skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel(); skiStopLocating?.(); return; }
   window.scrollTo(0, 0);
-  if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); return; }
+  if (skiMap) { skiMap.invalidateSize(); drawSkiMarkers(); openSkiGl(); return; }
   skiMap = topoMap("ski-map", SKI_MAP_VIEW_KEY, map => skiDotsControl().addTo(map));
+  // A "Just forecast point" window on the smooth map closes with the 2D map's windows
+  const closeLeafletPopup = skiMap.closePopup.bind(skiMap);
+  skiMap.closePopup = (...args) => { skiGlPopup?.remove(); return closeLeafletPopup(...args); };
+  skiClassicControl().addTo(skiMap);
   skiLocateControl().addTo(skiMap); // added last, so it sits above + and −
   skiImportControl().addTo(skiMap); // Import GPX files above that
   ski3dButton().addTo(skiMap); // and 3D above that
@@ -2841,7 +2949,7 @@ function showSkiMap(on) {
   skiMap.on("zoomend", fitSkiLabels);
   // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
   skiMap.on("moveend", drawZoneMarkers);
-  skiMap.on("zoomend", () => skiZoneMarks.forEach(z => z.marker.setIcon(skiZoneIcon(z))));
+  skiMap.on("zoomend", () => skiZoneMarks.forEach(redrawZoneMark));
   skiMarkers = L.layerGroup().addTo(skiMap);
   skiMap.on("popupopen", () => { skiPopupOpen = true; });
   skiMap.on("popupclose", e => {
@@ -2862,12 +2970,13 @@ function showSkiMap(on) {
     }
   });
   drawSkiMarkers();
+  openSkiGl();
 }
 
 // A saved line's details, in a panel down the right side of the map instead of a window over it.
 // Opening it moves the map so the line and its avalanche spots sit in the part left uncovered.
 const SKI_PANEL_W = 340;
-let skiPanel = null, skiPanelLine = null, skiPanelExtras = null;
+let skiPanel = null, skiPanelLine = null, skiPanelExtras = null, skiPanelGl = [];
 function openSkiPanel(l, box, extras) {
   if (!skiPanel) {
     skiPanel = document.createElement("div");
@@ -2879,6 +2988,7 @@ function openSkiPanel(l, box, extras) {
   closeSkiPanel();
   skiPanelLine = l.id;
   skiPanelExtras = extras.addTo(skiMap);
+  if (skiGlMain()) extras.eachLayer(m => skiPanelGl.push(glMarkerFromIcon(m.options.icon, m.getLatLng()))); // on the smooth map too
   skiPanel.replaceChildren(box);
   if (!box.querySelector(".ski-panel-close")) {
     box.insertAdjacentHTML("afterbegin", '<button type="button" class="ski-panel-close" aria-label="Close" title="Close">×</button>');
@@ -2904,6 +3014,8 @@ function openSkiPanel(l, box, extras) {
 function closeSkiPanel() {
   if (skiPanel) { skiPanel.hidden = true; skiPanel.replaceChildren(); }
   skiPanelExtras?.remove();
+  skiPanelGl.forEach(m => m.remove());
+  skiPanelGl = [];
   skiPanelLine = skiPanelExtras = null;
 }
 
@@ -2913,7 +3025,7 @@ function closeSkiPanel() {
 // weather over the dot (`weather`: the line weather modes' lines, and the zone modes' zones) keep
 // the smaller sizes; plain dots stay a bit bigger zoomed out.
 const skiPinSize = (weather = LINE_STRIP_MODES.includes(skiDotMode)) => {
-  const z = skiMap?.getZoom() ?? 14;
+  const z = skiGlMain() ? ski3d.getZoom() + 1 : skiMap?.getZoom() ?? 14; // the smooth map's zoom is one less for the same view
   return weather ? (z >= 13 ? 16 : z >= 11 ? 15 : z >= 8 ? 13 : 11) : (z >= 13 ? 16 : z >= 11 ? 16 : z >= 8 ? 15 : 13);
 };
 const skiPinIcon = (size, level = null, pwl = false, color = null) => L.divIcon({
@@ -3064,25 +3176,35 @@ function skiZoneIcon(z) {
   return L.divIcon({ className: "", iconSize: [w, h], iconAnchor: [w / 2, h - size / 2],
     html: `<div class="ski-wx ski-zone-mark" style="width:${w}px"><span class="ski-wx-days">${strip}</span>${dot}</div>` });
 }
+// A zone's marker drawn again (its days or slash came in, or the zoom changed its size), on both maps
+function redrawZoneMark(z) {
+  const icon = skiZoneIcon(z);
+  z.marker.setIcon(icon);
+  if (z.gl) glSetIcon(z.gl, icon);
+}
 async function drawZoneMarkers() {
   if (!skiMap) return;
   skiZoneLayer ??= L.layerGroup().addTo(skiMap);
-  if (!ZONE_MODES.includes(skiDotMode)) { skiZoneLayer.clearLayers(); skiZoneMarks.clear(); return; }
-  skiZoneMarks.forEach(z => z.marker.setIcon(skiZoneIcon(z))); // from one zone mode to the other
+  if (!ZONE_MODES.includes(skiDotMode)) { skiZoneLayer.clearLayers(); skiZoneMarks.forEach(z => z.gl?.remove()); skiZoneMarks.clear(); return; }
+  skiZoneMarks.forEach(redrawZoneMark); // from one zone mode to the other
   let zones;
   try { zones = (await avyAllZones()).features.filter(z => z.geometry); } catch { return; }
   if (!ZONE_MODES.includes(skiDotMode)) return;
-  const view = skiMap.getBounds().pad(0.3), mid = skiMap.getCenter();
+  // The part of the map in view: the smooth map's while it shows
+  const gl = skiGlMain();
+  const view = (gl ? skiGlBounds() : skiMap.getBounds()).pad(0.3), mid = gl ? L.latLng(ski3d.getCenter().lat, ski3d.getCenter().lng) : skiMap.getCenter();
   zones.map(zone => ({ zone, at: L.latLng(...zoneInside(zone)) })).filter(({ zone, at }) => view.contains(at) && !skiZoneMarks.has(zone.id))
     .sort((a, b) => mid.distanceTo(a.at) - mid.distanceTo(b.at))
     .forEach(({ zone, at }) => {
       const z = { zone, days: null, pwl: false };
+      const title = `${zone.properties.name} · ${zone.properties.center}`;
       z.marker = L.marker(at, { icon: skiZoneIcon(z), keyboard: false, bubblingMouseEvents: false, zIndexOffset: 500 })
-        .bindTooltip(`${escHtml(zone.properties.name)} · ${escHtml(zone.properties.center)}`, { direction: "top", offset: [0, -24] })
+        .bindTooltip(escHtml(title), { direction: "top", offset: [0, -24] })
         .on("click", () => openZonePage(zone)) // the zone's own page
         .addTo(skiZoneLayer);
+      if (gl) z.gl = glMarkerFromIcon(skiZoneIcon(z), at, () => openZonePage(zone), title);
       skiZoneMarks.set(zone.id, z);
-      const redraw = () => { if (skiZoneMarks.get(zone.id) === z) z.marker.setIcon(skiZoneIcon(z)); };
+      const redraw = () => { if (skiZoneMarks.get(zone.id) === z) redrawZoneMark(z); };
       zoneSpotDays(zone).then(days => { z.days = days; redraw(); });
       if (zone.properties.danger_level >= 1) zonePwl(zone).then(pwl => { z.pwl = !!pwl; redraw(); });
     });
@@ -3378,7 +3500,7 @@ const sizeMapName = (marker, n, zoom, animate = false) => {
   span.style.fontSize = `${px.toFixed(1)}px`;
 };
 const mapNameLayers = new Set();
-const redrawMapNames = () => mapNameLayers.forEach(g => g.draw());
+const redrawMapNames = () => { mapNameLayers.forEach(g => g.draw()); glDrawMapNames(); };
 function mapNamesLayer(map) {
   const group = L.layerGroup();
   group.editingId = null; // the name being edited, drawn by its editor instead
@@ -3406,15 +3528,13 @@ function mapNamesLayer(map) {
   group.on("remove", () => { mapNameLayers.delete(group); map.off("zoomend", fit); map.off("zoomanim", ease); map.off("zoom", pinch); });
   return group;
 }
-// The window for a new area name (at `latlng`) or a saved one: its words (two lines with Enter),
-// moving and turning, and size, shown on the map as they're changed
-function editMapName(latlng, existing = null) {
+// The name being edited, on the 2D (Leaflet) map: the name as it will look, dragged to move it, and
+// the round handle at its end, dragged to turn it. `moved(latlng)` and `turned(angle)` report them.
+// Returns { zoom(), show(), turn(angle) while the handle is dragged, nudge(dx, dy) in px, close() }.
+function leafletNameEditor(n, moved, turned) {
   const map = skiMap;
-  const n = existing ? { ...existing }
-    : { id: newId(), text: "", lat: Number(latlng.lat.toFixed(6)), lon: Number(latlng.lng.toFixed(6)), zoom: map.getZoom(), size: 13, angle: 0 };
   const names = [...mapNameLayers].filter(g => g._map === map);
   names.forEach(g => { g.editingId = n.id; g.draw(); });
-  // The name as it will look, dragged to move it, and the round handle at its end, dragged to turn it
   const preview = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), draggable: true, keyboard: false, zIndexOffset: 1000, rotateWithView: true }).addTo(map);
   const handle = L.marker([n.lat, n.lon], { draggable: true, keyboard: false, zIndexOffset: 1100,
     icon: L.divIcon({ className: "map-name-handle", iconSize: [26, 26], iconAnchor: [13, 13], html: '<span title="Drag to turn">⟳</span>' }) }).addTo(map);
@@ -3423,28 +3543,52 @@ function editMapName(latlng, existing = null) {
     const c = map.latLngToLayerPoint(preview.getLatLng()), r = (n.angle * Math.PI) / 180, d = half + 18;
     handle.setLatLng(map.layerPointToLatLng(c.add(L.point(Math.cos(r) * d, Math.sin(r) * d))));
   };
-  const show = () => {
-    preview.setIcon(mapNameIcon(n));
-    preview.getElement()?.classList.add("map-name-editing");
-    sizeMapName(preview, n, map.getZoom());
-    placeHandle();
-  };
-  const moveTo = ll => { ll = ll.wrap(); n.lat = Number(ll.lat.toFixed(6)); n.lon = Number(ll.lng.toFixed(6)); };
   preview.on("drag", placeHandle);
-  preview.on("dragend", () => { moveTo(preview.getLatLng()); placeHandle(); });
-  let turned = !!existing; // a new name's angle is set from the slope until it's turned by hand
+  preview.on("dragend", () => { moved(preview.getLatLng()); placeHandle(); });
   handle.on("drag", () => {
     const c = map.latLngToLayerPoint(preview.getLatLng()), p = map.latLngToLayerPoint(handle.getLatLng());
-    turned = true;
-    setAngle(wrapAngle((Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI), false); // any way round, upside down too
+    turned(wrapAngle((Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI)); // any way round, upside down too
   });
   handle.on("dragend", placeHandle);
   const onZoom = () => { sizeMapName(preview, n, map.getZoom()); placeHandle(); };
   map.on("zoomend", onZoom);
+  return {
+    zoom: () => map.getZoom(),
+    show() {
+      preview.setIcon(mapNameIcon(n));
+      preview.getElement()?.classList.add("map-name-editing");
+      sizeMapName(preview, n, map.getZoom());
+      placeHandle();
+    },
+    turn: a => preview.getElement()?.firstElementChild?.style.setProperty("transform", `translate(-50%,-50%) rotate(${a}deg)`),
+    nudge(dx, dy) {
+      const ll = map.containerPointToLatLng(map.latLngToContainerPoint(preview.getLatLng()).add(L.point(dx, dy)));
+      preview.setLatLng(ll);
+      moved(ll);
+      placeHandle();
+    },
+    close() {
+      preview.remove();
+      handle.remove();
+      map.off("zoomend", onZoom);
+      names.forEach(g => { g.editingId = null; g.draw(); });
+    },
+  };
+}
+// The window for a new area name (at `latlng`) or a saved one: its words (two lines with Enter),
+// moving and turning, and size, shown on the map as they're changed: the smooth map's (glNameEditor)
+// while it shows, else the 2D map's (leafletNameEditor)
+function editMapName(latlng, existing = null) {
+  const n = existing ? { ...existing }
+    : { id: newId(), text: "", lat: Number(latlng.lat.toFixed(6)), lon: Number(latlng.lng.toFixed(6)), zoom: skiZoomNow(), size: 13, angle: 0 };
+  const moveTo = ll => { ll = L.latLng(ll.lat, ll.lng).wrap(); n.lat = Number(ll.lat.toFixed(6)); n.lon = Number(ll.lng.toFixed(6)); };
+  let turned = !!existing; // a new name's angle is set from the slope until it's turned by hand
+  const ed = (skiGlMain() ? glNameEditor : leafletNameEditor)(n, moveTo, a => { turned = true; setAngle(a, false); });
+  const show = () => ed.show();
 
   const box = document.createElement("div");
   box.className = "ski-pop ski-sheet-body";
-  const shownSize = () => Math.round(mapNamePx(n, map.getZoom()));
+  const shownSize = () => Math.round(mapNamePx(n, ed.zoom()));
   box.innerHTML = `<section class="ski-sheet-part">
       <b>${existing ? "Area name" : "New area name"}</b>
       <textarea class="fav-name map-name-text" rows="2" placeholder="Name (Enter for a new line)" aria-label="Area name"></textarea>
@@ -3475,7 +3619,7 @@ function editMapName(latlng, existing = null) {
     n.angle = a;
     angleLabel.textContent = `${a}°`;
     if (redraw) show();
-    else preview.getElement()?.firstElementChild?.style.setProperty("transform", `translate(-50%,-50%) rotate(${a}deg)`); // while the handle is dragged
+    else ed.turn(a); // while the handle is dragged
   }
   // Facing uphill at the name's spot (its aspect and steepness looked up)
   const across = () => terrainAt(n.lat, n.lon).catch(() => null).then(t => {
@@ -3489,7 +3633,7 @@ function editMapName(latlng, existing = null) {
   const setSize = v => {
     if (!Number.isFinite(v) || v < MAP_NAME_MIN_PX) return;
     n.size = v;
-    n.zoom = map.getZoom(); // that size as the map is now
+    n.zoom = ed.zoom(); // that size as the map is now
     grow.max = Math.max(MAP_NAME_SLIDER[1], Math.ceil(v));
     if (document.activeElement !== grow) grow.value = v;
     if (document.activeElement !== px) px.value = Math.round(v);
@@ -3497,20 +3641,12 @@ function editMapName(latlng, existing = null) {
   };
   grow.addEventListener("input", () => setSize(Number(grow.value)));
   px.addEventListener("input", () => setSize(Number(px.value)));
-  const sheet = skiSheet(box, () => {
-    preview.remove();
-    handle.remove();
-    map.off("zoomend", onZoom);
-    names.forEach(g => { g.editingId = null; g.draw(); });
-  });
+  const sheet = skiSheet(box, () => ed.close());
   box.addEventListener("click", e => {
     const move = e.target.closest("[data-move]")?.dataset.move, turn = e.target.closest("[data-turn]")?.dataset.turn;
     if (move) {
       const [dx, dy] = move.split(",").map(Number);
-      const ll = map.containerPointToLatLng(map.latLngToContainerPoint(preview.getLatLng()).add(L.point(dx * MAP_NAME_NUDGE_PX, dy * MAP_NAME_NUDGE_PX)));
-      preview.setLatLng(ll);
-      moveTo(ll);
-      placeHandle();
+      ed.nudge(dx * MAP_NAME_NUDGE_PX, dy * MAP_NAME_NUDGE_PX);
     }
     if (turn) { turned = true; setAngle(wrapAngle(n.angle + Number(turn) * MAP_NAME_NUDGE_DEG)); }
     const go = e.target.closest("[data-go]")?.dataset.go;
@@ -3566,23 +3702,26 @@ function skiImportControl() {
       if (files.length) skiMapImport(map, files, false);
     });
     L.DomEvent.disableClickPropagation(div);
-    // Dropped on the map: an outline while files are dragged over it
-    const box = map.getContainer();
-    box.addEventListener("dragover", e => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); box.classList.add("ski-import-over"); } });
-    box.addEventListener("dragleave", e => { if (!box.contains(e.relatedTarget)) box.classList.remove("ski-import-over"); });
-    box.addEventListener("drop", async e => {
-      if (![...e.dataTransfer.types].includes("Files")) return;
-      e.preventDefault();
-      box.classList.remove("ski-import-over");
-      const items = e.dataTransfer.items;
-      skiMapImport(map, items?.length && items[0].webkitGetAsEntry ? await droppedFiles(items) : [...e.dataTransfer.files]);
-    });
+    skiDropTarget(map.getContainer(), map);
     return div;
   };
   return ctl;
 }
+// Files dropped on a map (`box`, the 2D map's or the smooth map's): an outline while they're dragged over it
+function skiDropTarget(box, map) {
+  box.addEventListener("dragover", e => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); box.classList.add("ski-import-over"); } });
+  box.addEventListener("dragleave", e => { if (!box.contains(e.relatedTarget)) box.classList.remove("ski-import-over"); });
+  box.addEventListener("drop", async e => {
+    if (![...e.dataTransfer.types].includes("Files")) return;
+    e.preventDefault();
+    box.classList.remove("ski-import-over");
+    const items = e.dataTransfer.items;
+    skiMapImport(map, items?.length && items[0].webkitGetAsEntry ? await droppedFiles(items) : [...e.dataTransfer.files]);
+  });
+}
 async function skiMapImport(map, files, onlyGps = true) {
-  const holder = map.getContainer();
+  const gl = map === skiMap && skiGlMain(); // the progress box, and the lines shown afterwards, on the smooth map while it shows
+  const holder = gl ? ski3d.getContainer() : map.getContainer();
   let box = holder.querySelector(".ski-import-float");
   if (!box) {
     box = document.createElement("div");
@@ -3600,20 +3739,72 @@ async function skiMapImport(map, files, onlyGps = true) {
   const tried = onlyGps ? files.filter(isGpsFile).length : files.length;
   head.textContent = lines.length ? `Imported ${tried} file${tried === 1 ? "" : "s"}` : "GPX import";
   const corners = lines.flatMap(l => skiPath(loadSkiLines().find(x => x.id === l.id) ?? l));
-  if (corners.length) map.fitBounds(L.latLngBounds(corners).pad(0.3), { maxZoom: 15 });
+  if (!corners.length) return;
+  const b = L.latLngBounds(corners).pad(0.3);
+  if (gl && ski3d) ski3d.fitBounds([[b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()]], { maxZoom: 14, duration: 800 });
+  else map.fitBounds(b, { maxZoom: 15 });
 }
-// The lines as GeoJSON, coloured as on the 2D map
+// The lines as GeoJSON, coloured as on the 2D map, bold in Ski lines mode
+const skiDrawnLines = () => [...skiMains.values()].filter(({ line }) => line.route?.length);
 function ski3dLines() {
-  return { type: "FeatureCollection", features: [...skiMains.values()].filter(({ line }) => line.route?.length).map(({ line, main }) => ({
-    type: "Feature", properties: { id: line.id, color: skiMarkHex(main) },
+  const linesMode = skiDotMode === "lines";
+  return { type: "FeatureCollection", features: skiDrawnLines().map(({ line, main }) => ({
+    type: "Feature", properties: { id: line.id, color: skiMarkHex(main), bold: linesMode },
     geometry: { type: "LineString", coordinates: skiPath(line).map(([lat, lon]) => [lon, lat]) },
   })) };
+}
+// Their names, in Ski lines mode (as on the 2D map): for each line a smoothed copy for its name to
+// follow (kind "label", skiLabelPath) and a point at its middle (kind "mid"), for a name that
+// doesn't fit along a short line. Kept apart from the lines, so a slow font download never holds
+// the lines back.
+function skiGlLabels() {
+  const features = [];
+  if (skiDotMode === "lines") skiDrawnLines().filter(({ line }) => line.name).forEach(({ line }) => {
+    const smooth = skiLabelPath(skiPath(line).map(([lat, lon]) => [lon, lat]));
+    features.push({ type: "Feature", properties: { kind: "label", name: line.name }, geometry: { type: "LineString", coordinates: smooth } });
+    features.push({ type: "Feature", properties: { kind: "mid", name: line.name }, geometry: { type: "Point", coordinates: skiPathMiddle(smooth) } });
+  });
+  return { type: "FeatureCollection", features };
+}
+// A line's [lon, lat] corners every ~8 m, each averaged with its neighbours within ~40 m, twice (the
+// ends stay put): a zig-zag line's name then keeps in a steady row along it, as on the 2D map
+function skiLabelPath(coords) {
+  if (coords.length < 2) return coords;
+  const kx = 111320 * Math.cos((coords[0][1] * Math.PI) / 180), ky = 110540;
+  const even = [coords[0]];
+  for (let i = 1; i < coords.length; i++) {
+    const [ax, ay] = coords[i - 1], [bx, by] = coords[i];
+    const n = Math.max(1, Math.min(200, Math.ceil(Math.hypot((bx - ax) * kx, (by - ay) * ky) / 8)));
+    for (let k = 1; k <= n; k++) even.push([ax + ((bx - ax) * k) / n, ay + ((by - ay) * k) / n]);
+  }
+  let pts = even;
+  for (let pass = 0; pass < 2; pass++) {
+    pts = pts.map((p, i) => {
+      const w = Math.min(5, i, pts.length - 1 - i);
+      let x = 0, y = 0;
+      for (let k = -w; k <= w; k++) { x += pts[i + k][0]; y += pts[i + k][1]; }
+      return [x / (2 * w + 1), y / (2 * w + 1)];
+    });
+  }
+  return pts;
+}
+// The point halfway along a [lon, lat] path
+function skiPathMiddle(coords) {
+  if (coords.length < 2) return coords[0];
+  const seg = coords.slice(1).map((p, i) => Math.hypot(p[0] - coords[i][0], (p[1] - coords[i][1]) * 1.3));
+  let left = seg.reduce((a, d) => a + d, 0) / 2;
+  for (let i = 0; i < seg.length; i++) {
+    if (left <= seg[i]) { const t = seg[i] ? left / seg[i] : 0; return [coords[i][0] + (coords[i + 1][0] - coords[i][0]) * t, coords[i][1] + (coords[i + 1][1] - coords[i][1]) * t]; }
+    left -= seg[i];
+  }
+  return coords[coords.length - 1];
 }
 // A line clicked in 3D: its panel, as in 2D (openSkiPanel puts it over the 3D view)
 const ski3dOpenLine = id => skiOpeners.get(id)?.();
 function ski3dDraw() {
   if (!ski3d) return;
   ski3d.getSource("ski-lines")?.setData((ski3dCtx?.lines ?? ski3dLines)()); // made with the lines, so only changes need this
+  if (ski3dCtx?.from === skiMap) ski3d.getSource("ski-labels")?.setData(skiGlLabels());
   ski3dMarkers.forEach(m => m.remove());
   ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line) && !skiDotHidden(line)).map(({ line, main }) => {
     const el = document.createElement("div");
@@ -3733,6 +3924,248 @@ function ski3dSoon() {
   clearTimeout(ski3dTimer);
   ski3dTimer = setTimeout(ski3dDraw, 300);
 }
+
+// ---------- The smooth Ski Line Map ----------
+// The Ski Line Map is drawn by MapLibre, the same map as 3D, so it zooms, pans and turns smoothly
+// like a phone's map app: the lines, their names and the map are drawn together every frame. It
+// opens flat (no tilting, no raised ground); its 3D button tilts it and raises the ground, and 2D
+// lays it flat again (glSetTilted). The Leaflet map stays underneath, out of sight: it still holds
+// the lines' markers, opens their panels and keeps the layers, and its buttons and boxes (the dots
+// box, the legend, the weekend's dates, import, Aa and +) are moved over onto this map while it
+// shows (glAdoptControls). "Use the classic map" at the bottom of the Layers list goes back to the
+// Leaflet map for good (kept in this browser), and its "Smooth map" button comes back here.
+const SKI_GL_KEY = "wasatch-ski-smooth-v1"; // "classic" once the classic map is picked
+const skiGlWanted = () => { try { return localStorage.getItem(SKI_GL_KEY) !== "classic"; } catch { return true; } };
+const skiGlMain = () => !!(ski3d && ski3dCtx?.main);
+const skiZoomNow = () => (skiGlMain() ? ski3d.getZoom() + 1 : skiMap.getZoom()); // in Leaflet's zoom levels
+const skiGlBounds = () => { const b = ski3d.getBounds(); return L.latLngBounds([b.getSouth(), b.getWest()], [b.getNorth(), b.getEast()]); };
+let skiGlPopup = null; // a "Just forecast point" window on it
+async function openSkiGl() {
+  if (!skiMap || !skiGlWanted() || ski3d) return;
+  const box = skiMap.getContainer();
+  box.classList.add("ski-gl-under"); // the Leaflet map out of sight meanwhile, so it doesn't flash up first
+  await showSki3d(true, { main: true, keepPanel: true });
+  if (!skiGlMain()) box.classList.remove("ski-gl-under"); // MapLibre didn't load: the classic map it is, for now
+}
+function setSkiClassic(classic) {
+  try { localStorage.setItem(SKI_GL_KEY, classic ? "classic" : "smooth"); } catch { /* this visit only */ }
+  document.querySelectorAll(".ski-classic-btn").forEach(b => { b.hidden = !classic; });
+  if (classic) { showSki3d(false); drawSkiMarkers(); } else openSkiGl();
+}
+// On the classic map, a button in the bottom right corner back to the smooth one
+function skiClassicControl() {
+  const ctl = L.control({ position: "bottomright" });
+  ctl.onAdd = () => {
+    const div = L.DomUtil.create("div", "ski-classic-btn");
+    div.hidden = skiGlWanted();
+    div.innerHTML = '<button type="button" title="Back to the smooth map">Smooth map</button>';
+    div.firstChild.onclick = e => { e.stopPropagation(); setSkiClassic(false); };
+    L.DomEvent.disableClickPropagation(div);
+    return div;
+  };
+  return ctl;
+}
+// Its place, zoom, turn, base map and layers kept for next time, where the Leaflet map keeps them
+function glSaveView() {
+  if (!skiGlMain()) return;
+  let v = {};
+  try { v = JSON.parse(localStorage.getItem(SKI_MAP_VIEW_KEY)) || {}; } catch { /* a fresh one */ }
+  const c = ski3d.getCenter(), { base, on } = ski3dCtx.layers;
+  Object.assign(v, { lat: c.lat, lon: c.lng, zoom: ski3d.getZoom() + 1, bearing: Math.round(-ski3d.getBearing() * 10) / 10, base, hires: true, topoHr: true });
+  const keys = { contours: "contours", forest: "forest", slope: "slope", aspect: "aspect", sat: "sat", avy: "avy", sun: "sun", hours: "sunHours", snotel: "snotel", names: "names" };
+  Object.entries(keys).forEach(([id, key]) => { if (id in on) v[key] = !!on[id]; });
+  try { localStorage.setItem(SKI_MAP_VIEW_KEY, JSON.stringify(v)); } catch { /* not saved */ }
+}
+// A Leaflet marker's picture (a divIcon) as a marker on the smooth map, at the same anchor; `onClick`
+// makes it clickable (else clicks go through to the map), `title` its hover text
+function glMarkerFromIcon(icon, ll, onClick = null, title = "") {
+  const el = document.createElement("div");
+  if (title) el.title = title;
+  if (onClick) el.addEventListener("click", e => { e.stopPropagation(); onClick(); });
+  else el.style.pointerEvents = "none";
+  const m = new maplibregl.Marker({ element: el, anchor: "top-left" }).setLngLat([ll.lng, ll.lat]);
+  glSetIcon(m, icon);
+  return m.addTo(ski3d);
+}
+function glSetIcon(m, icon) {
+  const o = icon.options, size = L.point(o.iconSize ?? [12, 12]), at = L.point(o.iconAnchor ?? [size.x / 2, size.y / 2]);
+  m.getElement().innerHTML = `<div class="${o.className ?? ""}" style="position:relative;width:${size.x}px;height:${size.y}px">${o.html ?? ""}</div>`;
+  m.setOffset([-at.x, -at.y]);
+}
+// The Leaflet map's buttons and boxes moved onto the smooth map, each into the same corner, a place
+// left where it was so it goes back there when the smooth map closes (glRestoreControls). Ones the
+// Leaflet map draws again meanwhile (the legend, the weekend's dates) are moved over as they come.
+const SKI_GL_ADOPT = ".ski-dots-box, .ski-legend, .ski-weekend-dates, .ski-import-btn, .ski-name-btn, .ski-add-btn";
+let skiGlAdopted = [], skiGlWatch = null;
+function glAdopt(el) {
+  if (!skiGlMain() || !(el instanceof Element) || !el.matches(SKI_GL_ADOPT)) return;
+  const corner = ski3d.getContainer().querySelector(`.maplibregl-ctrl-bottom-${el.closest(".leaflet-right") ? "right" : "left"}`);
+  if (!corner) return;
+  const spot = document.createComment("on the smooth map");
+  el.before(spot);
+  const wrap = document.createElement("div");
+  wrap.className = "maplibregl-ctrl ski-gl-adopted";
+  wrap.append(el);
+  corner.append(wrap);
+  skiGlAdopted.push({ el, spot, wrap });
+  glArrange();
+}
+function glAdoptControls() {
+  const box = skiMap.getContainer().querySelector(".leaflet-control-container");
+  if (!box) return;
+  box.querySelectorAll(SKI_GL_ADOPT).forEach(glAdopt);
+  skiGlWatch = new MutationObserver(list => list.forEach(r => r.addedNodes.forEach(glAdopt)));
+  skiGlWatch.observe(box, { childList: true, subtree: true });
+}
+function glRestoreControls() {
+  skiGlWatch?.disconnect();
+  skiGlWatch = null;
+  skiGlAdopted.forEach(({ el, spot, wrap }) => { if (el.parentElement === wrap) spot.replaceWith(el); else spot.remove(); wrap.remove(); });
+  skiGlAdopted = [];
+}
+// The corners in the 2D map's order, top to bottom: the weekend's dates, the compass and zoom, Aa, +,
+// 3D, import, "where am I", the dots box and Layers; on the right, the layers' boxes over the legend
+const SKI_GL_ORDER = {
+  "bottom-left": [".ski-weekend-dates", ".ski-3d-move", ".ski-name-btn", ".ski-add-btn", ".ski-3d-back", ".ski-import-btn", ".maplibregl-ctrl-geolocate", ".ski-dots-box", ".ski-3d-layers"],
+  "bottom-right": [".ski-3d-boxes", ".ski-legend", ".maplibregl-ctrl-attrib"],
+};
+function glArrange() {
+  Object.entries(SKI_GL_ORDER).forEach(([where, order]) => {
+    const corner = ski3d?.getContainer().querySelector(`.maplibregl-ctrl-${where}`);
+    if (!corner) return;
+    [...corner.children].filter(c => c.classList.contains("ski-gl-adopted") && !c.firstElementChild).forEach(c => c.remove()); // a box drawn again elsewhere
+    const rank = c => { const i = order.findIndex(s => c.matches(s) || c.querySelector(s)); return i < 0 ? order.length : i; };
+    [...corner.children].sort((a, b) => rank(a) - rank(b)).forEach(c => corner.append(c));
+  });
+}
+// 3D on (tilted, the ground raised) or off (flat, no tilting: two fingers or the right mouse button
+// only turn it)
+function glSetTilted(on, animate = true) {
+  if (!skiGlMain()) return;
+  ski3dCtx.tilted = on;
+  const div = ski3d.getContainer();
+  div.classList.toggle("ski-gl-flat", !on);
+  div.querySelectorAll(".ski-3d-back button").forEach(b => {
+    b.innerHTML = `<b>${on ? "2D" : "3D"}</b>`;
+    b.title = on ? "Lay the map flat" : "See the map in 3D";
+    b.setAttribute("aria-label", b.title);
+  });
+  if (on) {
+    ski3d.setMaxPitch(80);
+    ski3d.setTerrain({ source: "dem", exaggeration: 1.2 });
+    if (animate) ski3d.easeTo({ pitch: 60, duration: 1000 });
+    return;
+  }
+  ski3dCtx.lines = ski3dLines; // a previewed line's GPS tracks go
+  ski3d.getSource("ski-lines")?.setData(ski3dLines());
+  const flat = () => { if (skiGlMain() && !ski3dCtx.tilted) { ski3d.setTerrain(null); ski3d.setMaxPitch(0); } };
+  if (animate && ski3d.getPitch() > 0) { ski3d.easeTo({ pitch: 0, duration: 600 }); ski3d.once("moveend", flat); } else flat();
+}
+// Area names on the smooth map: each a marker lying on the ground (turning and tilting with it),
+// sized for the zoom as it changes (mapNamePx), under the lines' markers; clicked, edited (editMapName)
+let skiGlNames = [], skiGlNamesEditing = null;
+function glNameMarker(n, draggable = false) {
+  const el = document.createElement("div");
+  el.className = "map-name";
+  el.innerHTML = mapNameIcon(n).options.html;
+  return new maplibregl.Marker({ element: el, draggable, rotationAlignment: "map", pitchAlignment: "map" }).setLngLat([n.lon, n.lat]).addTo(ski3d);
+}
+const glSizeName = (m, n) => { const span = m.getElement().firstElementChild; if (span) span.style.fontSize = `${mapNamePx(n, ski3d.getZoom() + 1).toFixed(1)}px`; };
+const glSizeMapNames = () => skiGlNames.forEach(({ m, n }) => glSizeName(m, n));
+function glDrawMapNames() {
+  skiGlNames.forEach(({ m }) => m.remove());
+  skiGlNames = [];
+  if (!skiGlMain() || ski3dCtx.layers.on.names === false) return;
+  loadMapNames().filter(n => n.id !== skiGlNamesEditing).forEach(n => {
+    const m = glNameMarker(n);
+    m.getElement().addEventListener("click", e => {
+      e.stopPropagation();
+      if (skiPointPicker) { skiPointPicker(L.latLng(n.lat, n.lon)); return; } // drawing a line: the tap is its point
+      if (skiAdding || skiPopupOpen || skiPanelLine) return;
+      editMapName(L.latLng(n.lat, n.lon), n);
+    });
+    glSizeName(m, n);
+    skiGlNames.push({ m, n });
+  });
+}
+// The name being edited, on the smooth map (as leafletNameEditor does on the 2D map). Angles are as
+// on a north-up map, so the map's turn is taken off on screen and added back from the handle.
+function glNameEditor(n, moved, turned) {
+  const map = ski3d;
+  skiGlNamesEditing = n.id;
+  glDrawMapNames();
+  const preview = glNameMarker(n, true);
+  const el = document.createElement("div");
+  el.className = "map-name-handle";
+  el.innerHTML = '<span title="Drag to turn">⟳</span>';
+  const handle = new maplibregl.Marker({ element: el, draggable: true }).setLngLat([n.lon, n.lat]).addTo(map);
+  [preview.getElement(), el].forEach(x => x.addEventListener("click", e => e.stopPropagation())); // not a map click, which would close the window
+  const placeHandle = () => { // just past the name's right-hand end, along it
+    const span = preview.getElement().firstElementChild, half = (span?.offsetWidth ?? 40) / 2;
+    const c = map.project(preview.getLngLat()), r = ((n.angle - map.getBearing()) * Math.PI) / 180, d = half + 18;
+    handle.setLngLat(map.unproject([c.x + Math.cos(r) * d, c.y + Math.sin(r) * d]));
+  };
+  preview.on("drag", placeHandle);
+  preview.on("dragend", () => { moved(preview.getLngLat()); placeHandle(); });
+  handle.on("drag", () => {
+    const c = map.project(preview.getLngLat()), p = map.project(handle.getLngLat());
+    turned(wrapAngle((Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI + map.getBearing())); // any way round, upside down too
+  });
+  handle.on("dragend", placeHandle);
+  const onZoom = () => { glSizeName(preview, n); placeHandle(); };
+  map.on("zoom", onZoom);
+  map.on("rotate", placeHandle);
+  return {
+    zoom: () => map.getZoom() + 1,
+    show() {
+      const e = preview.getElement();
+      e.innerHTML = mapNameIcon(n).options.html;
+      e.classList.add("map-name-editing");
+      glSizeName(preview, n);
+      placeHandle();
+    },
+    turn: a => preview.getElement().firstElementChild?.style.setProperty("transform", `translate(-50%,-50%) rotate(${a}deg)`),
+    nudge(dx, dy) {
+      const c = map.project(preview.getLngLat()), ll = map.unproject([c.x + dx, c.y + dy]);
+      preview.setLngLat(ll);
+      moved(ll);
+      placeHandle();
+    },
+    close() {
+      preview.remove();
+      handle.remove();
+      map.off("zoom", onZoom);
+      map.off("rotate", placeHandle);
+      if (skiGlNamesEditing === n.id) skiGlNamesEditing = null;
+      glDrawMapNames();
+    },
+  };
+}
+// The lines' widths as on the 2D map (skiRouteWidth: full width from Leaflet's zoom 15, the smooth
+// map's 14, three quarters as wide each level out, down to a hairline), bold in Ski lines mode;
+// lines with no `bold` (a line's GPS tracks in Preview line) as 3D always drew them
+const skiGlWidth = edge => ["interpolate", ["linear"], ["zoom"], ...[10, 11, 12, 13, 14].flatMap(g => {
+  const f = Math.min(1, 0.75 ** (14 - g)), w = base => { const line = Math.max(1, base * f); return edge ? line + Math.max(1, 1.5 * f) : line; };
+  return [g, ["case", ["==", ["get", "bold"], true], w(2.5), ["==", ["get", "bold"], false], w(1.75), edge ? 5 : 2.5]];
+})];
+// The lines' names as on the 2D map: white with a dark edge, 11 px close in and smaller further out
+// (skiNamePx), once at each line's middle, again every SKI_NAME_EVERY_PX on long lines, and level at
+// the middle point of a line too short to write it along; MapLibre leaves out any that would overlap
+const SKI_GL_FONTS = "https://fonts.openmaptiles.org/{fontstack}/{range}.pbf";
+const skiGlNameLayers = () => {
+  const text = { "text-field": ["get", "name"], "text-font": ["Open Sans Bold"], "text-letter-spacing": 0.02, "text-max-width": 100, "text-padding": 2,
+    "text-size": ["interpolate", ["linear"], ["zoom"], 9, 7, 10, 7.2, 11, 8, 12, 8.9, 13, 9.9, 14, 11] };
+  const paint = { "text-color": "#ffffff", "text-halo-color": "#0d2b45", "text-halo-width": 1.5 };
+  const along = { "text-max-angle": 50, "text-rotation-alignment": "map" };
+  // Placed top first, so the middle one wins, then the level one where that didn't fit, then the repeats
+  return [
+    { id: "ski-name-repeat", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "label"],
+      layout: { ...text, ...along, "symbol-placement": "line", "symbol-spacing": SKI_NAME_EVERY_PX }, paint },
+    { id: "ski-name-mid", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "mid"], layout: text, paint },
+    { id: "ski-name", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "label"],
+      layout: { ...text, ...along, "symbol-placement": "line-center" }, paint },
+  ];
+};
 
 // ---------- The 3D view's layers ----------
 // The same layers as the 2D map it came from (topoMap's layers3d), each switched on and off in 3D
@@ -3867,15 +4300,19 @@ async function ski3dSnotel(yes) {
 function ski3dSet(id, yes) {
   ski3dCtx.layers.on[id] = yes;
   const o = ski3dCtx.info.overlays.find(l => l.id === id);
-  if (o.tiles) ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none");
+  if (o.kind === "names") glDrawMapNames();
+  else if (o.tiles) ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none");
   else if (o.kind === "snotel") ski3dSnotel(yes);
   else if (o.kind === "avy") ski3dAvy(yes);
   else ski3dSun(o.kind, yes);
   ski3dDrawBoxes();
+  glSaveView();
 }
 function ski3dBase(name) {
   ski3dCtx.layers.base = name;
   Object.keys(ski3dCtx.info.bases).forEach(n => ski3d.setLayoutProperty(`base-${n}`, "visibility", n === name ? "visible" : "none"));
+  ski3d.getContainer().classList.toggle("on-imagery", /satellite|Hybrid/i.test(name)); // light area names over imagery, as in 2D
+  glSaveView();
 }
 // The Layers button, and its list once pressed: the base maps, then each layer
 const LAYERS_ICON = `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3 2 8l10 5 10-5z"/><path d="m2 12 10 5 10-5M2 16l10 5 10-5"/></svg>`;
@@ -3891,9 +4328,11 @@ function ski3dLayersControl() {
           ${open ? `<div class="ski-3d-layers-list">
             ${Object.keys(info.bases).map(n => `<label><input type="radio" name="ski3d-base" value="${n}"${n === layers.base ? " checked" : ""}> ${n}</label>`).join("")}
             <hr>
-            ${info.overlays.map(o => `<label><input type="checkbox" value="${o.id}"${layers.on[o.id] ? " checked" : ""}> ${o.name}</label>`).join("")}
+            ${info.overlays.filter(o => o.kind !== "names" || ski3dCtx.main).map(o => `<label><input type="checkbox" value="${o.id}"${layers.on[o.id] ? " checked" : ""}> ${o.name}</label>`).join("")}
+            ${ski3dCtx.main ? '<hr><button type="button" class="ski-3d-classic" title="The older, Leaflet map (it zooms in steps)">Use the classic map</button>' : ""}
           </div>` : ""}`;
         el.firstElementChild.onclick = () => draw(!open);
+        el.querySelector(".ski-3d-classic")?.addEventListener("click", () => setSkiClassic(true));
         el.querySelectorAll('input[type="radio"]').forEach(i => i.onchange = () => ski3dBase(i.value));
         el.querySelectorAll('input[type="checkbox"]').forEach(i => i.onchange = () => ski3dSet(i.value, i.checked));
       };
@@ -3972,9 +4411,20 @@ async function showSki3d(on, opts = {}) {
       from.setView(preview.center, preview.zoom, { animate: false });
     } else {
       const c = ski3d.getCenter();
-      from.setView([c.lat, c.lng], Math.round(ski3d.getZoom() + 1), { animate: false });
+      from.setView([c.lat, c.lng], ski3d.getZoom() + 1, { animate: false });
       if (from._rotate) from.setBearing(-ski3d.getBearing()); // turned as 3D was (leaflet-rotate counts its turn the other way to MapLibre)
       from.apply3d?.(layers.base, layers.on);
+    }
+    // The smooth Ski Line Map: the Leaflet map's buttons and boxes back on it, and its own markers gone
+    if (ski3dCtx.main) {
+      glRestoreControls();
+      skiZoneMarks.forEach(z => { z.gl?.remove(); delete z.gl; });
+      skiGlNames.forEach(({ m }) => m.remove());
+      skiGlNames = [];
+      skiPanelGl.forEach(m => m.remove());
+      skiPanelGl = [];
+      skiGlPopup?.remove();
+      from.getContainer().classList.remove("ski-gl-under");
     }
     ski3dMarkers.forEach(m => m.remove());
     ski3dMarkers = [];
@@ -3987,13 +4437,15 @@ async function showSki3d(on, opts = {}) {
     return;
   }
   const from = opts.from ?? skiMap, ofSkiMap = from === skiMap;
+  // `main`: the smooth Ski Line Map itself, opened flat in place of the 2D map (openSkiGl)
+  const main = !!opts.main && ofSkiMap;
   if (ski3d || !from) return;
   if (ofSkiMap) { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); if (!opts.keepPanel) closeSkiPanel(); }
-  const btn = opts.button ?? document.querySelector(".ski-3d-btn a");
+  const btn = main ? null : opts.button ?? document.querySelector(".ski-3d-btn a");
   btn?.classList.add("finding");
   try { await loadMapLibre(); } catch {
     btn?.classList.remove("finding");
-    alert("Couldn't load the 3D map. Check the connection and try again.");
+    if (!main) alert("Couldn't load the 3D map. Check the connection and try again.");
     return;
   }
   btn?.classList.remove("finding");
@@ -4004,7 +4456,7 @@ async function showSki3d(on, opts = {}) {
   from.getContainer().after(div);
   const info = from.layers3d();
   const layers = { base: opts.base && info.bases[opts.base] ? opts.base : info.base, on: Object.fromEntries(info.overlays.map(o => [o.id, o.on])) };
-  ski3dCtx = { from, info, layers, lines: opts.lines ?? ski3dLines, preview: opts.preview ?? null };
+  ski3dCtx = { from, info, layers, lines: opts.lines ?? ski3dLines, preview: opts.preview ?? null, main, tilted: !main };
   const raster = (tiles, more = {}) => ({ type: "raster", tiles: [tiles], tileSize: 256, ...more });
   const shown = yes => ({ visibility: yes ? "visible" : "none" });
   const tiled = info.overlays.filter(o => o.tiles);
@@ -4013,11 +4465,12 @@ async function showSki3d(on, opts = {}) {
   addTopoProtocol(); // the Topo base map's squares (detailTopo)
   ski3d = new maplibregl.Map({
     container: div,
-    center: cam.center, zoom: cam.zoom, bearing: cam.bearing ?? 0, pitch: 0, maxPitch: 80,
+    center: cam.center, zoom: cam.zoom, bearing: cam.bearing ?? 0, pitch: 0, maxPitch: main ? 0 : 80, maxZoom: 18, // the smooth map opens flat
     boxZoom: false, // Shift-drag tilts and turns instead, as in Google Earth (ski3dShiftDrag)
     attributionControl: { compact: true },
     style: {
       version: 8,
+      glyphs: SKI_GL_FONTS, // the letters of the lines' names
       sources: {
         ...Object.fromEntries(Object.entries(info.bases).map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: info.baseMax?.[n] ?? 16,
           attribution: /arcgisonline/.test(url) ? "Imagery: Esri, Maxar, Earthstar Geographics" : "USGS The National Map" })])),
@@ -4025,6 +4478,7 @@ async function showSki3d(on, opts = {}) {
           encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
         ...Object.fromEntries(tiled.map(o => [o.id, raster(o.tiles, { minzoom: o.minzoom ?? 0, maxzoom: o.maxzoom ?? 17 })])),
         "ski-lines": { type: "geojson", data: ski3dCtx.lines() },
+        "ski-labels": { type: "geojson", data: ofSkiMap ? skiGlLabels() : { type: "FeatureCollection", features: [] } }, // their names
         "ski-draft": { type: "geojson", data: { type: "FeatureCollection", features: [] } }, // a new line being made
       },
       layers: [
@@ -4032,11 +4486,12 @@ async function showSki3d(on, opts = {}) {
         ...Object.keys(info.bases).map(n => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(n === layers.base) })),
         ...tiled.map(o => ({ id: o.id, type: "raster", source: o.id, layout: shown(o.on), paint: { "raster-opacity": o.opacity } })),
         { id: "ski-edge", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
-          paint: { "line-color": "#141517", "line-width": 5, "line-opacity": 0.45 } },
+          paint: { "line-color": "#141517", "line-width": skiGlWidth(true), "line-opacity": 0.45 } },
         { id: "ski-line", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
-          paint: { "line-color": ["get", "color"], "line-width": 2.5 } },
+          paint: { "line-color": ["get", "color"], "line-width": skiGlWidth(false) } },
         // Wide and see-through, so a line is easy to click
         { id: "ski-hit", type: "line", source: "ski-lines", paint: { "line-color": "#000", "line-width": 16, "line-opacity": 0 } },
+        ...skiGlNameLayers(), // the lines' names, over them
         // A new line being made, as in 2D: pink line and main point, pink spots, rings to choose the main point from
         { id: "draft-line", type: "line", source: "ski-draft", filter: ["==", ["get", "kind"], "line"], layout: { "line-join": "round", "line-cap": "round" },
           paint: { "line-color": "#ff5c8a", "line-width": 3 } },
@@ -4046,16 +4501,18 @@ async function showSki3d(on, opts = {}) {
           paint: { "circle-radius": ["match", ["get", "kind"], "start", 8, "spot", 6, 0], "circle-color": "#ff5c8a",
             "circle-stroke-color": ["match", ["get", "kind"], "spot", "#ffffff", "#141517"], "circle-stroke-width": 2 } },
       ],
-      terrain: { source: "dem", exaggeration: 1.2 },
+      ...(main ? {} : { terrain: { source: "dem", exaggeration: 1.2 } }), // the smooth map raises the ground only in 3D (glSetTilted)
     },
   });
-  // The bottom left, as in 2D: back to 2D, then turning and tilting, then "where am I"
+  // The bottom left, as in 2D: back to 2D (on the smooth map, 3D and 2D in turn), then turning and
+  // tilting, then "where am I"
   const back = {
     onAdd() {
       this.el = document.createElement("div");
       this.el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-3d-back";
-      this.el.innerHTML = `<button type="button" title="Back to the flat map" aria-label="Back to the flat map"><b>2D</b></button>`;
-      this.el.firstChild.onclick = () => showSki3d(false);
+      this.el.innerHTML = main ? `<button type="button" title="See the map in 3D" aria-label="See the map in 3D"><b>3D</b></button>`
+        : `<button type="button" title="Back to the flat map" aria-label="Back to the flat map"><b>2D</b></button>`;
+      this.el.firstChild.onclick = () => (main ? glSetTilted(!ski3dCtx.tilted) : showSki3d(false));
       return this.el;
     },
     onRemove() { this.el.remove(); },
@@ -4064,7 +4521,7 @@ async function showSki3d(on, opts = {}) {
   ski3d.addControl(ski3dLayersControl(), "bottom-left");
   ski3d.addControl(new maplibregl.GeolocateControl({ positionOptions: { enableHighAccuracy: true }, trackUserLocation: true }), "bottom-left");
   ski3d.addControl(back, "bottom-left");
-  if (ofSkiMap && !opts.preview) ski3d.addControl({ // + (new line) just above 2D, as above 3D on the flat map
+  if (ofSkiMap && !opts.preview && !main) ski3d.addControl({ // + (new line) just above 2D, as above 3D on the flat map (the smooth map has the 2D map's own +)
     onAdd() {
       this.el = document.createElement("div");
       this.el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-add-3d";
@@ -4110,7 +4567,11 @@ async function showSki3d(on, opts = {}) {
       if (ski3d.getContainer().querySelector(".maplibregl-popup")) return;
       if (skiSheetNow?.shown) { closeSkiSheet(); return; }
       if (skiPanelLine) { closeSkiPanel(); return; } // a line's panel open: the click closes it, as in 2D
-      if (skiAdding) { setSkiAdding(false); newSkiLine(ll); } // only after + was pressed, as in 2D
+      if (skiAdding) { // only after + (or Aa) was pressed, as in 2D
+        const kind = skiAdding;
+        setSkiAdding(false);
+        if (kind === "name") editMapName(ll); else newSkiLine(ll);
+      }
     });
     ski3d.on("click", "ski-hit", e => { if (!skiPointPicker) ski3dOpenLine(e.features[0].properties.id); });
     ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
@@ -4128,6 +4589,28 @@ async function showSki3d(on, opts = {}) {
   });
   // The day's sunlight where it's looking, and the slope key's "Zoom in to see it"
   map.on("moveend", () => { if (map === ski3d && ["sun", "hours", "slope", "aspect"].some(id => layers.on[id])) ski3dDrawBoxes(); });
+  if (main) {
+    // The smooth Ski Line Map: flat, the 2D map's buttons and boxes moved over, files dropped on it
+    // imported, the zones' markers and the area names drawn on it, and its view kept for next time
+    div.classList.add("ski-gl-main", "ski-gl-flat");
+    div.classList.toggle("on-imagery", /satellite|Hybrid/i.test(layers.base));
+    glAdoptControls();
+    glArrange();
+    skiDropTarget(div, skiMap);
+    const foldImport = () => div.querySelectorAll(".ski-import-menu").forEach(m => { m.hidden = true; m.parentElement.querySelector("a")?.setAttribute("aria-expanded", "false"); });
+    map.on("click", foldImport);
+    map.on("movestart", foldImport);
+    skiZoneLayer?.clearLayers();
+    skiZoneMarks.clear();
+    drawZoneMarkers();
+    glDrawMapNames();
+    map.on("zoom", glSizeMapNames);
+    map.on("zoomend", () => skiZoneMarks.forEach(redrawZoneMark));
+    map.on("moveend", () => { if (map !== ski3d) return; drawZoneMarkers(); glSaveView(); });
+    map.on("rotateend", glSaveView);
+    if (skiPanelLine) skiOpeners.get(skiPanelLine)?.(); // a line's panel already open (from Ski Lines) moves onto it
+    return;
+  }
   map.on("load", () => {
     map.easeTo({ pitch: cam.pitch ?? 60, duration: 1200 }); // tilts over once it's there
   });
@@ -4514,7 +4997,7 @@ function drawSkiMarkers() {
   loadSkiLines().filter(l => l.id !== skiEditingId).forEach(l => {
     const linesMode = skiDotMode === "lines";
     const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers, linesMode ? SKI_LINE_BLUE : undefined, () => main.skiOpen(), escHtml(l.name), linesMode) : null;
-    if (route && linesMode) skiNameAlong(skiPath(l), l.name, skiMarkers);
+    if (route && linesMode && !skiGlMain()) skiNameAlong(skiPath(l), l.name, skiMarkers); // the smooth map writes its own (skiGlNameLayers)
     const extras = L.layerGroup(); // shown only while the line's window is open
     const dots = (l.points || []).map(pt => L.marker([pt.lat, pt.lon], { icon: skiPinIcon(13), interactive: false, keyboard: false }).addTo(extras));
     const box = document.createElement("div");
@@ -8221,6 +8704,7 @@ function skiLine3d(l, button) {
   // Already in 3D (the panel opened there): fly to the line, facing it, on satellite pictures, with its tracks
   const reserve = () => matchMedia("(max-width: 700px)").matches ? 0 : Math.min(skiPanel?.offsetWidth ?? 0, skiMap.getSize().x / 2) + 20;
   if (ski3d && ski3dCtx?.from === skiMap) {
+    if (ski3dCtx.main && !ski3dCtx.tilted) glSetTilted(true, false); // the flat smooth map tilts into 3D for it
     const cam = line3dCamera(line, path, tracks, skiMap, reserve());
     ski3dBase("Hi-res satellite");
     ski3dCtx.lines = lines;
