@@ -324,6 +324,11 @@ body.skimap-full .ski-panel { top: calc(var(--map-top, 110px) + 10px); max-heigh
 /* Area names under the lines' markers; the one being edited, and its handle, over everything */
 #ski-map-3d .maplibregl-marker { z-index: 1; }
 #ski-map-3d .maplibregl-marker.map-name { z-index: 0; }
+/* The line weather modes' strips (ski3dDraw): their own markers, above the dots, names and area names */
+#ski-map-3d .maplibregl-marker.ski3d-wx-top { z-index: 2; pointer-events: none; }
+.ski3d-wx-top .ski-wx > :not(.ski-wx-days) { visibility: hidden; }
+.ski3d-wx-top .ski-wx-days { pointer-events: auto; cursor: pointer; }
+.ski3d-wx-under .ski-wx-days { visibility: hidden; }
 #ski-map-3d .maplibregl-marker.map-name-editing { z-index: 3; }
 #ski-map-3d .maplibregl-marker.map-name-handle { z-index: 4; }
 /* "Use the classic map" at the bottom of its Layers list, and the classic map's way back */
@@ -534,6 +539,15 @@ body.map-mode footer { display: none; }
   display: flex; align-items: center; gap: 10px; padding: 7px 8px 7px 14px; border-radius: 999px; background: #ff5c8a; color: #fff;
   font-weight: 600; font-size: 0.9rem; white-space: nowrap; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3); }
 .ski-add-hint button { border: 0; border-radius: 999px; padding: 4px 10px; background: rgba(255, 255, 255, 0.25); color: #fff; font: inherit; cursor: pointer; }
+.ski-add-hint button:disabled { opacity: 0.45; cursor: default; }
+.zone-draw-hint .ski-save { background: #fff; color: #e8336a; }
+/* An area zone's name on the 2D map (leafletZones): soft grey wide-spaced capitals, white over imagery; sized in app.js */
+.zone-name { background: none; border: 0; }
+.zone-name span { position: absolute; left: 0; top: 0; white-space: pre; text-align: center; cursor: pointer;
+  font: 700 13px/1.2 "Open Sans", var(--body); letter-spacing: 0.18em; color: rgba(74, 79, 85, 0.75);
+  text-shadow: 0 0 1px rgba(244, 241, 230, 0.8), 0 0 2px rgba(244, 241, 230, 0.6); }
+.zone-name-img span, #ski-map-3d.on-imagery .zone-name span { color: rgba(255, 255, 255, 0.8); text-shadow: 0 0 2px rgba(20, 21, 23, 0.7); }
+#ski-map-3d .maplibregl-marker.zone-name { z-index: 0; } /* under the lines' markers, as the area names are */
 .ski-import-float { position: absolute; z-index: 1000; top: calc(var(--map-top, 80px) + 4px); left: 50%; transform: translateX(-50%);
   width: min(460px, calc(100% - 24px)); max-height: 40vh; overflow: auto; padding: 10px 12px; background: var(--card); color: var(--text);
   border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); }

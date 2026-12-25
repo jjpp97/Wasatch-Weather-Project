@@ -500,8 +500,9 @@ async function pruneRuns() {
 pruneRuns();
 // One older run's snow water at `loc` for `model`: { t: [local times], v: [inches] }, from the
 // browser when it has it, otherwise downloaded once and kept
+const olderRunKey = (loc, model, run) => `${RUN_STORE}${model}|${run}|${loc.lat.toFixed(3)},${loc.lon.toFixed(3)},${Math.round(loc.elevation_ft)}`;
 async function olderRun(loc, model, run) {
-  const key = `${RUN_STORE}${model}|${run}|${loc.lat.toFixed(3)},${loc.lon.toFixed(3)},${Math.round(loc.elevation_ft)}`;
+  const key = olderRunKey(loc, model, run);
   const saved = await cacheGet(key);
   if (saved) return saved;
   if (!runsPending.has(key)) {
@@ -3092,13 +3093,35 @@ function skiWxIcon(m, size) {
   const picked = m.skiDays ? skiWxPick(m.skiDays) : null, sun = skiDotMode === "nextsun";
   const w = Math.max(size, sun ? 8 + (picked?.length ? picked.reduce((a, d) => a + 22 + 6 * d.abbr.length, 0) : 20) : 34), h = size + 19;
   const syms = picked == null ? '<span class="ski-wx-wait">…</span>' : skiWxStrip(picked, sun);
-  return L.divIcon({ className: "", html: `<div class="ski-wx" style="width:${w}px"><span class="ski-wx-days">${syms}</span>${dot}</div>`,
+  const area = m.skiWxArea > 1 ? ` title="${escHtml(`The forecast for the ${m.skiWxArea} lines within ${SKI_WX_AREA_MI} miles of each other here`)}"` : "";
+  return L.divIcon({ className: "", html: `<div class="ski-wx" style="width:${w}px"><span class="ski-wx-days"${area}>${syms}</span>${dot}</div>`,
     iconSize: [w, h], iconAnchor: [w / 2, h - size / 2] });
 }
 // A line marker's icon, its drawn line's colour, and its condition for grouping, in the mode picked
 const skiMarkIcon = (m, size) => (skiDotMode === "skied" ? skiPinIcon(size, null, false, skiedHex(m))
   : skiDotMode === "lines" ? skiPinIcon(size, null, false, SKI_LINE_BLUE)
-  : LINE_STRIP_MODES.includes(skiDotMode) ? skiWxIcon(m, size) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
+  : LINE_STRIP_MODES.includes(skiDotMode) && m.skiWxArea !== false ? skiWxIcon(m, size) : skiPinIcon(size, m.skiLevel ?? null, m.skiPwl));
+// Line weekend and Line sunny days: lines within SKI_WX_AREA_MI of each other share one forecast,
+// the one at the line in the middle of them (the least total distance to the rest), whose dot
+// carries it; the others show plain danger dots and download nothing. Only lines on the map count.
+// Each line joins the first area whose lines are all within reach of it, else starts its own.
+// Returns line id -> the number of lines sharing its forecast (it shows it), or false (it doesn't).
+const SKI_WX_AREA_MI = 3;
+function skiWxAreas(lines) {
+  const out = new Map();
+  if (!SKI_WX_MODES.includes(skiDotMode)) return out;
+  const reach = SKI_WX_AREA_MI * 1609.34, at = l => L.latLng(l.lat, l.lon), areas = [];
+  lines.filter(l => skiPinShown(l) && !skiDotHidden(l)).sort((a, b) => b.lat - a.lat || a.lon - b.lon).forEach(l => {
+    const area = areas.find(a => a.every(m => at(m).distanceTo(at(l)) <= reach));
+    if (area) area.push(l); else areas.push([l]);
+  });
+  areas.forEach(a => {
+    const total = l => a.reduce((s, m) => s + at(l).distanceTo(at(m)), 0);
+    const mid = a.reduce((best, l) => (total(l) < total(best) ? l : best), a[0]);
+    a.forEach(l => out.set(l.id, l === mid ? a.length : false));
+  });
+  return out;
+}
 const skiMarkHex = m => (skiDotMode === "skied" ? skiedHex(m) : skiDotMode === "lines" ? SKI_LINE_BLUE : avyHex(m.skiLevel));
 // (In the weather modes the dots group by danger alone: the weather is shared out separately, see skiWxShare)
 const skiCondOf = m => (skiDotMode === "skied" ? `skied|${!!m.skiSkied}` : skiDotMode === "lines" ? "lines" : m.skiCond ?? "");
@@ -3111,7 +3134,7 @@ function skiWxCombined(members) {
   lists.flat().forEach(d => { const e = byKey.get(d.key) ?? { d, n: 0, syms: new Map() }; e.n++; e.syms.set(d.sym, (e.syms.get(d.sym) ?? 0) + 1); byKey.set(d.key, e); });
   const entries = [...byKey.values()].sort((a, b) => a.d.key.localeCompare(b.d.key));
   if (skiDotMode === "nextsun") {
-    const most = entries.filter(e => e.n * 2 >= members.length).map(e => e.d);
+    const most = entries.filter(e => e.n * 2 >= lists.length).map(e => e.d); // of the lines carrying a forecast (skiWxAreas)
     return most.length ? most : lists[0];
   }
   return entries.map(e => ({ ...e.d, sym: [...e.syms].sort((a, b) => b[1] - a[1])[0][0] }));
@@ -3152,15 +3175,13 @@ async function openZonePage(zone) {
 function zoneSpotDays(zone) {
   if (!skiZoneDays.has(zone.id)) {
     skiZoneDays.set(zone.id, new Promise(done => {
-      skiWxQueue.push(async () => {
+      (async () => {
         try {
           const [lat, lon] = zoneInside(zone);
           const ft = await zoneTreelineFt(zone);
-          const d = await spotForecast({ lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)), ft });
-          done(lineDays(d.rows, d.series));
+          done(await mapSymbolDays({ lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)), ft })); // the light download, shared (mapSymbolDays)
         } catch { done([]); }
-      });
-      skiWxNext();
+      })();
     }));
   }
   return skiZoneDays.get(zone.id);
@@ -3292,10 +3313,9 @@ function skiLineDays(l) {
     skiWx.set(l.id, new Promise(done => {
       const known = skiData.get(l.id); // already downloaded for Ski Lines
       if (known && !known.failed && known.rows) { done(lineDays(known.rows, known.series)); return; }
-      skiWxQueue.push(async () => {
-        try { const d = await spotForecast(l); done(lineDays(d.rows, d.series)); } catch { done([]); }
-      });
-      skiWxNext();
+      (async () => {
+        try { done(await mapSymbolDays({ ...l, ft: l.ft ?? await pointElevationFt(l.lat, l.lon) })); } catch { done([]); }
+      })();
     }));
   }
   return skiWx.get(l.id);
@@ -3305,6 +3325,82 @@ function skiWxNext() {
     skiWxActive++;
     skiWxQueue.shift()().finally(() => { skiWxActive--; skiWxNext(); });
   }
+}
+// The map's weather symbols (Line weekend, Line sunny days, Zone sunny days, Zone weekend) need only
+// what a day's symbol is made of (lineDays, dayWeather): the snow, rain and daylight cloud. So instead
+// of a spot's full forecast (spotForecast: every variable, every model, the past months), each spot
+// gets just those, and spots asked for close together share one download of each kind (Open-Meteo
+// takes many spots in one request): the GFS + HRRR's precipitation, rain and the temperatures for
+// the snow ratio (Kuchera), and the averaged models' snow water and cloud, with the GFS's and NBM's
+// older runs blended in as everywhere (addOlderRuns; shared downloads too, keepOlderRuns), so a day's
+// symbol is the same as on the line's own page. Clicking a line still loads its full forecast (skiLineForecast).
+const SYMBOL_MAIN_VARS = ["precipitation", "rain", "showers", "cloud_cover", "temperature_2m",
+  "temperature_700hPa", "temperature_650hPa", "temperature_600hPa", "temperature_550hPa", "temperature_500hPa"];
+const SYMBOL_MODELS = MODELS.filter(m => !m.snowOnly).map(m => m.id); // the ones in the snow or cloud average
+const SYMBOL_BATCH = 20, SYMBOL_WAIT_MS = 120;
+let symbolBatch = null;
+function mapSymbolDays(f) {
+  return new Promise((ok, fail) => {
+    if (!symbolBatch) { symbolBatch = []; setTimeout(runSymbolBatch, SYMBOL_WAIT_MS); }
+    symbolBatch.push({ loc: pointLoc(f.lat, f.lon, f.ft), ok, fail });
+    if (symbolBatch.length >= SYMBOL_BATCH) runSymbolBatch();
+  });
+}
+async function runSymbolBatch() {
+  const batch = symbolBatch;
+  symbolBatch = null;
+  if (!batch?.length) return;
+  const locs = batch.map(b => b.loc);
+  const url = more => "https://api.open-meteo.com/v1/forecast?" + new URLSearchParams({ ...pointParams(locs), forecast_days: 16,
+    temperature_unit: "fahrenheit", precipitation_unit: "inch", ...more });
+  try {
+    await Promise.all(locs.map(l => knowSnowClimate(l.lat, l.lon)));
+    const [, main, models] = await Promise.all([
+      keepOlderRuns(locs), // the GFS's and NBM's older runs, shared too, for spots this browser doesn't keep them for yet
+      // `current` only for the hour it is, where the forecast starts (processForecast)
+      apiJson(url({ hourly: SYMBOL_MAIN_VARS.join(","), current: "temperature_2m", models: "ncep_gfs_seamless" }), { cache: "no-store" }),
+      apiJson(url({ hourly: "snowfall_water_equivalent,cloud_cover", models: SYMBOL_MODELS.join(",") }), { cache: "no-store" }).catch(() => null), // GFS alone if it fails
+    ]);
+    const mains = [].concat(main), mds = models ? [].concat(models) : [];
+    await Promise.all(batch.map(async (b, i) => {
+      try {
+        const rows = processForecast(mains[i]), md = mds[i] ? await withKeptRuns(b.loc, mds[i]) : null;
+        b.ok(lineDays(rows, modelSeries(rows, 0, md ? [md] : null)));
+      } catch (err) { b.fail(err); }
+    }));
+  } catch (err) { batch.forEach(b => b.fail(err)); }
+}
+// The older runs (olderRun) for several spots: one download per model and run for all the spots
+// not kept yet, each spot's part kept as olderRun keeps it. A run that fails is left out of the blend.
+async function keepOlderRuns(locs) {
+  const runs = lagRuns();
+  await Promise.all(LAG_MODELS.flatMap(model => runs.map(async run => {
+    const kept = await Promise.all(locs.map(l => cacheGet(olderRunKey(l, model, run)).catch(() => null)));
+    const need = locs.filter((_, i) => !kept[i]);
+    if (!need.length) return;
+    try {
+      const res = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + new URLSearchParams({
+        ...pointParams(need), hourly: "snowfall_water_equivalent", models: model, run, forecast_days: 16, precipitation_unit: "inch" }));
+      if (!res.ok) return;
+      const all = [].concat(await res.json());
+      await Promise.all(need.map((l, i) => {
+        const h = all[i]?.hourly;
+        return h ? cacheSet(olderRunKey(l, model, run), { t: h.time, v: h.snowfall_water_equivalent.map(x => (x == null ? null : Math.round(x * 1000) / 1000)) }) : null;
+      }));
+    } catch { /* left out of the blend */ }
+  })));
+}
+// A model download with the older runs this browser keeps (olderRun, keepOlderRuns)
+async function withKeptRuns(loc, d) {
+  const runs = lagRuns(), lagged = {};
+  let any = false;
+  for (const m of LAG_MODELS) {
+    const got = await Promise.all(runs.map(run => cacheGet(olderRunKey(loc, m, run)).catch(() => null)));
+    if (got.some(Boolean)) any = true;
+    lagged[m] = got.map(g => (g ? new Map(g.t.map((t, i) => [t, g.v[i]])) : null));
+  }
+  if (any) d.lagged = lagged;
+  return d;
 }
 function setSkiDotMode(mode) {
   skiDotMode = mode;
@@ -3438,16 +3534,15 @@ function skiAddControl() {
   };
   return ctl;
 }
-// Aa above +: pressed, the next tap on the map places an area name there (editMapName)
+// Aa above +: pressed, outlines a named area zone on the map (startZoneDraw); pressed again, calls it off
 function skiNameControl() {
   const ctl = L.control({ position: "bottomleft" });
   ctl.onAdd = () => {
     const div = L.DomUtil.create("div", "leaflet-bar ski-name-btn");
-    div.innerHTML = `<a href="#" role="button" title="Add an area name to the map" aria-label="Add an area name to the map" aria-pressed="false"><b>Aa</b></a>`;
+    div.innerHTML = `<a href="#" role="button" title="Outline an area and name it" aria-label="Outline an area and name it" aria-pressed="false"><b>Aa</b></a>`;
     div.firstChild.addEventListener("click", e => {
       e.preventDefault(); e.stopPropagation();
-      if (skiAdding !== "name") { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
-      setSkiAdding(skiAdding !== "name", "name");
+      if (zonePreview?.drawing) skiStopPicking?.(); else startZoneDraw();
     });
     L.DomEvent.disableClickPropagation(div);
     return div;
@@ -3504,10 +3599,11 @@ const redrawMapNames = () => { mapNameLayers.forEach(g => g.draw()); glDrawMapNa
 function mapNamesLayer(map) {
   const group = L.layerGroup();
   group.editingId = null; // the name being edited, drawn by its editor instead
-  const fit = () => group.eachLayer(m => sizeMapName(m, m.nameData, map.getZoom()));
+  const fit = () => { group.eachLayer(m => { if (m.nameData) sizeMapName(m, m.nameData, map.getZoom()); }); sizeLeafletZones(map, group); };
   group.draw = () => {
     group.clearLayers();
-    loadMapNames().filter(n => n.id !== group.editingId).forEach(n => {
+    leafletZones(map, group); // the area zones (outlined areas), under the names placed before them
+    loadMapNames().filter(n => n.id !== group.editingId && !isZone(n)).forEach(n => {
       const m = L.marker([n.lat, n.lon], { icon: mapNameIcon(n), keyboard: false, zIndexOffset: -1000, rotateWithView: true }); // under the lines' markers; turning with the map, so pinned to the ground
       m.nameData = n;
       m.on("click", e => {
@@ -3522,10 +3618,11 @@ function mapNamesLayer(map) {
   };
   // Sized smoothly while zooming: eased to the new zoom's size as an animated zoom starts, and
   // with the map as fingers pinch (fractional zooms), then exactly once it ends
-  const ease = e => group.eachLayer(m => sizeMapName(m, m.nameData, e.zoom, true));
+  const ease = e => { group.eachLayer(m => { if (m.nameData) sizeMapName(m, m.nameData, e.zoom, true); }); sizeLeafletZones(map, group, e.zoom, true); };
   const pinch = () => { if (!map._animatingZoom) fit(); };
-  group.on("add", () => { mapNameLayers.add(group); group.draw(); map.on("zoomend", fit); map.on("zoomanim", ease); map.on("zoom", pinch); });
-  group.on("remove", () => { mapNameLayers.delete(group); map.off("zoomend", fit); map.off("zoomanim", ease); map.off("zoom", pinch); });
+  const based = () => setTimeout(group.draw); // zones go white over imagery (once the map's .on-imagery is set)
+  group.on("add", () => { mapNameLayers.add(group); group.draw(); map.on("zoomend", fit); map.on("zoomanim", ease); map.on("zoom", pinch); map.on("baselayerchange", based); });
+  group.on("remove", () => { mapNameLayers.delete(group); map.off("zoomend", fit); map.off("zoomanim", ease); map.off("zoom", pinch); map.off("baselayerchange", based); });
   return group;
 }
 // The name being edited, on the 2D (Leaflet) map: the name as it will look, dragged to move it, and
@@ -3668,6 +3765,307 @@ function editMapName(latlng, existing = null) {
   show();
   if (!existing) setTimeout(() => text.focus(), 50);
 }
+// ---------- Area zones: an outlined area with its name in the middle (Aa) ----------
+// Aa outlines an area: tap round it on the map (Undo takes the last point back), Done, then name it.
+// A zone is drawn barely there so the ski lines stay clear: a faint dashed grey edge, a faint grey
+// wash, faint lines across it running along the slope (like contours), and its name in wide-spaced
+// capitals at its middle, turned to face uphill (the tops of the letters up the slope, so it reads
+// looking up it; mapNameUphill), all white on imagery. Zones are kept with the area names (the same
+// list, `kind: "zone"` with `ring` [[lat, lon], …] and `angle`), so they sync the same way and the
+// "Area names" layer shows or hides them. Click a zone's name to rename, turn or remove it. Names
+// placed before zones (a spot and an angle, no outline) still show and edit as before (editMapName).
+const ZONE_GREY = "#5a5f66", ZONE_INK = "#4a4f55", ZONE_HATCH_M = 45, ZONE_TURN_DEG = 15;
+const ZONE_ZOOMS = Array.from({ length: 21 }, (_, g) => g); // the whole zooms a zone name's size is worked out at
+const isZone = n => Array.isArray(n?.ring) && n.ring.length >= 3;
+let zonePreview = null; // the zone being drawn or edited, shown in place of its saved self
+const zoneOnImagery = map => (map === ski3d ? /satellite|Hybrid/i.test(ski3dCtx?.layers?.base ?? "") : map.getContainer().classList.contains("on-imagery"));
+// The zones to draw: the saved ones, with the one being drawn or edited in place of its saved self
+function allZones() {
+  const list = loadMapNames().filter(n => isZone(n) && n.id !== zonePreview?.id);
+  return zonePreview ? [...list, zonePreview] : list;
+}
+// A zone's middle: the centre of its area (the corners' average for a sliver)
+function zoneCentre(ring) {
+  let a = 0, x = 0, y = 0;
+  ring.forEach(([lat1, lon1], i) => {
+    const [lat2, lon2] = ring[(i + 1) % ring.length], f = lon1 * lat2 - lon2 * lat1;
+    a += f; x += (lon1 + lon2) * f; y += (lat1 + lat2) * f;
+  });
+  if (Math.abs(a) < 1e-12) return [ring.reduce((s, p) => s + p[0], 0) / ring.length, ring.reduce((s, p) => s + p[1], 0) / ring.length];
+  return [y / (3 * a), x / (3 * a)];
+}
+// The faint lines across a zone: at compass `bearing`, every `gap` metres, cut to its outline
+function zoneHatch(ring, bearing, gap = ZONE_HATCH_M) {
+  const kx = 111320 * Math.cos((ring[0][0] * Math.PI) / 180), ky = 110540;
+  const P = ring.map(([lat, lon]) => [lon * kx, lat * ky]);
+  const r = (bearing * Math.PI) / 180, d = [Math.sin(r), Math.cos(r)], n = [Math.cos(r), -Math.sin(r)];
+  const dot = (p, v) => p[0] * v[0] + p[1] * v[1], cs = P.map(p => dot(p, n));
+  const lo = Math.min(...cs), hi = Math.max(...cs), out = [];
+  if ((hi - lo) / gap > 400) gap = (hi - lo) / 400; // a huge zone: no more than 400 lines
+  for (let c = lo + gap / 2; c < hi; c += gap) {
+    const hits = [];
+    P.forEach((A, i) => {
+      const B = P[(i + 1) % P.length], da = dot(A, n) - c, db = dot(B, n) - c;
+      if ((da < 0) !== (db < 0)) { const t = da / (da - db); hits.push([A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t]); }
+    });
+    hits.sort((p, q) => dot(p, d) - dot(q, d));
+    for (let k = 0; k + 1 < hits.length; k += 2) out.push([hits[k], hits[k + 1]].map(([px, py]) => [py / ky, px / kx]));
+  }
+  return out;
+}
+const zoneAngle = z => Number(z.angle) || 0;
+const zoneHatchBearing = z => zoneAngle(z) + 90; // along the slope: the way the name runs
+const zoneText = z => (z.text || "Name").toUpperCase();
+// A zone name's size: 9 px at the smooth map's zoom 12, 13 px from 15, 7 px from 10 out, but never
+// bigger than fits inside the zone (zoneFitK), so zoomed out it keeps shrinking rather than spilling out
+const zoneNamePx = glZoom => Math.max(7, Math.min(13, glZoom < 12 ? 7 + (glZoom - 10) : 9 + (glZoom - 12) * (4 / 3)));
+const zoneSizeAt = (k, glZoom) => Math.min(zoneNamePx(glZoom), k * 2 ** glZoom);
+// How big the name can be to stay inside the zone: px = k × 2^zoom (the smooth map's zoom). From its
+// middle, the room to the outline both ways along the name (on three lines across its height) and
+// across it, against the letters' size: wide-spaced bold capitals about 0.86 of their height wide,
+// lines 1.2 high, with a margin
+function zoneFitK(z) {
+  const ring = z.ring, [clat, clon] = zoneCentre(ring), cos = Math.cos((clat * Math.PI) / 180);
+  const kx = 111320 * cos, ky = 110540, P = ring.map(([lat, lon]) => [(lon - clon) * kx, (lat - clat) * ky]);
+  // From point o, the distance to the outline going in direction v (Infinity if it never meets it)
+  const reach = (o, v) => {
+    let best = Infinity;
+    P.forEach((A, i) => {
+      const B = P[(i + 1) % P.length], e = [B[0] - A[0], B[1] - A[1]], den = v[0] * e[1] - v[1] * e[0];
+      if (Math.abs(den) < 1e-12) return;
+      const w = [A[0] - o[0], A[1] - o[1]], t = (w[0] * e[1] - w[1] * e[0]) / den, s = (w[0] * v[1] - w[1] * v[0]) / den;
+      if (t > 0 && s >= 0 && s <= 1) best = Math.min(best, t);
+    });
+    return best;
+  };
+  const r = ((zoneAngle(z) + 90) * Math.PI) / 180, along = [Math.sin(r), Math.cos(r)], across = [along[1], -along[0]];
+  const halfAcross = Math.min(reach([0, 0], across), reach([0, 0], across.map(x => -x)));
+  const halfAlong = Math.min(...[0, 0.35, -0.35].map(f => {
+    const o = [across[0] * halfAcross * f, across[1] * halfAcross * f];
+    return Math.min(reach(o, along), reach(o, along.map(x => -x)));
+  }));
+  if (!Number.isFinite(halfAlong) || !Number.isFinite(halfAcross)) return 0;
+  const lines = zoneText(z).split("\n"), chars = Math.max(...lines.map(l => l.length), 1);
+  const metresPx = 40075016.686 * cos / 512; // at zoom 0; halves with each zoom in
+  return Math.min((2 * halfAlong * 0.85) / (chars * 0.86), (2 * halfAcross * 0.8) / (lines.length * 1.2)) / metresPx;
+}
+// The zones as GeoJSON for the smooth map: outlines, faint lines, names, and the outline being drawn
+function zoneGeo(on = true) {
+  const fc = features => ({ type: "FeatureCollection", features }), flip = ([lat, lon]) => [lon, lat];
+  const polys = [], hatch = [], names = [], draft = [];
+  allZones().forEach(z => {
+    if (z.drawing) {
+      const pts = z.ring.map(flip);
+      if (pts.length > 1) draft.push({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: pts.length > 2 ? [...pts, pts[0]] : pts } });
+      pts.forEach(p => draft.push({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: p } }));
+      return;
+    }
+    if (!on || !isZone(z)) return;
+    polys.push({ type: "Feature", properties: { id: z.id }, geometry: { type: "Polygon", coordinates: [[...z.ring.map(flip), flip(z.ring[0])]] } });
+    hatch.push({ type: "Feature", properties: {}, geometry: { type: "MultiLineString", coordinates: zoneHatch(z.ring, zoneHatchBearing(z)).map(s => s.map(flip)) } });
+    // Its size at each whole zoom (s0 … s20, zoneSizeAt), for the map to go between
+    const k = zoneFitK(z), sizes = Object.fromEntries(ZONE_ZOOMS.map(g => [`s${g}`, Number(zoneSizeAt(k, g).toFixed(2))]));
+    names.push({ type: "Feature", properties: { id: z.id, name: zoneText(z), rot: zoneAngle(z), ...sizes }, geometry: { type: "Point", coordinates: flip(zoneCentre(z.ring)) } });
+  });
+  return { "zone-polys": fc(polys), "zone-hatch": fc(hatch), "zone-names": fc(names), "zone-draft": fc(draft) };
+}
+const zoneGlSources = () => Object.fromEntries(Object.entries(zoneGeo()).map(([id, data]) => [id, { type: "geojson", data }]));
+// Under the ski lines, so they stay on top; the outline being drawn in the new line's pink
+const zoneGlLayers = () => [
+  { id: "zone-fill", type: "fill", source: "zone-polys", paint: { "fill-color": ZONE_GREY, "fill-opacity": 0.03 } },
+  // (fading out zoomed out, where they'd crowd into a smudge)
+  { id: "zone-hatch", type: "line", source: "zone-hatch", minzoom: 11, paint: { "line-color": ZONE_GREY,
+    "line-opacity": ["interpolate", ["linear"], ["zoom"], 11, 0, 12.5, 0.06, 13.5, 0.14], "line-width": 0.8 } },
+  { id: "zone-edge", type: "line", source: "zone-polys", layout: { "line-join": "round" },
+    paint: { "line-color": ZONE_GREY, "line-opacity": 0.5, "line-width": 1.2, "line-dasharray": [3, 2] } },
+  // (the names aren't drawn by the map: a map-drawn name's size is worked out a zoom step at a time, so
+  // zooming out fast it'd stay big, past the zone's edge, for a moment; they're markers, glZoneNames)
+  { id: "zone-draft-line", type: "line", source: "zone-draft", filter: ["==", ["geometry-type"], "LineString"],
+    paint: { "line-color": "#e64980", "line-width": 2, "line-dasharray": [2, 1.5] } },
+  { id: "zone-draft-pts", type: "circle", source: "zone-draft", filter: ["==", ["geometry-type"], "Point"],
+    paint: { "circle-radius": 4, "circle-color": "#e64980", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } },
+];
+// The smooth map's zones drawn again (shown with the "Area names" layer), grey on maps, white on imagery
+function glDrawZones() {
+  if (!ski3d) return;
+  if (!ski3d.getSource("zone-polys")) { // the map still loading (opened again): once it has
+    const map = ski3d;
+    if (ski3dCtx?.from === skiMap) map.once("load", () => { if (map === ski3d) glDrawZones(); });
+    return;
+  }
+  Object.entries(zoneGeo(ski3dCtx.layers.on.names !== false)).forEach(([id, data]) => ski3d.getSource(id).setData(data));
+  const img = zoneOnImagery(ski3d), col = img ? "#ffffff" : ZONE_GREY;
+  ["zone-hatch", "zone-edge"].forEach(id => ski3d.setPaintProperty(id, "line-color", col));
+  ski3d.setPaintProperty("zone-fill", "fill-color", col);
+  glZoneNames(ski3dCtx.layers.on.names !== false);
+}
+// The zones' names on the smooth map: each a marker lying on the ground (turning and tilting with it),
+// resized on every frame of a zoom (glSizeZoneNames, with the area names), so it never lags past the
+// zone's edge; white on imagery (style.css). Clicked, the zone's window (editZone); while outlining
+// a zone the click goes through to the map, as a corner.
+let skiGlZoneNames = [];
+function glZoneNames(on) {
+  skiGlZoneNames.forEach(({ m }) => m.remove());
+  skiGlZoneNames = [];
+  if (!on || !skiGlMain()) return;
+  allZones().filter(z => !z.drawing && isZone(z)).forEach(z => {
+    const el = document.createElement("div");
+    el.className = "zone-name";
+    el.innerHTML = `<span style="transform:translate(-50%,-50%) rotate(${zoneAngle(z)}deg)">${escHtml(zoneText(z))}</span>`;
+    el.addEventListener("click", e => {
+      if (skiPointPicker || skiAdding || skiPopupOpen || skiPanelLine) return; // a corner of a new zone, or a line's point
+      e.stopPropagation();
+      const saved = loadMapNames().find(n => n.id === z.id);
+      if (saved) editZone(saved);
+    });
+    const [lat, lon] = zoneCentre(z.ring);
+    const m = new maplibregl.Marker({ element: el, rotationAlignment: "map", pitchAlignment: "map" }).setLngLat([lon, lat]).addTo(ski3d);
+    skiGlZoneNames.push({ m, k: zoneFitK(z) });
+  });
+  glSizeZoneNames();
+}
+function glSizeZoneNames() {
+  if (!ski3d) return;
+  const zoom = ski3d.getZoom();
+  skiGlZoneNames.forEach(({ m, k }) => {
+    const span = m.getElement().firstElementChild, px = zoneSizeAt(k, zoom);
+    span.style.fontSize = `${px.toFixed(2)}px`;
+    span.style.visibility = px < 1.5 ? "hidden" : ""; // too small to be anything but a smudge
+  });
+}
+// The 2D (Leaflet) map's zones, into an area names layer's group (mapNamesLayer)
+function leafletZones(map, group) {
+  const img = zoneOnImagery(map), col = img ? "#ffffff" : ZONE_GREY;
+  allZones().forEach(z => {
+    if (z.drawing) {
+      if (map !== skiMap) return;
+      const ring = z.ring.length > 2 ? [...z.ring, z.ring[0]] : z.ring;
+      if (ring.length > 1) L.polyline(ring, { color: "#e64980", weight: 2, dashArray: "4 3", interactive: false }).addTo(group);
+      z.ring.forEach(p => L.circleMarker(p, { radius: 4, color: "#fff", weight: 1.5, fillColor: "#e64980", fillOpacity: 1, interactive: false }).addTo(group));
+      return;
+    }
+    if (!isZone(z)) return;
+    L.polygon(z.ring, { color: col, weight: 1.2, opacity: 0.5, dashArray: "4 3", fillColor: col, fillOpacity: 0.03, interactive: false }).addTo(group);
+    L.polyline(zoneHatch(z.ring, zoneHatchBearing(z)), { color: col, weight: 0.8, opacity: 0.14, interactive: false }).addTo(group);
+    const m = L.marker(zoneCentre(z.ring), { keyboard: false, zIndexOffset: -1000, rotateWithView: true,
+      icon: L.divIcon({ className: `zone-name${img ? " zone-name-img" : ""}`, iconSize: [0, 0], iconAnchor: [0, 0],
+        html: `<span style="transform:translate(-50%,-50%) rotate(${zoneAngle(z)}deg)">${escHtml(zoneText(z))}</span>` }) });
+    m.zoneK = zoneFitK(z); // how big its name can be and still fit inside it
+    m.on("click", () => {
+      if (map !== skiMap || skiPointPicker || skiAdding || skiPopupOpen || skiPanelLine) return;
+      const saved = loadMapNames().find(n => n.id === z.id);
+      if (saved) editZone(saved);
+    });
+    m.addTo(group);
+  });
+  sizeLeafletZones(map, group);
+}
+// `animate`: eased into the new size over Leaflet's zoom animation (zoomanim), as the area names are
+const sizeLeafletZones = (map, group, zoom = map.getZoom(), animate = false) => group.eachLayer(m => {
+  const span = m.zoneK != null && m.getElement()?.firstElementChild;
+  if (!span) return;
+  const px = zoneSizeAt(m.zoneK, zoom - 1); // Leaflet's zoom is the smooth map's + 1
+  span.style.transition = animate ? ZOOM_EASE : "none";
+  span.style.fontSize = `${px.toFixed(2)}px`;
+  span.style.visibility = px < 1.5 ? "hidden" : "";
+});
+const zoneDrawn = () => redrawMapNames();
+// Aa: outlining a new zone. Each tap on either map is a corner (skiPointPicker); the box at the top
+// says how many, with Undo, Done (from three corners) and Cancel
+function startZoneDraw() {
+  skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); setSkiAdding(false);
+  const ring = [];
+  zonePreview = { id: newId(), kind: "zone", text: "", ring, angle: 0, drawing: true };
+  const hint = document.createElement("div");
+  hint.className = "ski-add-hint zone-draw-hint";
+  hint.innerHTML = `<span class="zone-draw-say"></span> <button type="button" data-z="undo">Undo</button>
+    <button type="button" class="ski-save" data-z="done">Done</button> <button type="button" data-z="cancel">Cancel</button>`;
+  ["click", "dblclick", "mousedown", "touchstart", "pointerdown", "wheel"].forEach(t => hint.addEventListener(t, e => e.stopPropagation()));
+  skiOverlayHost().append(hint);
+  const picking = on => {
+    skiMap.getContainer().classList.toggle("ski-picking", on);
+    document.getElementById("ski-map-3d")?.classList.toggle("ski-picking", on);
+    document.querySelectorAll(".ski-name-btn a").forEach(b => b.setAttribute("aria-pressed", on));
+  };
+  const end = () => { hint.remove(); skiPointPicker = skiStopPicking = null; picking(false); };
+  const update = () => {
+    hint.querySelector(".zone-draw-say").textContent = ring.length < 3
+      ? `Tap round the area to outline it${ring.length ? ` (${ring.length} point${ring.length === 1 ? "" : "s"})` : ""}` : `${ring.length} points. Tap more, or Done`;
+    hint.querySelector('[data-z="done"]').disabled = ring.length < 3;
+    hint.querySelector('[data-z="undo"]').disabled = !ring.length;
+    zoneDrawn();
+  };
+  skiPointPicker = ll => { ring.push([Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))]); update(); };
+  skiStopPicking = () => { end(); zonePreview = null; zoneDrawn(); };
+  hint.addEventListener("click", e => {
+    const z = e.target.closest("[data-z]")?.dataset.z;
+    if (z === "undo") { ring.pop(); update(); }
+    if (z === "cancel") skiStopPicking();
+    if (z === "done" && ring.length >= 3) { end(); editZone({ ...zonePreview, drawing: false }, true); }
+  });
+  picking(true);
+  update();
+}
+// The window for a zone (new, just outlined, or saved): its name (two lines with Enter), and turning
+// it (it starts facing uphill at the zone's middle), shown on the map as they're changed
+function editZone(zone, isNew = false) {
+  const z = { id: zone.id, kind: "zone", text: zone.text || "", ring: zone.ring.map(p => [...p]), angle: zoneAngle(zone) };
+  zonePreview = z;
+  zoneDrawn();
+  let turned = !isNew; // a new zone's name faces uphill until it's turned by hand
+  const box = document.createElement("div");
+  box.className = "ski-pop ski-sheet-body";
+  box.innerHTML = `<section class="ski-sheet-part">
+      <b>${isNew ? "New area zone" : "Area zone"}</b>
+      <textarea class="fav-name map-name-text" rows="2" placeholder="Name (Enter for a new line)" aria-label="Zone name"></textarea>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${isNew ? "" : '<button type="button" class="fav-btn" data-go="remove">Remove</button>'}</div>
+      <span class="muted small map-name-note">${isNew ? "Turning the name to face uphill here…" : "The name faces uphill, to read looking up the slope."}</span>
+    </section>
+    <section class="ski-sheet-part">
+      <span class="muted small">Turn the name <b class="map-name-angle">${z.angle}°</b></span>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-turn="-1" aria-label="Turn left" title="Turn left">⟲</button>
+        <button type="button" class="fav-btn" data-turn="1" aria-label="Turn right" title="Turn right">⟳</button></div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="across">Face uphill</button><button type="button" class="fav-btn" data-go="flat">Level</button></div>
+    </section>`;
+  const text = box.querySelector("textarea"), angleLabel = box.querySelector(".map-name-angle"), note = box.querySelector(".map-name-note");
+  text.value = z.text;
+  text.addEventListener("input", () => { z.text = text.value.trim() ? text.value : ""; zoneDrawn(); });
+  const setAngle = a => { z.angle = a; angleLabel.textContent = `${a}°`; zoneDrawn(); };
+  const [clat, clon] = zoneCentre(z.ring);
+  const across = () => terrainAt(clat, clon).catch(() => null).then(t => {
+    if (t?.aspect == null) { note.textContent = "Couldn't find the slope here. Turn the name with ⟲ and ⟳."; return null; }
+    note.textContent = "The name faces uphill, to read looking up the slope.";
+    return mapNameUphill(t);
+  });
+  // A new zone's name turns to face uphill once the slope is found (Save waits for it, up to a few seconds)
+  const facing = isNew ? across().then(a => { if (a != null && !turned) setAngle(a); }) : Promise.resolve();
+  const sheet = skiSheet(box, () => { zonePreview = null; zoneDrawn(); });
+  box.addEventListener("click", e => {
+    const turn = e.target.closest("[data-turn]")?.dataset.turn, go = e.target.closest("[data-go]")?.dataset.go;
+    if (turn) { turned = true; setAngle(wrapAngle(z.angle + Number(turn) * ZONE_TURN_DEG)); }
+    if (go === "flat") { turned = true; setAngle(0); }
+    if (go === "across") across().then(a => { if (a != null) { turned = true; setAngle(a); } });
+    if (go === "save") {
+      const words = text.value.split("\n").map(s => s.trim()).filter(Boolean).join("\n");
+      if (!words) { text.focus(); text.placeholder = "Type a name first"; return; }
+      const btn = e.target.closest("[data-go]");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      if (!turned) btn.textContent = "Facing it uphill…";
+      Promise.race([facing, new Promise(ok => setTimeout(ok, 8000))]).then(() => {
+        const kept = { id: z.id, kind: "zone", text: words, ring: z.ring, angle: z.angle };
+        sheet.close();
+        saveMapNames([...loadMapNames().filter(x => x.id !== z.id), kept]);
+      });
+    }
+    if (go === "remove" && confirm(`Remove the zone "${z.text.replace(/\n/g, " ")}" from the map?`)) {
+      sheet.close();
+      saveMapNames(loadMapNames().filter(x => x.id !== z.id));
+    }
+  });
+  sheet.open();
+  if (isNew) setTimeout(() => text.focus(), 50);
+}
 function ski3dButton() {
   const ctl = L.control({ position: "bottomleft" });
   ctl.onAdd = () => {
@@ -3753,18 +4151,25 @@ function ski3dLines() {
     geometry: { type: "LineString", coordinates: skiPath(line).map(([lat, lon]) => [lon, lat]) },
   })) };
 }
-// Their names, in Ski lines mode (as on the 2D map): for each line a smoothed copy for its name to
-// follow (kind "label", skiLabelPath) and a point at its middle (kind "mid"), for a name that
-// doesn't fit along a short line. Kept apart from the lines, so a slow font download never holds
-// the lines back.
+// Their names: for each line a smoothed copy for its name to follow (kind "label", skiLabelPath); a
+// name that doesn't fit along its line isn't shown (skiGlNameLayers). Kept apart from the lines, so a
+// slow font download never holds the lines back. In every dot mode (the lines' own name boxes are left off; ski3dDraw), each in its line's colour,
+// a pale colour darkened so it reads (skiNameInk)
 function skiGlLabels() {
   const features = [];
-  if (skiDotMode === "lines") skiDrawnLines().filter(({ line }) => line.name).forEach(({ line }) => {
-    const smooth = skiLabelPath(skiPath(line).map(([lat, lon]) => [lon, lat]));
-    features.push({ type: "Feature", properties: { kind: "label", name: line.name }, geometry: { type: "LineString", coordinates: smooth } });
-    features.push({ type: "Feature", properties: { kind: "mid", name: line.name }, geometry: { type: "Point", coordinates: skiPathMiddle(smooth) } });
+  skiDrawnLines().filter(({ line }) => line.name).forEach(({ line, main }) => { // every drawn line, its marker shown or not
+    const smooth = skiLabelPath(skiPath(line).map(([lat, lon]) => [lon, lat])), color = skiNameInk(skiDotMode === "lines" ? SKI_LINE_BLUE : skiMarkHex(main));
+    features.push({ type: "Feature", properties: { kind: "label", name: line.name, color }, geometry: { type: "LineString", coordinates: smooth } });
   });
   return { type: "FeatureCollection", features };
+}
+// A line's colour for its name's letters: as it is, or darkened where it's too light to read on the
+// pale edge round the letters (the yellow of Moderate danger, a light grey)
+function skiNameInk(hex) {
+  if (!/^#[0-9a-f]{6}$/i.test(hex ?? "")) return "#1f4e8c";
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const light = 0.299 * r + 0.587 * g + 0.114 * b;
+  return light > 0.55 ? mixHex(hex, "#000000", Math.min(0.6, (light - 0.4) * 1.2)) : hex;
 }
 // A line's [lon, lat] corners every ~8 m, each averaged with its neighbours within ~40 m, twice (the
 // ends stay put): a zig-zag line's name then keeps in a steady row along it, as on the 2D map
@@ -3788,17 +4193,6 @@ function skiLabelPath(coords) {
   }
   return pts;
 }
-// The point halfway along a [lon, lat] path
-function skiPathMiddle(coords) {
-  if (coords.length < 2) return coords[0];
-  const seg = coords.slice(1).map((p, i) => Math.hypot(p[0] - coords[i][0], (p[1] - coords[i][1]) * 1.3));
-  let left = seg.reduce((a, d) => a + d, 0) / 2;
-  for (let i = 0; i < seg.length; i++) {
-    if (left <= seg[i]) { const t = seg[i] ? left / seg[i] : 0; return [coords[i][0] + (coords[i + 1][0] - coords[i][0]) * t, coords[i][1] + (coords[i + 1][1] - coords[i][1]) * t]; }
-    left -= seg[i];
-  }
-  return coords[coords.length - 1];
-}
 // A line clicked in 3D: its panel, as in 2D (openSkiPanel puts it over the 3D view)
 const ski3dOpenLine = id => skiOpeners.get(id)?.();
 function ski3dDraw() {
@@ -3806,15 +4200,27 @@ function ski3dDraw() {
   ski3d.getSource("ski-lines")?.setData((ski3dCtx?.lines ?? ski3dLines)()); // made with the lines, so only changes need this
   if (ski3dCtx?.from === skiMap) ski3d.getSource("ski-labels")?.setData(skiGlLabels());
   ski3dMarkers.forEach(m => m.remove());
-  ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line) && !skiDotHidden(line)).map(({ line, main }) => {
+  ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line) && !skiDotHidden(line)).flatMap(({ line, main }) => {
     const el = document.createElement("div");
     el.className = "ski3d-pin";
     const icon = skiMarkIcon(main, 16).options;
-    el.innerHTML = `${icon.html}<span class="ski3d-label">${escHtml(line.name)}</span>`;
-    el.addEventListener("click", e => { e.stopPropagation(); if (!skiPointPicker) ski3dOpenLine(line.id); });
+    // A line with a drawn route has its name written on it (skiGlLabels) on the smooth map, so no box
+    const boxed = !(ski3dCtx?.main && line.route?.length && line.name);
+    el.innerHTML = `${icon.html}${boxed ? `<span class="ski3d-label">${escHtml(line.name)}</span>` : ""}`;
+    const open = e => { e.stopPropagation(); if (!skiPointPicker) ski3dOpenLine(line.id); };
+    el.addEventListener("click", open);
     // Anchored at the dot's middle (below the weekend symbols, in that mode), the name hanging off to its right
-    return new maplibregl.Marker({ element: el, anchor: "left", offset: [-icon.iconAnchor[0], icon.iconSize[1] / 2 - icon.iconAnchor[1]] })
-      .setLngLat([line.lon, line.lat]).addTo(ski3d);
+    const at = { anchor: "left", offset: [-icon.iconAnchor[0], icon.iconSize[1] / 2 - icon.iconAnchor[1]] };
+    const pin = new maplibregl.Marker({ element: el, ...at }).setLngLat([line.lon, line.lat]).addTo(ski3d);
+    if (!icon.html.includes("ski-wx-days")) return [pin];
+    // Line sunny days, Line weekend and Line last storm: the weather strip on a marker of its own, in
+    // the same place, over every dot, name and area name (style.css); its place in the pin kept empty
+    el.classList.add("ski3d-wx-under");
+    const top = document.createElement("div");
+    top.className = "ski3d-wx-top";
+    top.innerHTML = icon.html;
+    top.addEventListener("click", open);
+    return [pin, new maplibregl.Marker({ element: top, ...at }).setLngLat([line.lon, line.lat]).addTo(ski3d)];
   });
 }
 // Moving around in 3D the way Google Earth does. MapLibre already matches it for most of this:
@@ -4038,6 +4444,16 @@ function glArrange() {
     [...corner.children].sort((a, b) => rank(a) - rank(b)).forEach(c => corner.append(c));
   });
 }
+// The camera kept at the height of the ground under the map's middle while the ground is raised.
+// MapLibre does this itself only for raised ground the map opened with; for ground raised later
+// (the smooth map's 3D button) the camera stays at sea level and ends up inside the mountain (all
+// ground up close, or only sky). So on every move, and when the map settles (heights come in), the
+// camera's ground height is set from the heights under the middle, the zoom kept.
+function glKeepGround() {
+  if (!ski3d?.getTerrain() || !ski3d.terrain) return;
+  const t = ski3d.transform, ground = ski3d.terrain.getElevationForLngLatZoom(ski3d.getCenter(), t.tileZoom);
+  if (Number.isFinite(ground) && Math.abs(ground - t.elevation) > 0.5) { t.elevation = ground; ski3d.triggerRepaint(); }
+}
 // 3D on (tilted, the ground raised) or off (flat, no tilting: two fingers or the right mouse button
 // only turn it)
 function glSetTilted(on, animate = true) {
@@ -4053,12 +4469,23 @@ function glSetTilted(on, animate = true) {
   if (on) {
     ski3d.setMaxPitch(80);
     ski3d.setTerrain({ source: "dem", exaggeration: 1.2 });
-    if (animate) ski3d.easeTo({ pitch: 60, duration: 1000 });
+    // The camera has to be up at the ground's height before tilting (glKeepGround), so once the
+    // heights under the middle are in (up to 3 s), it goes up, keeping the zoom, then it tilts
+    const map = ski3d, t0 = Date.now();
+    const ready = () => map.queryTerrainElevation(map.getCenter()) != null || Date.now() - t0 > 3000;
+    const raise = () => {
+      if (map !== ski3d || !ski3dCtx.tilted) return;
+      if (!ready()) { setTimeout(raise, 80); return; }
+      glKeepGround();
+      if (animate) map.easeTo({ pitch: 60, duration: 1000 });
+    };
+    raise();
     return;
   }
   ski3dCtx.lines = ski3dLines; // a previewed line's GPS tracks go
   ski3d.getSource("ski-lines")?.setData(ski3dLines());
-  const flat = () => { if (skiGlMain() && !ski3dCtx.tilted) { ski3d.setTerrain(null); ski3d.setMaxPitch(0); } };
+  // Flat again: no raised ground, and the camera back at sea level, as the flat map has it
+  const flat = () => { if (skiGlMain() && !ski3dCtx.tilted) { ski3d.setTerrain(null); ski3d.transform.elevation = 0; ski3d.setMaxPitch(0); ski3d.triggerRepaint(); } };
   if (animate && ski3d.getPitch() > 0) { ski3d.easeTo({ pitch: 0, duration: 600 }); ski3d.once("moveend", flat); } else flat();
 }
 // Area names on the smooth map: each a marker lying on the ground (turning and tilting with it),
@@ -4071,12 +4498,13 @@ function glNameMarker(n, draggable = false) {
   return new maplibregl.Marker({ element: el, draggable, rotationAlignment: "map", pitchAlignment: "map" }).setLngLat([n.lon, n.lat]).addTo(ski3d);
 }
 const glSizeName = (m, n) => { const span = m.getElement().firstElementChild; if (span) span.style.fontSize = `${mapNamePx(n, ski3d.getZoom() + 1).toFixed(1)}px`; };
-const glSizeMapNames = () => skiGlNames.forEach(({ m, n }) => glSizeName(m, n));
+const glSizeMapNames = () => { skiGlNames.forEach(({ m, n }) => glSizeName(m, n)); glSizeZoneNames(); }; // every frame of a zoom
 function glDrawMapNames() {
   skiGlNames.forEach(({ m }) => m.remove());
   skiGlNames = [];
+  glDrawZones(); // the area zones, drawn by the map itself
   if (!skiGlMain() || ski3dCtx.layers.on.names === false) return;
-  loadMapNames().filter(n => n.id !== skiGlNamesEditing).forEach(n => {
+  loadMapNames().filter(n => n.id !== skiGlNamesEditing && !isZone(n)).forEach(n => {
     const m = glNameMarker(n);
     m.getElement().addEventListener("click", e => {
       e.stopPropagation();
@@ -4148,22 +4576,25 @@ const skiGlWidth = edge => ["interpolate", ["linear"], ["zoom"], ...[10, 11, 12,
   const f = Math.min(1, 0.75 ** (14 - g)), w = base => { const line = Math.max(1, base * f); return edge ? line + Math.max(1, 1.5 * f) : line; };
   return [g, ["case", ["==", ["get", "bold"], true], w(2.5), ["==", ["get", "bold"], false], w(1.75), edge ? 5 : 2.5]];
 })];
-// The lines' names as on the 2D map: white with a dark edge, 11 px close in and smaller further out
-// (skiNamePx), once at each line's middle, again every SKI_NAME_EVERY_PX on long lines, and level at
-// the middle point of a line too short to write it along; MapLibre leaves out any that would overlap
+// The lines' names written on the lines themselves, like a trail's name on a paper map: in the line's
+// colour (skiNameInk) with a wide edge in the topo's pale cream, so the line looks broken around the
+// letters; 12 px close in and smaller further out. Always in the line: once at its middle whenever
+// the whole name fits along the line there (even over another label), else not at all (MapLibre
+// leaves out a name longer than the line at that zoom), and again every SKI_NAME_EVERY_PX on long
+// lines where that doesn't overlap anything
 const SKI_GL_FONTS = "https://fonts.openmaptiles.org/{fontstack}/{range}.pbf";
 const skiGlNameLayers = () => {
-  const text = { "text-field": ["get", "name"], "text-font": ["Open Sans Bold"], "text-letter-spacing": 0.02, "text-max-width": 100, "text-padding": 2,
-    "text-size": ["interpolate", ["linear"], ["zoom"], 9, 7, 10, 7.2, 11, 8, 12, 8.9, 13, 9.9, 14, 11] };
-  const paint = { "text-color": "#ffffff", "text-halo-color": "#0d2b45", "text-halo-width": 1.5 };
+  const text = { "text-field": ["get", "name"], "text-font": ["Open Sans Bold"], "text-letter-spacing": 0.04, "text-max-width": 100, "text-padding": 2,
+    "text-size": ["interpolate", ["linear"], ["zoom"], 9, 7.5, 10, 8, 11, 8.8, 12, 9.8, 13, 10.9, 14, 12, 16, 13] };
+  const paint = { "text-color": ["coalesce", ["get", "color"], "#1f4e8c"], "text-halo-color": "#f4f1e6",
+    "text-halo-width": ["interpolate", ["linear"], ["zoom"], 10, 1.8, 14, 2.6] };
   const along = { "text-max-angle": 50, "text-rotation-alignment": "map" };
-  // Placed top first, so the middle one wins, then the level one where that didn't fit, then the repeats
+  // Placed top first, so the middle one is placed first, then the repeats around it
   return [
     { id: "ski-name-repeat", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "label"],
       layout: { ...text, ...along, "symbol-placement": "line", "symbol-spacing": SKI_NAME_EVERY_PX }, paint },
-    { id: "ski-name-mid", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "mid"], layout: text, paint },
     { id: "ski-name", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "label"],
-      layout: { ...text, ...along, "symbol-placement": "line-center" }, paint },
+      layout: { ...text, ...along, "symbol-placement": "line-center", "text-allow-overlap": true }, paint },
   ];
 };
 
@@ -4308,10 +4739,15 @@ function ski3dSet(id, yes) {
   ski3dDrawBoxes();
   glSaveView();
 }
+// Whether a base map shows: the one picked, and the plain Topo under Topo high res while its slow
+// squares come in
+const TOPO_HR = "Topo high res";
+const glBaseShown = (n, picked) => n === picked || (picked === TOPO_HR && n === "Topo");
 function ski3dBase(name) {
   ski3dCtx.layers.base = name;
-  Object.keys(ski3dCtx.info.bases).forEach(n => ski3d.setLayoutProperty(`base-${n}`, "visibility", n === name ? "visible" : "none"));
+  Object.keys(ski3dCtx.info.bases).forEach(n => ski3d.setLayoutProperty(`base-${n}`, "visibility", glBaseShown(n, name) ? "visible" : "none"));
   ski3d.getContainer().classList.toggle("on-imagery", /satellite|Hybrid/i.test(name)); // light area names over imagery, as in 2D
+  glDrawZones(); // the zones white over imagery, grey over maps
   glSaveView();
 }
 // The Layers button, and its list once pressed: the base maps, then each layer
@@ -4421,6 +4857,8 @@ async function showSki3d(on, opts = {}) {
       skiZoneMarks.forEach(z => { z.gl?.remove(); delete z.gl; });
       skiGlNames.forEach(({ m }) => m.remove());
       skiGlNames = [];
+      skiGlZoneNames.forEach(({ m }) => m.remove());
+      skiGlZoneNames = [];
       skiPanelGl.forEach(m => m.remove());
       skiPanelGl = [];
       skiGlPopup?.remove();
@@ -4480,11 +4918,16 @@ async function showSki3d(on, opts = {}) {
         "ski-lines": { type: "geojson", data: ski3dCtx.lines() },
         "ski-labels": { type: "geojson", data: ofSkiMap ? skiGlLabels() : { type: "FeatureCollection", features: [] } }, // their names
         "ski-draft": { type: "geojson", data: { type: "FeatureCollection", features: [] } }, // a new line being made
+        ...(ofSkiMap ? zoneGlSources() : {}), // the area zones (zoneGlLayers)
       },
       layers: [
         { id: "sky", type: "background", paint: { "background-color": "#c9dcec" } },
-        ...Object.keys(info.bases).map(n => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(n === layers.base) })),
+        // (Topo high res is built square by square and slow, so the plain Topo shows under it, quick to
+        // load, and its squares fade in over it as they're ready: glBaseShown)
+        ...Object.keys(info.bases).map(n => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(glBaseShown(n, layers.base)),
+          ...(n === TOPO_HR ? { paint: { "raster-fade-duration": 700 } } : {}) })),
         ...tiled.map(o => ({ id: o.id, type: "raster", source: o.id, layout: shown(o.on), paint: { "raster-opacity": o.opacity } })),
+        ...(ofSkiMap ? zoneGlLayers() : []), // the area zones, under the lines
         { id: "ski-edge", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
           paint: { "line-color": "#141517", "line-width": skiGlWidth(true), "line-opacity": 0.45 } },
         { id: "ski-line", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
@@ -4579,6 +5022,8 @@ async function showSki3d(on, opts = {}) {
   }
   const names = () => div.classList.toggle("ski3d-labels-off", ski3d.getZoom() < 10);
   ski3d.on("zoom", names);
+  ski3d.on("move", glKeepGround); // the camera up with the raised ground (glKeepGround)
+  ski3d.on("idle", glKeepGround);
   names();
   if (ofSkiMap) ski3dDraw();
   // The drawn-in-3D layers that were on in 2D
@@ -4632,9 +5077,9 @@ function drawSkiLegend() {
           : skiDotMode === "lines"
           ? `<b>Ski lines</b><span><i class="ski-line-key" style="background:${SKI_LINE_BLUE}"></i>A drawn line, named along it</span>
             <span>${dot(SKI_LINE_BLUE)}A line with no drawn line</span><span class="muted">Click one for its forecast and avalanche danger</span>`
-          : `${skiDotMode === "weekend" ? `<b>Line weekend</b><span class="muted">Sat, then Sun, over each dot</span>
+          : `${skiDotMode === "weekend" ? `<b>Line weekend</b><span class="muted">Sat, then Sun; one forecast for lines within ${SKI_WX_AREA_MI} mi of each other</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · ☁️ Cloudy</span><span class="ski-wx-key">🌨️ Snow · ❄️ Heavy snow · 🌧️ Rain</span>`
-            : skiDotMode === "nextsun" ? `<b>Line sunny days</b><span class="muted">Each one in the next 7 days, over each dot</span>
+            : skiDotMode === "nextsun" ? `<b>Line sunny days</b><span class="muted">Each one in the next 7 days; one forecast for lines within ${SKI_WX_AREA_MI} mi of each other</span>
             <span class="ski-wx-key">☀️ Sunny · ⛅ Partly cloudy · – none in the forecast</span>`
             : skiDotMode === "laststorm" ? `<b>Line last storm</b><span class="muted">Each line's last storm: its dates and snow (inches) at its main point, over its danger dot</span>
             <span class="muted">– no storm in the last ${SKI_PAST_DAYS} days · model estimate</span>`
@@ -4987,6 +5432,12 @@ function setSkied(id, skied) {
 // (all its aspects and bands, as on its Ski Lines card), with its drawn line in the same color.
 // Clicking the marker opens its details in the side panel and shows the line's extra avalanche
 // spots, each colored by the danger for its own aspect and band; they hide again when it closes.
+// The classic map's pane for the lines' names: tooltips go over the markers by default (650 over
+// 600), which would cover the weather strips; this one sits just under the markers
+function skiNamePane() {
+  if (!skiMap.getPane("skiNames")) skiMap.createPane("skiNames").style.zIndex = 590;
+  return "skiNames";
+}
 function drawSkiMarkers() {
   if (!skiMarkers) return;
   skiMarkers.clearLayers();
@@ -4994,7 +5445,9 @@ function drawSkiMarkers() {
   skiOpeners.clear();
   skiMains.clear();
   ski3dSoon();
-  loadSkiLines().filter(l => l.id !== skiEditingId).forEach(l => {
+  const lines = loadSkiLines().filter(l => l.id !== skiEditingId);
+  const wxAreas = skiWxAreas(lines); // one forecast per area in Line weekend and Line sunny days
+  lines.forEach(l => {
     const linesMode = skiDotMode === "lines";
     const route = l.route?.length ? skiRoute(skiPath(l), skiMarkers, linesMode ? SKI_LINE_BLUE : undefined, () => main.skiOpen(), escHtml(l.name), linesMode) : null;
     if (route && linesMode && !skiGlMain()) skiNameAlong(skiPath(l), l.name, skiMarkers); // the smooth map writes its own (skiGlNameLayers)
@@ -5027,9 +5480,10 @@ function drawSkiMarkers() {
       if (go === "edit") { closeSkiPanel(); newSkiLine(L.latLng(l.lat, l.lon), l); }
       if (go === "remove" && confirm(`Remove the ski line "${l.name}"?`)) removeSkiLine(l.id);
     };
-    const look = { skiSkied: !!l.skied }; // until its danger comes in
+    const look = { skiSkied: !!l.skied, skiWxArea: wxAreas.get(l.id) }; // until its danger comes in
     const main = L.marker([l.lat, l.lon], { icon: skiMarkIcon(look, skiPinSize()), title: l.name })
-      .bindTooltip(escHtml(l.name), { permanent: true, direction: "right", offset: [10, 0], className: "ski-label" })
+      // (the names just under the markers, so the weather strips and dots are over every name; skiNamePane)
+      .bindTooltip(escHtml(l.name), { permanent: true, direction: "right", offset: [10, 0], className: "ski-label", pane: skiNamePane() })
       .on("click", () => {
         // In a group of markers (zoomed out), zoom in on the group; otherwise open the line
         if (main.skiGroup && skiMap.getZoom() < skiMap.getMaxZoom()) {
@@ -5044,8 +5498,9 @@ function drawSkiMarkers() {
     main.skiOpen = () => openSkiPanel(l, box, extras);
     skiOpeners.set(l.id, main.skiOpen);
     skiMains.set(l.id, { line: l, main });
-    // Weekend weather and Next sunny day: the line's days, once its forecast is in
-    if (SKI_WX_MODES.includes(skiDotMode)) skiLineDays(l).then(days => {
+    // Weekend weather and Next sunny day: the line's days, once its forecast is in; only for the
+    // line carrying its area's forecast (skiWxAreas), and none for lines off the map
+    if (SKI_WX_MODES.includes(skiDotMode) && wxAreas.get(l.id)) skiLineDays(l).then(days => {
       if (skiMains.get(l.id)?.main !== main) return; // the markers were drawn again meanwhile
       main.skiDays = days;
       main.setIcon(skiMarkIcon(main, skiPinSize()));
