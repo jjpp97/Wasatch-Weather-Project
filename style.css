@@ -502,6 +502,10 @@ body.map-mode footer { display: none; }
 .map-name-pad { display: grid; grid-template-columns: repeat(3, 40px); gap: 4px; }
 .map-name-pad .fav-btn { height: 34px; padding: 0; display: flex; align-items: center; justify-content: center; font-size: 1rem; }
 .map-name-text { resize: none; }
+/* Its size: a slider, and a box for any number of px */
+.map-name-grow { width: 100%; min-width: 160px; accent-color: #ff5c8a; margin: 4px 0; }
+.map-name-px-label { display: inline-flex; align-items: center; gap: 6px; }
+.map-name-px { width: 70px; padding: 4px 6px; font: inherit; font-size: 16px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
 /* + (new line) above 3D: pink while waiting for the tap that starts the line, with a hint at the top */
 .ski-add-btn a, .ski-add-3d button { display: flex; align-items: center; justify-content: center; color: #e8336a; } /* pink, unlike zoom's + */
 .ski-add-btn a[aria-pressed="true"], .ski-add-3d button[aria-pressed="true"] { background: #ff5c8a; color: #fff; }

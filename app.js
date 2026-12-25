@@ -3337,15 +3337,15 @@ function skiNameControl() {
 // Each name sits at a spot, turned to an angle, in the "zone caps" style (wide-spaced capitals, dark
 // on maps and white on imagery), and is pinned to the ground like a printed map's: written `size` px
 // tall at the zoom it was placed at (`zoom`), growing and shrinking with the map from there (up to
-// MAP_NAME_MAX_PX; under MAP_NAME_MIN_PX it hides). A new name starts facing uphill there (the tops of
+// MAP_NAME_MAX_PX; zoomed out, never smaller than MAP_NAME_MIN_PX, so always shown). A new name starts facing uphill there (the tops of
 // its letters up the slope, so it reads looking up it: mapNameUphill), and is moved and turned on the
 // map while it's edited: drag it to move it, drag the round handle at its end to turn it (any way
 // round), or nudge it with the arrow buttons. On the turning Ski Line Map the names turn with the
 // map, staying as they were set on the ground. The
 // names are the "Area names" layer on the maps (mapNamesLayer), kept in this browser and synced with
 // the lines (syncOnce), and changed on the Ski Line Map: click one to edit or remove it.
-const MAP_NAMES_KEY = "wasatch-map-names-v1", MAP_NAME_MIN_PX = 6, MAP_NAME_MAX_PX = 36;
-const MAP_NAME_SIZES = [["S", 10], ["M", 13], ["L", 16], ["XL", 21]];
+const MAP_NAMES_KEY = "wasatch-map-names-v1", MAP_NAME_MIN_PX = 7, MAP_NAME_MAX_PX = 36;
+const MAP_NAME_SLIDER = [6, 80]; // the size slider's ends (px); the box beside it takes any size
 const MAP_NAME_NUDGE_PX = 4, MAP_NAME_NUDGE_DEG = 3; // one press of a move or turn button
 const loadMapNames = () => { try { const n = JSON.parse(localStorage.getItem(MAP_NAMES_KEY)); return Array.isArray(n) ? n : []; } catch { return []; } };
 // Saves the names; an edit stamps changed ones with `updated`, notes removed ones, and syncs (as saveSkiLines)
@@ -3365,7 +3365,8 @@ const wrapAngle = a => { const r = ((((a + 180) % 360) + 360) % 360) - 180; retu
 // the slope with their tops pointing up it (the opposite way to the aspect), so someone below looking
 // up it reads them. Level on flat ground or with no aspect known.
 const mapNameUphill = t => (t?.aspect == null || (t.slope ?? 0) < 8 ? 0 : wrapAngle(t.aspect + 180));
-const mapNamePx = (n, zoom) => Math.min(MAP_NAME_MAX_PX, n.size * 2 ** (zoom - n.zoom));
+// Zoomed in past where it was set, a name grows no bigger than MAP_NAME_MAX_PX, or its own size if bigger
+const mapNamePx = (n, zoom) => Math.max(MAP_NAME_MIN_PX, Math.min(Math.max(MAP_NAME_MAX_PX, n.size), n.size * 2 ** (zoom - n.zoom))); // and no smaller than MAP_NAME_MIN_PX, so it always shows
 const mapNameIcon = n => L.divIcon({ className: "map-name", iconSize: [0, 0], iconAnchor: [0, 0],
   html: `<span style="transform:translate(-50%,-50%) rotate(${Number(n.angle) || 0}deg)">${escHtml(n.text || "Name")}</span>` });
 // `animate`: eased into its new size over Leaflet's zoom animation (zoomanim), else at once
@@ -3375,7 +3376,6 @@ const sizeMapName = (marker, n, zoom, animate = false) => {
   const px = mapNamePx(n, zoom);
   span.style.transition = animate ? ZOOM_EASE : "none";
   span.style.fontSize = `${px.toFixed(1)}px`;
-  span.style.visibility = px >= MAP_NAME_MIN_PX ? "" : "hidden";
 };
 const mapNameLayers = new Set();
 const redrawMapNames = () => mapNameLayers.forEach(g => g.draw());
@@ -3465,8 +3465,8 @@ function editMapName(latlng, existing = null) {
     </section>
     <section class="ski-sheet-part">
       <span class="muted small">Size <i>(at this zoom; it grows and shrinks with the map)</i></span>
-      <div class="ski-chips" data-kind="size">${MAP_NAME_SIZES.map(([label, px]) =>
-        `<button type="button" class="fav-btn ski-chip" data-value="${px}" aria-pressed="${px === shownSize()}">${label}</button>`).join("")}</div>
+      <input type="range" class="map-name-grow" min="${MAP_NAME_SLIDER[0]}" max="${Math.max(MAP_NAME_SLIDER[1], shownSize())}" step="1" value="${shownSize()}" aria-label="Size">
+      <label class="small map-name-px-label"><input type="number" class="map-name-px" min="${MAP_NAME_MIN_PX}" step="1" inputmode="numeric" value="${shownSize()}" aria-label="Size in pixels"> px <span class="muted">(type any size)</span></label>
     </section>`;
   const text = box.querySelector("textarea"), angleLabel = box.querySelector(".map-name-angle"), note = box.querySelector(".map-name-note");
   text.value = n.text;
@@ -3484,14 +3484,19 @@ function editMapName(latlng, existing = null) {
     return mapNameUphill(t);
   });
   if (!existing) across().then(a => { if (a != null && !turned) setAngle(a); });
-  box.querySelector(".ski-chips").addEventListener("click", e => {
-    const chip = e.target.closest(".ski-chip");
-    if (!chip) return;
-    box.querySelectorAll(".ski-chip").forEach(c => c.setAttribute("aria-pressed", c === chip));
-    n.size = Number(chip.dataset.value);
+  // Size: the slider, or any number typed in the box (the slider stretches to take a bigger one)
+  const grow = box.querySelector(".map-name-grow"), px = box.querySelector(".map-name-px");
+  const setSize = v => {
+    if (!Number.isFinite(v) || v < MAP_NAME_MIN_PX) return;
+    n.size = v;
     n.zoom = map.getZoom(); // that size as the map is now
+    grow.max = Math.max(MAP_NAME_SLIDER[1], Math.ceil(v));
+    if (document.activeElement !== grow) grow.value = v;
+    if (document.activeElement !== px) px.value = Math.round(v);
     show();
-  });
+  };
+  grow.addEventListener("input", () => setSize(Number(grow.value)));
+  px.addEventListener("input", () => setSize(Number(px.value)));
   const sheet = skiSheet(box, () => {
     preview.remove();
     handle.remove();
@@ -4217,7 +4222,7 @@ const skiRoute = (latlngs, layer, color = "#a3a5aa", open = null, name = "", bol
 // A line's name written along it (Ski lines), reading left to right, all names the same size and
 // repeated down long lines (fit): an unseen copy of the line, run west to east, carries the words
 // (SVG textPaths); they never take clicks (the line under them does).
-// The words follow a smoothed copy of the line (skiSmoothD), so on a zig-zag line the letters
+// The words follow a smoothed copy of the line (skiSmoothPts), so on a zig-zag line the letters
 // keep in a steady row along it instead of each tilting with every little bend.
 const SKI_NAME_SMOOTH_PX = 24; // how far each way, on screen, a point is averaged with its neighbours
 const SKI_NAME_EVERY_PX = 320; // on a long line, about how far apart on screen the name repeats
@@ -4227,15 +4232,15 @@ const SKI_NAME_MAX_PX = 11, SKI_NAME_MIN_PX = 7;
 // Leaflet's own zoom animation (a quarter second, eased), for words sized along with it
 const ZOOM_EASE = "font-size 0.25s cubic-bezier(0,0,0.25,1), stroke-width 0.25s cubic-bezier(0,0,0.25,1)";
 const skiNamePx = zoom => Math.max(SKI_NAME_MIN_PX, SKI_NAME_MAX_PX * Math.min(1, 0.9 ** (SKI_ROUTE_FULL_ZOOM - zoom)));
-function skiSmoothD(ring) {
-  if (!ring || ring.length < 2) return "";
-  // Points every 3 px along the line, so the averaging is even however the corners are spaced
+// A path's points every 3 px, each averaged with its neighbours within SKI_NAME_SMOOTH_PX (fewer near
+// the ends, which stay put), twice
+function skiSmoothPts(ring) {
+  if (!ring || ring.length < 2) return ring?.slice() ?? [];
   const even = [ring[0]];
   for (let i = 1; i < ring.length; i++) {
     const a = ring[i - 1], b = ring[i], len = a.distanceTo(b), n = Math.max(1, Math.ceil(len / 3));
     for (let k = 1; k <= n; k++) even.push(L.point(a.x + ((b.x - a.x) * k) / n, a.y + ((b.y - a.y) * k) / n));
   }
-  // Each point averaged with those within SKI_NAME_SMOOTH_PX of it (fewer near the ends, which stay put), twice
   const reach = Math.round(SKI_NAME_SMOOTH_PX / 3);
   let pts = even;
   for (let pass = 0; pass < 2; pass++) {
@@ -4246,60 +4251,187 @@ function skiSmoothD(ring) {
       return L.point(x / (2 * w + 1), y / (2 * w + 1));
     });
   }
-  return pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("");
+  return pts;
 }
+const skiPathD = pts => pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("");
+
+// ---- Where each name goes (layoutSkiNames) ----
+// Every line keeps its name, and the names are laid out together after each move of the map:
+// - Each name goes on the part of its line that's its own, away from where other lines run
+//   alongside or cross it (within SKI_NAME_SHARED_PX on screen), and off any name already placed.
+// - Shorter lines are placed first, as they have the fewest places to choose from.
+// - Long lines repeat their name about every SKI_NAME_EVERY_PX (each copy placed the same way, in
+//   its own stretch of the line).
+// - A line too short on screen for its name has the path its words follow carried on past its ends,
+//   straight on, so the name stays centred on the line however far the map is zoomed out.
+const SKI_NAME_SHARED_PX = 20, SKI_NAME_STEP_PX = 6; // (a little wider than the lines, so names keep clear of crossings)
+const skiNameEntries = new Set();
+const skiNameQueued = new Set();
+function queueSkiNameLayout(map) {
+  if (skiNameQueued.has(map)) return;
+  skiNameQueued.add(map);
+  requestAnimationFrame(() => { skiNameQueued.delete(map); layoutSkiNames(map); });
+}
+// The words' length at a size, measured once (the same in any SVG on the page)
+const skiNameWidths = new Map();
+function skiNameWidth(svgEl, name, size) {
+  const key = `${size.toFixed(1)}|${name}`;
+  if (!skiNameWidths.has(key)) {
+    const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    t.setAttribute("class", "ski-line-name");
+    t.style.fontSize = `${size.toFixed(1)}px`;
+    t.textContent = name;
+    svgEl.append(t);
+    skiNameWidths.set(key, t.getComputedTextLength());
+    t.remove();
+  }
+  return skiNameWidths.get(key);
+}
+function layoutSkiNames(map) {
+  const size = skiNamePx(map.getZoom());
+  const view = map.getBounds().pad(0.5);
+  const lines = [...skiNameEntries].filter(e => e.map === map).map(e => e.shape(size)).filter(Boolean);
+  // A grid of every line's points, to find where lines run near each other
+  const CELL = 16, cellOf = p => `${Math.floor(p.x / CELL)},${Math.floor(p.y / CELL)}`;
+  const nearby = (grid, p) => {
+    const cx = Math.floor(p.x / CELL), cy = Math.floor(p.y / CELL), out = [];
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) { const c = grid.get(`${cx + dx},${cy + dy}`); if (c) out.push(...c); }
+    return out;
+  };
+  const lineGrid = new Map();
+  lines.forEach((g, i) => g.pts.forEach((p, k) => {
+    if (k % 2) return; // every other point is plenty
+    const key = cellOf(p);
+    if (!lineGrid.has(key)) lineGrid.set(key, []);
+    lineGrid.get(key).push({ i, p });
+  }));
+  // For each line: which of its points lie on another line, as running totals for quick sums
+  lines.forEach((g, i) => {
+    g.sharedSum = [0];
+    g.pts.forEach(p => {
+      const shared = nearby(lineGrid, p).some(o => o.i !== i && o.p.distanceTo(p) <= SKI_NAME_SHARED_PX);
+      g.sharedSum.push(g.sharedSum[g.sharedSum.length - 1] + (shared ? 1 : 0));
+    });
+  });
+  // Names placed so far, as points along each, to keep the next ones off them
+  const nameGrid = new Map(), room = size * 1.1;
+  const nameHits = (pts, i) => pts.reduce((hits, p) => hits + (nearby(nameGrid, p).some(o => o.i !== i && o.p.distanceTo(p) <= room) ? 1 : 0), 0);
+  const claim = (pts, i) => pts.forEach(p => { const key = cellOf(p); if (!nameGrid.has(key)) nameGrid.set(key, []); nameGrid.get(key).push({ i, p }); });
+  // The points of a stretch of a line (its words, `need` px long, centred `at` px along it), every 4 px
+  const stretch = (g, at, need) => {
+    const out = [];
+    for (let d = at - need / 2; d <= at + need / 2; d += 4) out.push(g.pointAt(d));
+    return out;
+  };
+  [...lines.keys()].sort((a, b) => lines[a].length - lines[b].length).forEach(i => {
+    const g = lines[i];
+    if (!g.inView(view)) { g.entry.draw(g, [], size); return; }
+    const need = g.need, len = g.length;
+    if (len < need + 10) { // too short: once, in the middle (its path carried on past its ends)
+      const at = len / 2 + g.lead;
+      claim(stretch(g, at, need), i);
+      g.entry.draw(g, [at], size);
+      return;
+    }
+    const n = Math.max(1, Math.floor(len / Math.max(SKI_NAME_EVERY_PX, need + 60)));
+    const picks = [];
+    for (let k = 0; k < n; k++) {
+      // Within this copy's stretch of the line, the place with least shared line and fewest names
+      // in the way, nearest the stretch's middle when it's a tie
+      const lo = Math.max(need / 2 + 5, (k * len) / n + need / 2), hi = Math.min(len - need / 2 - 5, ((k + 1) * len) / n - need / 2);
+      const mid = ((k + 0.5) * len) / n;
+      let best = null;
+      for (let at = Math.min(lo, mid); at <= Math.max(hi, mid); at += SKI_NAME_STEP_PX) {
+        const a = Math.round((at - need / 2) / 3), b = Math.round((at + need / 2) / 3);
+        const sharedShare = (g.sharedSum[Math.min(b, g.pts.length)] - g.sharedSum[Math.max(0, a)]) / Math.max(1, b - a);
+        const hits = nameHits(stretch(g, at + g.lead, need), i);
+        const score = hits * 100 + sharedShare * 20 + Math.abs(at - mid) / len;
+        if (!best || score < best.score) best = { at, score };
+      }
+      const at = (best?.at ?? mid) + g.lead;
+      claim(stretch(g, at, need), i);
+      picks.push(at);
+    }
+    g.entry.draw(g, picks, size);
+  });
+}
+
+// A line's name written along it (Ski lines), reading left to right, all names the same size at a
+// zoom (skiNamePx) and placed together (layoutSkiNames): an unseen copy of the line carries the words
+// (SVG textPaths); they never take clicks (the line under them does). The words follow a smoothed copy
+// of the line (skiSmoothPts), so on a zig-zag line the letters keep in a steady row along it instead
+// of each tilting with every little bend.
 function skiNameAlong(latlngs, name, layer) {
   const pts = latlngs[0][1] <= latlngs[latlngs.length - 1][1] ? latlngs : [...latlngs].reverse();
   const guide = L.polyline(pts, { opacity: 0, weight: 1, interactive: false });
   const svg = "http://www.w3.org/2000/svg";
-  let texts = [], map = null, smooth = null, id = "";
-  // One copy of the name, centred `at` px along the smoothed line
-  const copy = (at, size) => {
-    const text = document.createElementNS(svg, "text");
-    text.setAttribute("class", "ski-line-name");
-    text.style.fontSize = `${size.toFixed(1)}px`;
-    text.style.strokeWidth = `${Math.max(1.5, size / 3.7).toFixed(1)}px`; // the dark edge thinner with the letters
-    text.setAttribute("dy", "0.35em");
-    const along = document.createElementNS(svg, "textPath");
-    along.setAttribute("href", `#${id}`);
-    along.setAttribute("startOffset", at.toFixed(1));
-    along.setAttribute("text-anchor", "middle");
-    along.textContent = name;
-    text.append(along);
-    return text;
-  };
-  // Every name the same size at a zoom (skiNamePx): SKI_NAME_MAX_PX at most, smaller as the map zooms
-  // out with the lines. The name is written once in the middle of a line just long enough for it,
-  // and again every SKI_NAME_EVERY_PX or so down a longer one (the copies spread evenly); a line too
-  // short on screen for the name has none.
+  let texts = [], map = null, smooth = null, id = "", flipped = false, drawnZoom = null;
   // Whether the line's west end shows right of its east end (the map turned past sideways), when the
   // words are run the other way along it so they still read left to right
   const backwards = () => {
     const ll = guide.getLatLngs();
     return map.latLngToContainerPoint(ll[0]).x > map.latLngToContainerPoint(ll[ll.length - 1]).x;
   };
-  let flipped = false;
-  const fit = () => {
-    if (!smooth || !guide._path) return;
-    flipped = backwards();
-    const ring = guide._rings?.[0];
-    smooth.setAttribute("d", skiSmoothD(ring && flipped ? [...ring].reverse() : ring)); // the line as now drawn on screen, smoothed
-    texts.forEach(t => t.remove());
-    const size = skiNamePx(map.getZoom()), first = copy(0, size);
-    smooth.after(first);
-    const need = first.getComputedTextLength(), length = smooth.getTotalLength();
-    first.remove();
-    const n = need > 0 && length >= need + 10 ? Math.max(1, Math.floor(length / Math.max(SKI_NAME_EVERY_PX, need + 60))) : 0;
-    texts = Array.from({ length: n }, (_, k) => copy(((k + 0.5) * length) / n, size));
-    smooth.after(...texts);
-    drawnZoom = map.getZoom();
+  const entry = {
+    get map() { return map; },
+    // The line as now drawn on screen, smoothed and run left to right, for layoutSkiNames: its points,
+    // length, the words' length at `size`, and a point any distance along it (past its ends, straight on)
+    shape(size) {
+      if (!smooth || !guide._path || !guide._rings?.[0]?.length) return null;
+      flipped = backwards();
+      const ring = guide._rings[0];
+      const line = skiSmoothPts(flipped ? [...ring].reverse() : ring);
+      const cum = [0];
+      for (let i = 1; i < line.length; i++) cum.push(cum[i - 1] + line[i - 1].distanceTo(line[i]));
+      const length = cum[cum.length - 1], need = skiNameWidth(smooth.ownerSVGElement, name, size);
+      // Too short for the words: the path carried on straight past both ends, `lead` px before its start
+      let path = line, lead = 0;
+      if (length < need + 10) {
+        lead = (need + 10 - length) / 2 + 6;
+        const a = line[0], b = line[line.length - 1];
+        const dirOf = (p, q) => { const d = p.distanceTo(q) || 1; return L.point((q.x - p.x) / d, (q.y - p.y) / d); };
+        const start = line.length > 1 ? dirOf(line[Math.min(3, line.length - 1)], a) : L.point(-1, 0);
+        const end = line.length > 1 ? dirOf(line[Math.max(0, line.length - 4)], b) : L.point(1, 0);
+        path = [a.add(start.multiplyBy(lead)), ...line, b.add(end.multiplyBy(lead))];
+      }
+      const pointAt = d => { // on the line itself, `d` px along it (clamped to its ends)
+        d = Math.max(0, Math.min(length, d - lead));
+        let i = 1;
+        while (i < cum.length - 1 && cum[i] < d) i++;
+        const span = cum[i] - cum[i - 1] || 1, t = (d - cum[i - 1]) / span;
+        return line.length > 1 ? L.point(line[i - 1].x + (line[i].x - line[i - 1].x) * t, line[i - 1].y + (line[i].y - line[i - 1].y) * t) : line[0];
+      };
+      const inView = view => guide.getBounds().intersects(view);
+      return { entry, pts: line, length, need, lead, path, pointAt, inView };
+    },
+    // The words at these distances along the path (from layoutSkiNames)
+    draw(g, offsets, size) {
+      if (!smooth) return;
+      smooth.setAttribute("d", skiPathD(g.path));
+      texts.forEach(t => t.remove());
+      texts = offsets.map(at => {
+        const text = document.createElementNS(svg, "text");
+        text.setAttribute("class", "ski-line-name");
+        text.style.fontSize = `${size.toFixed(1)}px`;
+        text.style.strokeWidth = `${Math.max(1.5, size / 3.7).toFixed(1)}px`; // the dark edge thinner with the letters
+        text.setAttribute("dy", "0.35em");
+        const along = document.createElementNS(svg, "textPath");
+        along.setAttribute("href", `#${id}`);
+        along.setAttribute("startOffset", at.toFixed(1));
+        along.setAttribute("text-anchor", "middle");
+        along.textContent = name;
+        text.append(along);
+        return text;
+      });
+      if (texts.length) smooth.after(...texts);
+      drawnZoom = map.getZoom();
+    },
   };
   // While zooming, the words go smoothly to their new size instead of jumping once it's done. Leaflet
   // stretches the drawn lines (and these words with them) to the new zoom, by 2 ** (zoom change), so
   // the letters are set to the new size divided by that stretch, which shows them at the new size:
   // eased over the zoom's quarter second when it's animated (buttons, double-tap, the wheel), or
-  // straight away as fingers pinch. fit then draws them afresh at the new zoom.
-  let drawnZoom = null;
+  // straight away as fingers pinch. They're laid out afresh once the zoom ends.
   const live = (zoom, animate) => {
     if (drawnZoom == null || !texts.length) return;
     const stretch = 2 ** (zoom - drawnZoom), size = skiNamePx(zoom);
@@ -4309,9 +4441,10 @@ function skiNameAlong(latlngs, name, layer) {
       t.style.strokeWidth = `${(Math.max(1.5, size / 3.7) / stretch).toFixed(2)}px`;
     });
   };
+  const relayout = () => queueSkiNameLayout(map); // after a move or zoom, once Leaflet has drawn the lines anew
   const onZoomAnim = e => live(e.zoom, true);
   const onPinch = () => { if (!map._animatingZoom) live(map.getZoom(), false); };
-  const onTurn = () => { if (backwards() !== flipped) fit(); }; // the map turned: the words turned round if they'd read upside down
+  const onTurn = () => { if (backwards() !== flipped) relayout(); }; // the map turned: the words turned round if they'd read upside down
   guide.on("add", () => {
     map = guide._map;
     id = `ski-name-${L.stamp(guide)}`;
@@ -4320,15 +4453,18 @@ function skiNameAlong(latlngs, name, layer) {
     smooth.setAttribute("fill", "none");
     smooth.setAttribute("stroke", "none");
     guide._path.after(smooth);
-    fit();
-    map.on("moveend", fit); // after a zoom, once Leaflet has drawn the lines at the new size (zoomend is too soon)
+    skiNameEntries.add(entry);
+    relayout();
+    map.on("moveend", relayout);
     map.on("zoomanim", onZoomAnim);
     map.on("zoom", onPinch);
     map.on("rotate", onTurn);
   });
   guide.on("remove", () => {
+    skiNameEntries.delete(entry);
     texts.forEach(t => t.remove()); texts = []; smooth?.remove(); smooth = null;
-    map?.off("moveend", fit); map?.off("zoomanim", onZoomAnim); map?.off("zoom", onPinch); map?.off("rotate", onTurn);
+    map?.off("moveend", relayout); map?.off("zoomanim", onZoomAnim); map?.off("zoom", onPinch); map?.off("rotate", onTurn);
+    if (map) queueSkiNameLayout(map); // the others may move into the room it leaves
   });
   return guide.addTo(layer);
 }
