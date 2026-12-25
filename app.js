@@ -3447,7 +3447,7 @@ function editMapName(latlng, existing = null) {
   const shownSize = () => Math.round(mapNamePx(n, map.getZoom()));
   box.innerHTML = `<section class="ski-sheet-part">
       <b>${existing ? "Area name" : "New area name"}</b>
-      <textarea class="fav-name map-name-text" rows="2" maxlength="60" placeholder="Name (Enter for a second line)" aria-label="Area name"></textarea>
+      <textarea class="fav-name map-name-text" rows="2" placeholder="Name (Enter for a new line)" aria-label="Area name"></textarea>
       <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${existing ? '<button type="button" class="fav-btn" data-go="remove">Remove</button>' : ""}</div>
       <span class="muted small map-name-note">${existing ? "Drag the name to move it, and its round handle to turn it." : "Turning it to face uphill here…"}</span>
     </section>
@@ -3512,7 +3512,7 @@ function editMapName(latlng, existing = null) {
     if (go === "flat") { turned = true; setAngle(0); }
     if (go === "across") across().then(a => { if (a != null) setAngle(a); });
     if (go === "save") {
-      const words = text.value.split("\n").map(s => s.trim()).filter(Boolean).slice(0, 2).join("\n");
+      const words = text.value.split("\n").map(s => s.trim()).filter(Boolean).join("\n"); // any length, any number of lines
       if (!words) { text.focus(); text.placeholder = "Type a name first"; return; }
       n.text = words;
       sheet.close();
@@ -4715,7 +4715,7 @@ function newSkiLine(latlng, existing = null) {
     `<button type="button" class="fav-btn ski-chip" data-value="${value}" aria-pressed="false">${label}</button>`).join("")}</div>`;
   box.innerHTML = `<section class="ski-sheet-part">
       <b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
-      <input class="fav-name" type="text" maxlength="60" placeholder="Name this line" aria-label="Name this line">
+      <input class="fav-name" type="text" placeholder="Name this line" aria-label="Name this line">
       <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${existing ? ""
         : '<button type="button" class="fav-btn ski-just-forecast" data-go="forecast" title="No line: just the weather forecast for this spot">Just forecast point</button>'}<span class="ski-pick-tools" hidden></span></div>
     </section>
