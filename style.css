@@ -548,6 +548,16 @@ body.map-mode footer { display: none; }
   text-shadow: 0 0 1px rgba(244, 241, 230, 0.8), 0 0 2px rgba(244, 241, 230, 0.6); }
 .zone-name-img span, #ski-map-3d.on-imagery .zone-name span { color: rgba(255, 255, 255, 0.8); text-shadow: 0 0 2px rgba(20, 21, 23, 0.7); }
 #ski-map-3d .maplibregl-marker.zone-name { z-index: 0; } /* under the lines' markers, as the area names are */
+/* The lines' names on the smooth map, locked along the lines (skiGlNamesDraw): small, in the line's colour, a pale cream edge */
+.ski-gl-names { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.ski-gl-names path { fill: none; stroke: none; }
+.ski-gl-names text { font: 700 10px var(--body); letter-spacing: 0.04em; paint-order: stroke; stroke: #f4f1e6; stroke-linejoin: round; }
+.ski-gl-names .ski-gl-measure { visibility: hidden; }
+/* A peak's name in the air above it in 3D (glPeaks): a small pale label on a thin stem standing on the summit */
+#ski-map-3d .maplibregl-marker.ski3d-peak { z-index: 0; pointer-events: none; display: flex; flex-direction: column; align-items: center; transition: opacity .2s; }
+.ski3d-peak span { font: 600 11px/1.3 var(--body); color: #2b2f33; background: rgba(250, 250, 247, 0.85); padding: 1px 6px; border-radius: 3px;
+  white-space: nowrap; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); }
+.ski3d-peak i { display: block; width: 1px; height: 24px; background: rgba(43, 47, 51, 0.65); }
 .ski-import-float { position: absolute; z-index: 1000; top: calc(var(--map-top, 80px) + 4px); left: 50%; transform: translateX(-50%);
   width: min(460px, calc(100% - 24px)); max-height: 40vh; overflow: auto; padding: 10px 12px; background: var(--card); color: var(--text);
   border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); }

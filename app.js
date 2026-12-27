@@ -1663,15 +1663,16 @@ function addTopoProtocol() {
     return g.getImageData(0, 0, size, size);
   };
   // The plain Topo without its boundary lines, and the lines alone: wtforest://clean/{z}/{x}/{y}, wtforest://lines/...
-  maplibregl.addProtocol("wtforest", async params => {
-    const [mode, z, x, y] = params.url.replace("wtforest://", "").split("/");
+  maplibregl.addProtocol("wtforest", params => glTileData(params.url));
+  maplibregl.addProtocol("wttopo", params => glTileData(params.url));
+  glTileMakers.wtforest = async url => {
+    const [mode, z, x, y] = url.replace("wtforest://", "").split("/");
     const c = await forestLinesTile(TOPO_TILE.replace("{z}", z).replace("{y}", y).replace("{x}", x), mode);
     if (!c) throw new Error("tile");
-    const blob = await new Promise(ok => c.toBlob(ok, "image/png"));
-    return { data: await blob.arrayBuffer() };
-  });
-  maplibregl.addProtocol("wttopo", async params => {
-    const [z, x, y] = params.url.replace("wttopo://", "").split("/").map(Number), c = { z, x, y }, size = 256;
+    return new Promise(ok => c.toBlob(ok, "image/png"));
+  };
+  glTileMakers.wttopo = async url => {
+    const [z, x, y] = url.replace("wttopo://", "").split("/").map(Number), c = { z, x, y }, size = 256;
     const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
     const [topo, soft, glow] = await Promise.all([
       picture(TOPO_TILE.replace("{z}", z).replace("{y}", y).replace("{x}", x)),
@@ -1698,10 +1699,22 @@ function addTopoProtocol() {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = size;
     canvas.getContext("2d").putImageData(out, 0, 0);
-    const blob = await new Promise(ok => canvas.toBlob(ok, "image/png"));
-    return { data: await blob.arrayBuffer() };
-  });
+    return new Promise(ok => canvas.toBlob(ok, "image/png"));
+  };
 }
+// The built squares kept (the last GL_TILE_KEEP), so one fetched ahead (glAheadPlan), or seen again,
+// isn't built twice: url -> its PNG, being made or made
+const GL_TILE_KEEP = 400, glTiles = new Map(), glTileMakers = {};
+function glTileBlob(url) {
+  let p = glTiles.get(url);
+  if (p) { glTiles.delete(url); glTiles.set(url, p); return p; } // now the newest
+  p = glTileMakers[url.split(":")[0]](url).then(b => { if (!b) throw new Error("tile"); return b; });
+  p.catch(() => glTiles.delete(url));
+  glTiles.set(url, p);
+  while (glTiles.size > GL_TILE_KEEP) glTiles.delete(glTiles.keys().next().value);
+  return p;
+}
+const glTileData = async url => ({ data: await (await glTileBlob(url)).arrayBuffer() });
 // `between`, if given, adds a control of the caller's between the layer switcher and + / −
 // leaflet-rotate gives every map a compass and turning by default; only the Ski Line Map turns (topoMap)
 L.Map.mergeOptions({ rotateControl: false, shiftKeyRotate: false, pitchDrag: false, touchRotate: false, touchPitch: false });
@@ -1730,8 +1743,19 @@ function topoMap(elId, viewKey, between = null) {
   });
   // Hi-res satellite: Esri's World Imagery, much sharper than the National Map's in places (the
   // Wasatch among them), with detail to zoom 19. Free to load; Esri's terms ask for its credit shown.
+  // Hybrid: Esri's sharp imagery (as Hi-res satellite) with Esri's roads and place names over it (the
+  // National Map's own imagery-and-topo was retired). The smooth map draws its own roads, trails and
+  // names over the imagery instead (glVectorLayers)
+  const ESRI_IMAGERY = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+  const esriRef = s => L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Reference/${s}/MapServer/tile/{z}/{y}/{x}`, {
+    maxNativeZoom: 19, maxZoom: 19, attribution: 'Roads and names: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>' });
+  const hybrid = L.layerGroup([
+    L.tileLayer(ESRI_IMAGERY, { maxNativeZoom: 19, maxZoom: 19, keepBuffer: 4, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics' }),
+    esriRef("World_Transportation"), esriRef("World_Boundaries_and_Places")]);
+  hybrid.url3d = ESRI_IMAGERY;
+  hybrid.options.maxNativeZoom = 19; // (its detail, for the smooth map: layers3d's baseMax)
   const bases = {
-    Hybrid: usgs("USGSImageryTopo", "Imagery and topo"),
+    Hybrid: hybrid,
     Satellite: usgs("USGSImageryOnly", "Imagery"),
     "Hi-res satellite": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
       maxNativeZoom: 19, maxZoom: 19, keepBuffer: 4, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics',
@@ -1743,7 +1767,7 @@ function topoMap(elId, viewKey, between = null) {
       attribution: 'Topo: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>' }),
     "Topo high res": detailTopo(),
   };
-  bases.Topo.url3d = "wtforest://clean/{z}/{x}/{y}";
+  bases.Topo.url3d = "vector:topo"; // the smooth map's Topo is a vector map (glVectorLayers); this one's the classic map's
   // Hi-res satellite opens first; a map left on another base before it existed moves to it once
   // (`hires` marks the views saved since), then keeps whatever is picked
   if (!view.hires) view.base = "Hi-res satellite";
@@ -1867,15 +1891,17 @@ function topoMap(elId, viewKey, between = null) {
   // Every layer, in the 2D order (bottom to top), whether it's on, and how 3D draws it: raster tiles,
   // or "sun" / "hours" / "avy", which the 3D view draws itself. Recent satellite only once a pass is picked.
   const byId = { sat, forest, contours, slope, aspect, sun, hours: sunHours, avy, snotel, names: areaNames };
+  // (MapLibre's maps have one Topo, the vector one, sharp at every zoom, so Topo high res isn't
+  // among them: picked here, they open on Topo; and their contour lines are vector ones too)
+  const gl = n => n !== TOPO_HR;
   map.layers3d = () => ({
-    base,
-    bases: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.url3d ?? l._url])), // Topo's built square by square (detailTopo)
-    baseMax: Object.fromEntries(Object.entries(bases).map(([name, l]) => [name, l.options?.maxNativeZoom ?? 16])), // how far each has detail
+    base: base === TOPO_HR ? "Topo" : base,
+    bases: Object.fromEntries(Object.entries(bases).filter(([name]) => gl(name)).map(([name, l]) => [name, l.url3d ?? l._url])),
+    baseMax: Object.fromEntries(Object.entries(bases).filter(([name]) => gl(name)).map(([name, l]) => [name, l.options?.maxNativeZoom ?? 16])), // how far each has detail
     overlays: [
       { id: "sat", name: "Recent satellite", tiles: sat.template3d(), maxzoom: 12, opacity: 1 },
       { id: "forest", name: "Forest boundaries", tiles: "wtforest://lines/{z}/{x}/{y}", maxzoom: 16, opacity: 1 },
-      { id: "contours", name: "Contour lines", opacity: 0.3, minzoom: 10,
-        tiles: exportTiles("https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export", { size: "256,256", format: "png32", transparent: true }) },
+      { id: "contours", name: "Contour lines", kind: "contours" }, // vector, worked out from the ground's heights (glVectorLayers)
       ...[[SLOPE_RULE, "slope", "Slope angle"], [ASPECT_RULE, "aspect", "Slope aspect"]].map(([rule, id, name]) => ({
         id, name, opacity: 0.45, minzoom: 12, tiles: exportTiles(elevation, { size: "512,512", format: "png32", noData: 0, renderingRule: rule }) })),
       { id: "sun", name: "Sun and shade", kind: "sun", opacity: 0.6 },
@@ -1888,7 +1914,8 @@ function topoMap(elId, viewKey, between = null) {
   // Back from 3D: its base map and layers, as they were left there, and the sun layers drawn for
   // the day and time picked there
   map.apply3d = (baseName, on) => {
-    if (baseName !== base && bases[baseName]) { map.removeLayer(bases[base]); bases[baseName].addTo(map); base = baseName; imagery(); }
+    const same = baseName === base || (baseName === "Topo" && base === TOPO_HR); // (the smooth maps' Topo stands for both)
+    if (!same && bases[baseName]) { map.removeLayer(bases[base]); bases[baseName].addTo(map); base = baseName; imagery(); }
     Object.entries(on).forEach(([id, yes]) => { const l = byId[id]; if (l && yes !== map.hasLayer(l)) (yes ? l.addTo(map) : map.removeLayer(l)); });
     sun.refresh();
     sunHours.refresh();
@@ -3492,9 +3519,12 @@ function skiLocateControl() {
 // MapLibre is only downloaded the first time 3D is opened.
 const MAPLIBRE = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl";
 let ski3d = null, ski3dMarkers = [], ski3dTimer = null, maplibreLoading = null;
+// (then maplibre-contour, for the vector Topo's contour lines: without it the map goes on without them)
+const MAPLIBRE_CONTOUR = "https://unpkg.com/maplibre-contour@0.1.0/dist/index.min.js";
 const loadMapLibre = () => maplibreLoading ??= new Promise((ok, fail) => {
   const css = Object.assign(document.createElement("link"), { rel: "stylesheet", href: `${MAPLIBRE}.css` });
-  const js = Object.assign(document.createElement("script"), { src: `${MAPLIBRE}.js`, onload: ok,
+  const contour = () => document.head.append(Object.assign(document.createElement("script"), { src: MAPLIBRE_CONTOUR, onload: ok, onerror: ok }));
+  const js = Object.assign(document.createElement("script"), { src: `${MAPLIBRE}.js`, onload: contour,
     onerror: () => { maplibreLoading = null; js.remove(); fail(new Error("MapLibre didn't load")); } });
   document.head.append(css, js);
 });
@@ -4152,8 +4182,7 @@ function ski3dLines() {
   })) };
 }
 // Their names: for each line a smoothed copy for its name to follow (kind "label", skiLabelPath); a
-// name that doesn't fit along its line isn't shown (skiGlNameLayers). Kept apart from the lines, so a
-// slow font download never holds the lines back. In every dot mode (the lines' own name boxes are left off; ski3dDraw), each in its line's colour,
+// name that doesn't fit along its line isn't shown (skiGlNamesDraw). In every dot mode (the lines' own name boxes are left off; ski3dDraw), each in its line's colour,
 // a pale colour darkened so it reads (skiNameInk)
 function skiGlLabels() {
   const features = [];
@@ -4198,7 +4227,7 @@ const ski3dOpenLine = id => skiOpeners.get(id)?.();
 function ski3dDraw() {
   if (!ski3d) return;
   ski3d.getSource("ski-lines")?.setData((ski3dCtx?.lines ?? ski3dLines)()); // made with the lines, so only changes need this
-  if (ski3dCtx?.from === skiMap) ski3d.getSource("ski-labels")?.setData(skiGlLabels());
+  if (ski3dCtx?.from === skiMap) skiGlNamesSet(skiGlLabels()); // their names, locked along them
   ski3dMarkers.forEach(m => m.remove());
   ski3dMarkers = [...skiMains.values()].filter(({ line }) => skiPinShown(line) && !skiDotHidden(line)).flatMap(({ line, main }) => {
     const el = document.createElement("div");
@@ -4447,12 +4476,236 @@ function glArrange() {
 // The camera kept at the height of the ground under the map's middle while the ground is raised.
 // MapLibre does this itself only for raised ground the map opened with; for ground raised later
 // (the smooth map's 3D button) the camera stays at sea level and ends up inside the mountain (all
-// ground up close, or only sky). So on every move, and when the map settles (heights come in), the
-// camera's ground height is set from the heights under the middle, the zoom kept.
+// ground up close, or only sky). So before tilting the camera's ground height is set from the heights
+// under the middle, the zoom kept. After that it's held still while the map moves (changed mid-zoom,
+// the view lurched by the ground's rise and fall under the middle, up to ~180 m a frame) and worked
+// out again once a move ends, keeping the camera where it is (as MapLibre does itself)
 function glKeepGround() {
-  if (!ski3d?.getTerrain() || !ski3d.terrain) return;
+  if (!ski3d?.getTerrain() || !ski3d.terrain || ski3d.isMoving()) return;
   const t = ski3d.transform, ground = ski3d.terrain.getElevationForLngLatZoom(ski3d.getCenter(), t.tileZoom);
-  if (Number.isFinite(ground) && Math.abs(ground - t.elevation) > 0.5) { t.elevation = ground; ski3d.triggerRepaint(); }
+  if (!Number.isFinite(ground) || Math.abs(ground - t.elevation) < 1) return;
+  if (!t.elevation || ski3d.getPitch() < 1) { t.elevation = ground; ski3d.triggerRepaint(); return; } // not tilted yet: unseen
+  const was = { zoom: t.zoom, center: t.center, elevation: t.elevation };
+  t.recalculateZoom(ski3d.terrain);
+  if (!Number.isFinite(t.zoom) || Math.abs(t.zoom - was.zoom) > 1.5) { t.zoom = was.zoom; t.center = was.center; t.elevation = ground; } // (never a jump)
+  ski3d.triggerRepaint();
+}
+// ---------- Squares fetched ahead ----------
+// A few at a time, and only while the map is still and what's on screen has loaded, so they never
+// hold back what's being looked at. While the smooth map is flat: the ground heights 3D will want for
+// the view (so pressing 3D finds them ready). In 3D: the heights and the Topo squares around the view,
+// nearest first, out to GL_AHEAD_RINGS squares past what's showing, so moving about shows less
+// loading. Heights and plain squares go into the browser's cache, built Topo squares are kept
+// (glTileBlob). Imagery isn't fetched ahead (its terms of use).
+const DEM_TILE = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
+const GL_AHEAD_AT_ONCE = 2, GL_AHEAD_RINGS = 4;
+const glAhead = { queue: [], done: new Set(), busy: 0, timer: 0 };
+function glAheadPlan() {
+  const map = ski3d;
+  if (!map || !ski3dCtx) return;
+  const c = map.getCenter(), z = map.getZoom(), jobs = [];
+  // The squares at zoom zz in the rings r0..r1 squares out from the one in the middle
+  const ring = (tpl, zz, r0, r1, step = 0) => {
+    if (zz < 0) return;
+    const n = 2 ** zz, s = Math.sin((c.lat * Math.PI) / 180);
+    const cx = Math.floor(((c.lng + 180) / 360) * n), cy = Math.floor((0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n);
+    for (let r = r0; r <= r1; r++) for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) !== r || cy + dy < 0 || cy + dy >= n) continue;
+      jobs.push({ r: r + step, url: tpl.replace("{z}", zz).replace("{x}", (cx + dx + n) % n).replace("{y}", cy + dy) });
+    }
+  };
+  const dz = Math.min(15, Math.floor(z - 1)); // the heights' finest zoom 3D asks for at this zoom
+  if (!ski3dCtx.tilted) { // flat: what tilting here will need, whichever way it faces
+    ring(DEM_TILE, dz, 0, 2); ring(DEM_TILE, dz - 1, 0, 1); ring(DEM_TILE, dz - 2, 0, 1); ring(DEM_TILE, 5, 0, 0);
+  } else {
+    ring(DEM_TILE, dz, 3, 2 + GL_AHEAD_RINGS); ring(DEM_TILE, dz - 1, 2, 1 + (GL_AHEAD_RINGS >> 1));
+    const { info, layers } = ski3dCtx;
+    Object.keys(info.bases).filter(n => glBaseShown(n, layers.base) && !/arcgisonline|^vector:/.test(info.bases[n])).forEach(n => {
+      const bz = Math.min(info.baseMax?.[n] ?? 16, Math.floor(z)); // a zoom under the view's own: twice the ground for each square
+      ring(info.bases[n], bz, 2, 1 + GL_AHEAD_RINGS);
+    });
+  }
+  glAhead.queue = jobs.filter(j => !glAhead.done.has(j.url)).sort((a, b) => a.r - b.r);
+  if (glAhead.done.size > 20000) glAhead.done.clear();
+  clearTimeout(glAhead.timer);
+  glAhead.timer = setTimeout(glAheadRun, 800); // once it's settled
+}
+function glAheadRun() {
+  const map = ski3d;
+  if (!map || !glAhead.queue.length) return;
+  if (map.isMoving() || !map.areTilesLoaded()) { clearTimeout(glAhead.timer); glAhead.timer = setTimeout(glAheadRun, 500); return; }
+  while (glAhead.busy < GL_AHEAD_AT_ONCE && glAhead.queue.length) {
+    const { url } = glAhead.queue.shift();
+    if (glAhead.done.has(url)) continue;
+    glAhead.done.add(url);
+    glAhead.busy++;
+    const go = /^https?:/.test(url) ? fetch(url).then(r => r.blob()) : glTileBlob(url);
+    go.catch(() => glAhead.done.delete(url)).finally(() => { glAhead.busy--; glAheadRun(); });
+  }
+}
+// ---------- Peaks' names in 3D ----------
+// Tilted, the Topo's own printed names lie smeared over the slopes, so the peaks in view are named in
+// the air above them: a label on a thin stem standing on the summit (from the USGS place names,
+// fetched by PEAK_CELL° squares and kept), higher peaks first, none closer than PEAK_GAP_PX on screen,
+// and hidden while a ridge is in front of the summit. Redone when the map stops moving.
+const PEAK_URL = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer/5/query";
+const PEAK_CELL = 0.2, PEAK_MAX = 30, PEAK_GAP_PX = 80, PEAK_CELLS_MAX = 40;
+const glPeakCells = new Map(); // "i,j" -> its summits, [{ key, name, lon, lat }]
+const glPeakMarks = new Map(); // a summit's key -> its marker
+function peakCell(i, j) {
+  const key = `${i},${j}`;
+  if (!glPeakCells.has(key)) {
+    const w = i * PEAK_CELL, s = j * PEAK_CELL;
+    const q = new URLSearchParams({ where: "gaz_featureclass='Summit'", geometry: `${w},${s},${w + PEAK_CELL},${s + PEAK_CELL}`, geometryType: "esriGeometryEnvelope",
+      inSR: 4326, outSR: 4326, outFields: "gaz_name", returnGeometry: true, f: "json" });
+    glPeakCells.set(key, fetch(`${PEAK_URL}?${q}`).then(r => r.json()).then(j => {
+      const seen = new Set(); // (a peak on a county line is listed once for each county)
+      return (j.features ?? []).flatMap(f => {
+        const p = f.geometry?.points?.[0], name = f.attributes?.gaz_name;
+        const k = p && name && `${name}|${p[0].toFixed(5)}|${p[1].toFixed(5)}`;
+        if (!k || seen.has(k)) return [];
+        seen.add(k);
+        return [{ key: k, name, lon: p[0], lat: p[1] }];
+      });
+    }).catch(() => { glPeakCells.delete(key); return []; }));
+  }
+  return glPeakCells.get(key);
+}
+async function glPeaks() {
+  const map = ski3d;
+  const clear = () => { glPeakMarks.forEach(m => m.remove()); glPeakMarks.clear(); };
+  if (!map || !ski3dCtx?.tilted || map.getPitch() < 15 || map.getZoom() < 10) return clear();
+  const b = map.getBounds(), c = map.getCenter(), cells = [];
+  for (let i = Math.floor(b.getWest() / PEAK_CELL); i <= Math.floor(b.getEast() / PEAK_CELL); i++)
+    for (let j = Math.floor(b.getSouth() / PEAK_CELL); j <= Math.floor(b.getNorth() / PEAK_CELL); j++) cells.push([i, j]);
+  const near = ([i, j]) => Math.hypot((i + 0.5) * PEAK_CELL - c.lng, (j + 0.5) * PEAK_CELL - c.lat);
+  const lists = await Promise.all(cells.sort((p, q) => near(p) - near(q)).slice(0, PEAK_CELLS_MAX).map(([i, j]) => peakCell(i, j)));
+  if (map !== ski3d || !ski3dCtx?.tilted || map.isMoving()) return;
+  const W = map.getContainer().clientWidth, H = map.getContainer().clientHeight;
+  const shown = lists.flat().map(p => ({ ...p, at: map.project([p.lon, p.lat]), high: map.queryTerrainElevation([p.lon, p.lat]) ?? 0 }))
+    .filter(p => p.at.x > 20 && p.at.x < W - 20 && p.at.y > 40 && p.at.y < H)
+    .sort((p, q) => q.high - p.high)
+    .reduce((kept, p) => (kept.length < PEAK_MAX && kept.every(k => Math.hypot(k.at.x - p.at.x, k.at.y - p.at.y) >= PEAK_GAP_PX) ? [...kept, p] : kept), []);
+  const keys = new Set(shown.map(p => p.key));
+  glPeakMarks.forEach((m, k) => { if (!keys.has(k)) { m.remove(); glPeakMarks.delete(k); } });
+  shown.filter(p => !glPeakMarks.has(p.key)).forEach(p => {
+    const el = document.createElement("div");
+    el.className = "ski3d-peak";
+    el.innerHTML = `<span>${escHtml(p.name)}</span><i></i>`;
+    glPeakMarks.set(p.key, new maplibregl.Marker({ element: el, anchor: "bottom", opacityWhenCovered: "0" }).setLngLat([p.lon, p.lat]).addTo(map));
+  });
+}
+// ---------- The vector Topo ----------
+// The smooth maps' Topo is a vector map, drawn fresh at every zoom, so it's sharp however close, and
+// its lettering stands upright in 3D instead of lying smeared over the slopes. All free, no key:
+// roads, trails, streams, lakes, woods, lifts and named peaks from OpenStreetMap (OpenFreeMap's
+// squares); the shading from the ground's heights (the same squares 3D stands on); contour lines in
+// feet worked out from those heights in the browser (maplibre-contour). Hybrid uses the roads,
+// trails and names over the imagery. Layer ids: "vt-" Topo's, "vh-" Hybrid's, "vc-" the contour
+// lines (the Contour lines layer, over any base map). On satellite the contours go white.
+const VT_FONTS = { reg: ["Noto Sans Regular"], bold: ["Noto Sans Bold"], ital: ["Noto Sans Italic"] };
+const VT_CREDIT = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> © <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+let glDemSrc = null;
+function glContourTiles() { // the contour squares' address, or null if maplibre-contour didn't load
+  if (!window.mlcontour) return null;
+  if (!glDemSrc) {
+    glDemSrc = new mlcontour.DemSource({ url: DEM_TILE, encoding: "terrarium", maxzoom: 13, worker: true });
+    glDemSrc.setupMaplibre(maplibregl);
+  }
+  // Thin every 40 ft close in, a heavier labelled line every 200 ft; wider apart further out
+  return glDemSrc.contourProtocolUrl({ multiplier: 3.28084, overzoom: 1, elevationKey: "ele", levelKey: "level", contourLayer: "contours",
+    thresholds: { 9: [1000, 5000], 10: [500, 2500], 11: [200, 1000], 12: [200, 1000], 13: [100, 500], 14: [40, 200], 15: [40, 200] } });
+}
+function glVectorSources() {
+  const contours = glContourTiles();
+  return {
+    osm: { type: "vector", url: "https://tiles.openfreemap.org/planet", attribution: VT_CREDIT },
+    shade: { type: "raster-dem", tiles: [DEM_TILE], encoding: "terrarium", tileSize: 256, maxzoom: 15 },
+    ...(contours ? { contours: { type: "vector", tiles: [contours], maxzoom: 15 } } : {}),
+  };
+}
+// Its layers in two parts: what lies under the overlays (ground, shading, water, roads, trails), and
+// its lettering, over them
+function glVectorLayers() {
+  const F = VT_FONTS, osm = (id, layer, more) => ({ id, source: "osm", "source-layer": layer, ...more });
+  const zw = (a, b) => ["interpolate", ["linear"], ["zoom"], 10, a, 16, b];
+  const cls = list => ["in", ["get", "class"], ["literal", list]];
+  const road = (p, list, color, edge, w) => [
+    osm(`${p}-road-${list[0]}-edge`, "transportation", { type: "line", filter: cls(list), layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": edge, "line-width": zw(w * 0.6 + 1, w * 2.2 + 2) } }),
+    osm(`${p}-road-${list[0]}`, "transportation", { type: "line", filter: cls(list), layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": color, "line-width": zw(w * 0.6, w * 2.2) } }),
+  ];
+  const minor = ["minor", "service", "tertiary"], major = ["primary", "secondary", "trunk", "motorway"];
+  const under = [
+    { id: "vt-ground", type: "background", paint: { "background-color": "#f4f2ea" } },
+    osm("vt-wood", "landcover", { type: "fill", filter: ["==", ["get", "class"], "wood"], paint: { "fill-color": "#c9ddb8", "fill-opacity": 0.85 } }),
+    osm("vt-grass", "landcover", { type: "fill", filter: cls(["grass", "scrub"]), paint: { "fill-color": "#e4ebd3", "fill-opacity": 0.7 } }),
+    osm("vt-rock", "landcover", { type: "fill", filter: cls(["rock", "bare_rock", "scree", "sand"]), paint: { "fill-color": "#e3dfd8" } }),
+    osm("vt-ice", "landcover", { type: "fill", filter: cls(["ice", "glacier"]), paint: { "fill-color": "#ffffff" } }),
+    osm("vt-town", "landuse", { type: "fill", filter: cls(["residential", "commercial", "industrial"]), paint: { "fill-color": "#e6e2dc" } }),
+    { id: "vt-shade", type: "hillshade", source: "shade", paint: { "hillshade-exaggeration": 0.45, "hillshade-shadow-color": "#4d4a52",
+      "hillshade-highlight-color": "#ffffff", "hillshade-accent-color": "#6b6670" } },
+    osm("vt-water", "water", { type: "fill", paint: { "fill-color": "#a9cbe6" } }),
+    osm("vt-stream", "waterway", { type: "line", paint: { "line-color": "#6fa8d6", "line-width": zw(0.6, 1.8) } }),
+    ...(glDemSrc ? [{ id: "vc-line", type: "line", source: "contours", "source-layer": "contours",
+      paint: { "line-color": "#a0774f", "line-opacity": ["match", ["get", "level"], 1, 0.55, 0.3], "line-width": ["match", ["get", "level"], 1, 1, 0.5] } }] : []),
+    osm("vt-building", "building", { type: "fill", minzoom: 14, paint: { "fill-color": "#cfc8bf" } }),
+    ...road("vt", minor, "#ffffff", "#b5ada2", 1.2),
+    ...road("vt", major, "#f6cf8c", "#c4955a", 2),
+    osm("vt-track", "transportation", { type: "line", filter: ["==", ["get", "class"], "track"], paint: { "line-color": "#8a6a4a", "line-width": 1.2, "line-dasharray": [3, 2] } }),
+    osm("vt-path", "transportation", { type: "line", filter: ["==", ["get", "class"], "path"], paint: { "line-color": "#b0412e", "line-width": zw(0.8, 1.6), "line-dasharray": [2, 1.5] } }),
+    osm("vt-lift", "transportation", { type: "line", filter: ["==", ["get", "class"], "aerialway"], paint: { "line-color": "#333333", "line-width": 1 } }),
+    // Hybrid: over the imagery, light lines with dark edges
+    osm("vh-stream", "waterway", { type: "line", minzoom: 11, paint: { "line-color": "#8fc3ee", "line-opacity": 0.8, "line-width": zw(0.6, 1.6) } }),
+    ...road("vh", minor, "rgba(255,255,255,0.75)", "rgba(20,21,23,0.35)", 0.9),
+    ...road("vh", major, "#f6d58f", "rgba(20,21,23,0.45)", 1.6),
+    osm("vh-path", "transportation", { type: "line", filter: cls(["path", "track"]), paint: { "line-color": "#ffb38a", "line-width": zw(0.8, 1.6), "line-dasharray": [2, 1.5] } }),
+    osm("vh-lift", "transportation", { type: "line", filter: ["==", ["get", "class"], "aerialway"], paint: { "line-color": "#ffffff", "line-width": 1 } }),
+  ];
+  const label = (p, dark) => {
+    const ink = dark ? "#ffffff" : "#3b3530", halo = dark ? "rgba(20,21,23,0.85)" : "#ffffff";
+    return [
+      osm(`${p}-road-name`, "transportation_name", { type: "symbol", minzoom: 13, layout: { "symbol-placement": "line", "text-field": ["get", "name"], "text-font": F.reg, "text-size": 10.5 },
+        paint: { "text-color": dark ? "#ffffff" : "#555555", "text-halo-color": halo, "text-halo-width": 1.5 } }),
+      osm(`${p}-water-name`, "waterway", { type: "symbol", minzoom: 13, layout: { "symbol-placement": "line", "text-field": ["get", "name"], "text-font": F.ital, "text-size": 10.5 },
+        paint: { "text-color": dark ? "#cfe6ff" : "#3d78ad", "text-halo-color": dark ? halo : "#f4f2ea", "text-halo-width": 1.5 } }),
+      // Named peaks with their height (in 3D they're named in the air instead: glPeaks)
+      osm(`${p}-peak`, "mountain_peak", { type: "symbol", filter: ["all", ["has", "name"], ["!=", ["get", "name"], ""]],
+        layout: { "text-field": ["concat", "▲ ", ["get", "name"], ["case", [">", ["coalesce", ["get", "ele_ft"], 0], 0], ["concat", "\n", ["number-format", ["get", "ele_ft"], {}], " ft"], ""]],
+          "text-font": F.bold, "text-size": 11, "text-anchor": "bottom", "text-offset": [0, -0.2] },
+        paint: { "text-color": ink, "text-halo-color": halo, "text-halo-width": 1.6 } }),
+      osm(`${p}-place`, "place", { type: "symbol", layout: { "text-field": ["get", "name"], "text-font": F.bold, "text-size": 12.5 },
+        paint: { "text-color": dark ? "#ffffff" : "#222222", "text-halo-color": halo, "text-halo-width": 1.8 } }),
+    ];
+  };
+  const over = [
+    ...(glDemSrc ? [{ id: "vc-label", type: "symbol", source: "contours", "source-layer": "contours", filter: ["==", ["get", "level"], 1],
+      layout: { "symbol-placement": "line", "text-field": ["concat", ["number-format", ["get", "ele"], {}], "'"], "text-font": F.reg, "text-size": 10, "symbol-spacing": 300 },
+      paint: { "text-color": "#8a6440", "text-halo-color": "#f4f2ea", "text-halo-width": 1.5 } }] : []),
+    ...label("vt", false), ...label("vh", true),
+  ];
+  return { under, over };
+}
+// Whether one of its layers shows, for the base map picked, the layers on, and tilted or flat
+function glVectorShown(id, ctx = ski3dCtx) {
+  const { layers: { base, on }, tilted } = ctx;
+  if (/-peak$/.test(id) && tilted) return false; // in the air instead (glPeaks)
+  if (id.startsWith("vt-")) return base === "Topo";
+  if (id.startsWith("vh-")) return base === "Hybrid";
+  if (id.startsWith("vc-")) return !!on.contours;
+  return true;
+}
+function glVectorShow() {
+  if (!ski3d?.getStyle()) return;
+  const img = ski3dCtx.layers.base !== "Topo";
+  ski3d.getStyle().layers.filter(l => /^v[thc]-/.test(l.id)).forEach(l => ski3d.setLayoutProperty(l.id, "visibility", glVectorShown(l.id) ? "visible" : "none"));
+  // The contour lines brown on the Topo, white over imagery
+  if (ski3d.getLayer("vc-line")) ski3d.setPaintProperty("vc-line", "line-color", img ? "#ffffff" : "#a0774f");
+  if (ski3d.getLayer("vc-label")) {
+    ski3d.setPaintProperty("vc-label", "text-color", img ? "#ffffff" : "#8a6440");
+    ski3d.setPaintProperty("vc-label", "text-halo-color", img ? "rgba(20,21,23,0.75)" : "#f4f2ea");
+  }
 }
 // 3D on (tilted, the ground raised) or off (flat, no tilting: two fingers or the right mouse button
 // only turn it)
@@ -4466,6 +4719,7 @@ function glSetTilted(on, animate = true) {
     b.title = on ? "Lay the map flat" : "See the map in 3D";
     b.setAttribute("aria-label", b.title);
   });
+  glVectorShow(); // (peaks named in the air instead, tilted)
   if (on) {
     ski3d.setMaxPitch(80);
     ski3d.setTerrain({ source: "dem", exaggeration: 1.2 });
@@ -4577,26 +4831,116 @@ const skiGlWidth = edge => ["interpolate", ["linear"], ["zoom"], ...[10, 11, 12,
   return [g, ["case", ["==", ["get", "bold"], true], w(2.5), ["==", ["get", "bold"], false], w(1.75), edge ? 5 : 2.5]];
 })];
 // The lines' names written on the lines themselves, like a trail's name on a paper map: in the line's
-// colour (skiNameInk) with a wide edge in the topo's pale cream, so the line looks broken around the
-// letters; 12 px close in and smaller further out. Always in the line: once at its middle whenever
-// the whole name fits along the line there (even over another label), else not at all (MapLibre
-// leaves out a name longer than the line at that zoom), and again every SKI_NAME_EVERY_PX on long
-// lines where that doesn't overlap anything
-const SKI_GL_FONTS = "https://fonts.openmaptiles.org/{fontstack}/{range}.pbf";
-const skiGlNameLayers = () => {
-  const text = { "text-field": ["get", "name"], "text-font": ["Open Sans Bold"], "text-letter-spacing": 0.04, "text-max-width": 100, "text-padding": 2,
-    "text-size": ["interpolate", ["linear"], ["zoom"], 9, 7.5, 10, 8, 11, 8.8, 12, 9.8, 13, 10.9, 14, 12, 16, 13] };
-  const paint = { "text-color": ["coalesce", ["get", "color"], "#1f4e8c"], "text-halo-color": "#f4f1e6",
-    "text-halo-width": ["interpolate", ["linear"], ["zoom"], 10, 1.8, 14, 2.6] };
-  const along = { "text-max-angle": 50, "text-rotation-alignment": "map" };
-  // Placed top first, so the middle one is placed first, then the repeats around it
-  return [
-    { id: "ski-name-repeat", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "label"],
-      layout: { ...text, ...along, "symbol-placement": "line", "symbol-spacing": SKI_NAME_EVERY_PX }, paint },
-    { id: "ski-name", type: "symbol", source: "ski-labels", filter: ["==", ["get", "kind"], "label"],
-      layout: { ...text, ...along, "symbol-placement": "line-center", "text-allow-overlap": true }, paint },
-  ];
-};
+// colour (skiNameInk) with a pale cream edge, so the line looks broken around the letters, small
+// (skiGlNamePx). Each copy is locked to one spot on its line, so a name never slides or jumps as the
+// map moves: the line's middle, then, zoomed in further, its quarters, then its eighths, and so on,
+// each set shown once its copies are far enough apart on screen (SKI_NAME_GAP_PX, and more than a
+// name's length). A copy is shown only where the whole name fits along the line. All drawn into one
+// SVG over the map, under the markers, and redrawn on every frame (skiGlNamesDraw), so never lagging.
+const SKI_GL_FONTS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf"; // (VT_FONTS)
+const SKI_NAME_GAP_PX = 170, SKI_NAME_LEVELS = 7, SVG_NS = "http://www.w3.org/2000/svg";
+const SKI_NAME_SIZES = [[9, 6.5], [11, 7.3], [12, 8], [13, 8.8], [14, 9.6], [16, 10.5]]; // map zoom, letter px
+function skiGlNamePx(z) {
+  const s = SKI_NAME_SIZES, i = s.findIndex(([g]) => g > z);
+  if (i < 0) return s.at(-1)[1];
+  if (i === 0) return s[0][1];
+  const [g0, p0] = s[i - 1], [g1, p1] = s[i];
+  return p0 + ((p1 - p0) * (z - g0)) / (g1 - g0);
+}
+let skiGlLineNames = null; // { map, svg, measure, widths, pool, lines }
+// The names for the lines drawn (skiGlLabels), each with its ground distance along it
+function skiGlNamesSet(fc) {
+  const map = ski3d;
+  if (!map) return;
+  let st = skiGlLineNames;
+  if (!st || st.map !== map) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "ski-gl-names");
+    map.getCanvas().after(svg); // under the markers (pins, weather strips, zone names)
+    const measure = document.createElementNS(SVG_NS, "text");
+    measure.setAttribute("class", "ski-gl-measure");
+    svg.append(measure);
+    st = skiGlLineNames = { map, svg, measure, widths: new Map(), pool: [], lines: [] };
+    document.fonts?.ready.then(() => { st.widths.clear(); skiGlNamesDraw(); }); // measured again in the page's font
+  }
+  st.lines = fc.features.map(f => {
+    const c = f.geometry.coordinates, cum = [0];
+    const kx = 111320 * Math.cos(((c[0]?.[1] ?? 40) * Math.PI) / 180), ky = 110540;
+    for (let i = 1; i < c.length; i++) cum.push(cum[i - 1] + Math.hypot((c[i][0] - c[i - 1][0]) * kx, (c[i][1] - c[i - 1][1]) * ky));
+    const lons = c.map(p => p[0]), lats = c.map(p => p[1]);
+    return { name: f.properties.name, color: f.properties.color, c, cum,
+      box: [Math.min(...lons), Math.min(...lats), Math.max(...lons), Math.max(...lats)] };
+  }).filter(l => l.c.length > 1 && l.cum.at(-1) > 0);
+  skiGlNamesDraw();
+}
+function skiGlNamesDraw() {
+  const st = skiGlLineNames, map = ski3d;
+  if (!st || st.map !== map) return;
+  const z = map.getZoom(), px = skiGlNamePx(z), W = map.getContainer().clientWidth, H = map.getContainer().clientHeight;
+  const b = map.getBounds(), padX = (b.getEast() - b.getWest()) * 0.3, padY = (b.getNorth() - b.getSouth()) * 0.3;
+  const mpp = (40075016.7 * Math.cos((map.getCenter().lat * Math.PI) / 180)) / 2 ** (z + 9); // metres a pixel
+  const width = name => {
+    if (!st.widths.has(name)) { st.measure.textContent = name; st.widths.set(name, st.measure.getComputedTextLength() + 4); }
+    return (st.widths.get(name) * px) / 10; // measured at 10 px
+  };
+  let used = 0;
+  for (const l of st.lines) {
+    const [w0, s0, e0, n0] = l.box;
+    if (e0 < b.getWest() - padX || w0 > b.getEast() + padX || n0 < b.getSouth() - padY || s0 > b.getNorth() + padY) continue;
+    // Its corners about every 5 px on screen, projected
+    const n = l.c.length, ground = l.cum.at(-1), step = Math.max(1, Math.floor((5 * mpp) / (ground / (n - 1))));
+    const idx = [];
+    for (let i = 0; i < n - 1; i += step) idx.push(i);
+    idx.push(n - 1);
+    const pts = idx.map(i => map.project(l.c[i])), scum = [0];
+    for (let j = 1; j < pts.length; j++) scum.push(scum[j - 1] + Math.hypot(pts[j].x - pts[j - 1].x, pts[j].y - pts[j - 1].y));
+    const total = scum.at(-1), w = width(l.name);
+    if (!(total > w + 8)) continue;
+    const at = s => { // the screen point s px along it
+      let lo = 0, hi = scum.length - 1;
+      while (hi - lo > 1) { const m = (lo + hi) >> 1; if (scum[m] <= s) lo = m; else hi = m; }
+      const f = (s - scum[lo]) / (scum[hi] - scum[lo] || 1);
+      return { j: lo, x: pts[lo].x + f * (pts[hi].x - pts[lo].x), y: pts[lo].y + f * (pts[hi].y - pts[lo].y) };
+    };
+    const need = Math.max(SKI_NAME_GAP_PX, w + 60);
+    for (let lv = 0; lv < SKI_NAME_LEVELS; lv++) {
+      const parts = 2 ** (lv + 1);
+      if (lv && total / parts < need) break;
+      for (let k = 1; k < parts; k += 2) {
+        // The spot, fixed on the ground, and where it is along the line on screen
+        const d = (k / parts) * ground;
+        let lo = 0, hi = idx.length - 1;
+        while (hi - lo > 1) { const m = (lo + hi) >> 1; if (l.cum[idx[m]] <= d) lo = m; else hi = m; }
+        const g0 = l.cum[idx[lo]], g1 = l.cum[idx[hi]];
+        const s = scum[lo] + ((d - g0) / (g1 - g0 || 1)) * (scum[hi] - scum[lo]);
+        if (s - w / 2 < 3 || s + w / 2 > total - 3) continue; // the whole name doesn't fit there
+        const a = at(s - w / 2 - 6), c = at(s + w / 2 + 6), mid = at(s);
+        if (mid.x < -w || mid.x > W + w || mid.y < -w || mid.y > H + w) continue;
+        let sub = [a, ...pts.slice(a.j + 1, c.j + 1), c];
+        if (c.x < a.x) sub = sub.reverse(); // read upright
+        let el = st.pool[used];
+        if (!el) {
+          const path = document.createElementNS(SVG_NS, "path"), text = document.createElementNS(SVG_NS, "text"), tp = document.createElementNS(SVG_NS, "textPath");
+          path.id = `ski-name-path-${used}`;
+          tp.setAttribute("href", `#${path.id}`);
+          tp.setAttribute("startOffset", "50%");
+          tp.setAttribute("text-anchor", "middle");
+          text.append(tp);
+          st.svg.append(path, text);
+          el = st.pool[used] = { path, text, tp };
+        }
+        used++;
+        el.path.setAttribute("d", `M${sub.map(p => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("L")}`);
+        if (el.tp.textContent !== l.name) el.tp.textContent = l.name;
+        el.text.setAttribute("fill", l.color || "#1f4e8c");
+        el.text.style.fontSize = `${px.toFixed(2)}px`;
+        el.text.style.strokeWidth = `${(px * 0.3).toFixed(2)}px`;
+        el.text.style.display = "";
+      }
+    }
+  }
+  for (let i = used; i < st.pool.length; i++) st.pool[i].text.style.display = "none";
+}
 
 // ---------- The 3D view's layers ----------
 // The same layers as the 2D map it came from (topoMap's layers3d), each switched on and off in 3D
@@ -4732,6 +5076,7 @@ function ski3dSet(id, yes) {
   ski3dCtx.layers.on[id] = yes;
   const o = ski3dCtx.info.overlays.find(l => l.id === id);
   if (o.kind === "names") glDrawMapNames();
+  else if (o.kind === "contours") glVectorShow();
   else if (o.tiles) ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none");
   else if (o.kind === "snotel") ski3dSnotel(yes);
   else if (o.kind === "avy") ski3dAvy(yes);
@@ -4745,7 +5090,8 @@ const TOPO_HR = "Topo high res";
 const glBaseShown = (n, picked) => n === picked || (picked === TOPO_HR && n === "Topo");
 function ski3dBase(name) {
   ski3dCtx.layers.base = name;
-  Object.keys(ski3dCtx.info.bases).forEach(n => ski3d.setLayoutProperty(`base-${n}`, "visibility", glBaseShown(n, name) ? "visible" : "none"));
+  Object.keys(ski3dCtx.info.bases).forEach(n => { if (ski3d.getLayer(`base-${n}`)) ski3d.setLayoutProperty(`base-${n}`, "visibility", glBaseShown(n, name) ? "visible" : "none"); });
+  glVectorShow(); // the vector Topo, or Hybrid's roads and names, and the contour lines' colour
   ski3d.getContainer().classList.toggle("on-imagery", /satellite|Hybrid/i.test(name)); // light area names over imagery, as in 2D
   glDrawZones(); // the zones white over imagery, grey over maps
   glSaveView();
@@ -4867,6 +5213,9 @@ async function showSki3d(on, opts = {}) {
     ski3dMarkers.forEach(m => m.remove());
     ski3dMarkers = [];
     ski3dAvyMarks = [];
+    skiGlLineNames = null;
+    glAhead.queue = [];
+    glPeakMarks.clear();
     ski3dUnhook?.();
     ski3d.remove();
     ski3d = null;
@@ -4900,7 +5249,9 @@ async function showSki3d(on, opts = {}) {
   const tiled = info.overlays.filter(o => o.tiles);
   const c = from.getCenter();
   const cam = opts.camera ?? { center: [c.lng, c.lat], zoom: from.getZoom() - 1, bearing: from._rotate ? -from.getBearing() : 0 }; // turned as 2D is (leaflet-rotate counts the other way)
-  addTopoProtocol(); // the Topo base map's squares (detailTopo)
+  addTopoProtocol(); // the Forest boundaries layer's squares (forestLinesFilter)
+  const vecSources = glVectorSources(), vec = glVectorLayers(), vecShown = l => ({ ...l, layout: { ...l.layout, ...shown(glVectorShown(l.id)) } }); // the vector Topo
+  const rasterBases = Object.entries(info.bases).filter(([, url]) => !url.startsWith("vector:"));
   ski3d = new maplibregl.Map({
     container: div,
     center: cam.center, zoom: cam.zoom, bearing: cam.bearing ?? 0, pitch: 0, maxPitch: main ? 0 : 80, maxZoom: 18, // the smooth map opens flat
@@ -4908,33 +5259,35 @@ async function showSki3d(on, opts = {}) {
     attributionControl: { compact: true },
     style: {
       version: 8,
-      glyphs: SKI_GL_FONTS, // the letters of the lines' names
+      glyphs: SKI_GL_FONTS, // the vector Topo's lettering
+      // Tilted, the ground drawn stops some way off (MapLibre 4's limit): a pale haze thickening into
+      // the distance meets a matching horizon, so it fades off softly instead of ending against blue
+      sky: { "sky-color": "#a9c8e2", "sky-horizon-blend": 0.6, "horizon-color": "#e3e9ee", "horizon-fog-blend": 0.7,
+        "fog-color": "#e3e9ee", "fog-ground-blend": 0.35, "atmosphere-blend": 0 },
       sources: {
-        ...Object.fromEntries(Object.entries(info.bases).map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: info.baseMax?.[n] ?? 16,
+        ...Object.fromEntries(rasterBases.map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: info.baseMax?.[n] ?? 16,
           attribution: /arcgisonline/.test(url) ? "Imagery: Esri, Maxar, Earthstar Geographics" : "USGS The National Map" })])),
+        ...vecSources,
         dem: { type: "raster-dem", tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
           encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
         ...Object.fromEntries(tiled.map(o => [o.id, raster(o.tiles, { minzoom: o.minzoom ?? 0, maxzoom: o.maxzoom ?? 17 })])),
         "ski-lines": { type: "geojson", data: ski3dCtx.lines() },
-        "ski-labels": { type: "geojson", data: ofSkiMap ? skiGlLabels() : { type: "FeatureCollection", features: [] } }, // their names
         "ski-draft": { type: "geojson", data: { type: "FeatureCollection", features: [] } }, // a new line being made
         ...(ofSkiMap ? zoneGlSources() : {}), // the area zones (zoneGlLayers)
       },
       layers: [
         { id: "sky", type: "background", paint: { "background-color": "#c9dcec" } },
-        // (Topo high res is built square by square and slow, so the plain Topo shows under it, quick to
-        // load, and its squares fade in over it as they're ready: glBaseShown)
-        ...Object.keys(info.bases).map(n => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(glBaseShown(n, layers.base)),
-          ...(n === TOPO_HR ? { paint: { "raster-fade-duration": 700 } } : {}) })),
+        ...rasterBases.map(([n]) => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(glBaseShown(n, layers.base)) })),
+        ...vec.under.map(vecShown), // the vector Topo's ground, shading, water, roads and trails, and the contour lines (glVectorLayers)
         ...tiled.map(o => ({ id: o.id, type: "raster", source: o.id, layout: shown(o.on), paint: { "raster-opacity": o.opacity } })),
         ...(ofSkiMap ? zoneGlLayers() : []), // the area zones, under the lines
+        ...vec.over.map(vecShown), // its lettering
         { id: "ski-edge", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
           paint: { "line-color": "#141517", "line-width": skiGlWidth(true), "line-opacity": 0.45 } },
         { id: "ski-line", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
           paint: { "line-color": ["get", "color"], "line-width": skiGlWidth(false) } },
         // Wide and see-through, so a line is easy to click
         { id: "ski-hit", type: "line", source: "ski-lines", paint: { "line-color": "#000", "line-width": 16, "line-opacity": 0 } },
-        ...skiGlNameLayers(), // the lines' names, over them
         // A new line being made, as in 2D: pink line and main point, pink spots, rings to choose the main point from
         { id: "draft-line", type: "line", source: "ski-draft", filter: ["==", ["get", "kind"], "line"], layout: { "line-join": "round", "line-cap": "round" },
           paint: { "line-color": "#ff5c8a", "line-width": 3 } },
@@ -5022,8 +5375,14 @@ async function showSki3d(on, opts = {}) {
   }
   const names = () => div.classList.toggle("ski3d-labels-off", ski3d.getZoom() < 10);
   ski3d.on("zoom", names);
-  ski3d.on("move", glKeepGround); // the camera up with the raised ground (glKeepGround)
+  ski3d.on("moveend", glKeepGround); // the camera up with the raised ground (glKeepGround)
   ski3d.on("idle", glKeepGround);
+  ski3d.on("moveend", glAheadPlan); // squares fetched ahead (glAheadPlan)
+  ski3d.on("idle", glAheadRun);
+  ski3d.on("moveend", glPeaks); // the peaks' names in the air, tilted (glPeaks)
+  ski3d.on("move", skiGlNamesDraw); // the lines' names kept on their spots, every frame
+  ski3d.on("resize", skiGlNamesDraw);
+  ski3d.on("idle", skiGlNamesDraw); // (the ground's heights in, in 3D)
   names();
   if (ofSkiMap) ski3dDraw();
   // The drawn-in-3D layers that were on in 2D
