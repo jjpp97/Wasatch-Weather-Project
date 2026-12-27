@@ -1528,6 +1528,19 @@ function slopeKeyHtml(slopeOn, aspectOn, far) {
 // 2D blends the layers as it draws (the .topo-* classes in style.css); 3D can't, so each square is
 // built in the browser the same way (the wttopo:// address, addTopoProtocol).
 const TOPO_TILE = "https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}";
+
+// The Hi-res satellite map's NAIP aerial photos (topoMap), from Microsoft's Planetary Computer: its
+// tile address names a saved search (newest summer first), which it hands out on request, so one is
+// asked for as the page opens; until it answers, one asked for before stands in
+const NAIP_PC = "https://planetarycomputer.microsoft.com/api/data/v1/mosaic/";
+const NAIP_CREDIT = 'Imagery: <a href="https://naip-usdaonline.hub.arcgis.com/" target="_blank" rel="noopener">USDA NAIP</a> via <a href="https://planetarycomputer.microsoft.com/" target="_blank" rel="noopener">Microsoft Planetary Computer</a>';
+let naipSearch = "pc1.1798481932.64242292a2104faf890ad5aeaa421303";
+const NAIP_FROM = 11; // the zoom they're drawn from (further out, the National Map's imagery stands in)
+const naipTile = () => `${NAIP_PC}${naipSearch}/tiles/WebMercatorQuad/{z}/{x}/{y}@1x?collection=naip&assets=image&asset_bidx=image%7C1%2C2%2C3&nodata=0&format=jpeg`;
+const naipReady = fetch(NAIP_PC + "register", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+  collections: ["naip"], "filter-lang": "cql2-json", filter: { op: "=", args: [{ property: "collection" }, "naip"] },
+  sortby: [{ field: "datetime", direction: "desc" }] }) })
+  .then(r => r.json()).then(j => { if (j?.searchid) naipSearch = j.searchid; }).catch(() => { /* the stand-in */ });
 const TOPO_RELIEF_MASK = { rasterFunction: "Mask", rasterFunctionArguments: { IncludedRanges: [1760, 6500], NoDataInterpretation: 0 } };
 // The relief's rendering rule: `type` 1 lights from several directions, 0 from the north-west
 const topoReliefRule = type => JSON.stringify({ rasterFunction: "Hillshade", rasterFunctionArguments: { Azimuth: 315, Altitude: 45, ZFactor: 1, HillshadeType: type, Raster: TOPO_RELIEF_MASK } });
@@ -1741,9 +1754,7 @@ function topoMap(elId, viewKey, between = null) {
     maxNativeZoom: 16, maxZoom: 17, keepBuffer: 4,
     attribution: `${credit}: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>`,
   });
-  // Hi-res satellite: Esri's World Imagery, much sharper than the National Map's in places (the
-  // Wasatch among them), with detail to zoom 19. Free to load; Esri's terms ask for its credit shown.
-  // Hybrid: Esri's sharp imagery (as Hi-res satellite) with Esri's roads and place names over it (the
+  // Hybrid: Esri's sharp imagery with Esri's roads and place names over it (the
   // National Map's own imagery-and-topo was retired). The smooth map draws its own roads, trails and
   // names over the imagery instead (glVectorLayers)
   const ESRI_IMAGERY = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
@@ -1754,12 +1765,21 @@ function topoMap(elId, viewKey, between = null) {
     esriRef("World_Transportation"), esriRef("World_Boundaries_and_Places")]);
   hybrid.url3d = ESRI_IMAGERY;
   hybrid.options.maxNativeZoom = 19; // (its detail, for the smooth map: layers3d's baseMax)
+  // Hi-res satellite: the USDA's NAIP aerial photos (about 60 cm, summer; public domain, so free
+  // to use commercially) from Microsoft's Planetary Computer, sharp and true-coloured where the
+  // National Map's are washed out (the Wasatch). They're only drawn from zoom 11 in; further out the
+  // National Map's imagery stands in (and only there: it isn't loaded under them closer in)
+  const naip = L.tileLayer(naipTile(), { minZoom: NAIP_FROM, maxNativeZoom: 18, maxZoom: 19, keepBuffer: 4, attribution: NAIP_CREDIT });
+  naipReady.then(() => naip.setUrl(naipTile()));
+  const naipFar = usgs("USGSImageryOnly", "Imagery");
+  naipFar.options.maxZoom = NAIP_FROM - 0.01;
+  const hires = L.layerGroup([naipFar, naip]);
+  Object.defineProperty(hires, "url3d", { get: naipTile }); // (its address once Planetary Computer has given one: naipReady)
+  hires.options.maxNativeZoom = 18;
   const bases = {
     Hybrid: hybrid,
     Satellite: usgs("USGSImageryOnly", "Imagery"),
-    "Hi-res satellite": L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
-      maxNativeZoom: 19, maxZoom: 19, keepBuffer: 4, attribution: 'Imagery: <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>, Maxar, Earthstar Geographics',
-    }),
+    "Hi-res satellite": hires,
     // Topo: the National Map's own topo as it comes; Topo high res: that topo with fine relief
     // and labels drawn fresh close in
     // Both without the topo's green forest boundary lines; the "Forest boundaries" layer puts them back
@@ -4521,7 +4541,7 @@ function glAheadPlan() {
   } else {
     ring(DEM_TILE, dz, 3, 2 + GL_AHEAD_RINGS); ring(DEM_TILE, dz - 1, 2, 1 + (GL_AHEAD_RINGS >> 1));
     const { info, layers } = ski3dCtx;
-    Object.keys(info.bases).filter(n => glBaseShown(n, layers.base) && !/arcgisonline|^vector:/.test(info.bases[n])).forEach(n => {
+    Object.keys(info.bases).filter(n => glBaseShown(n, layers.base) && !/arcgisonline|planetarycomputer|^vector:/.test(info.bases[n])).forEach(n => {
       const bz = Math.min(info.baseMax?.[n] ?? 16, Math.floor(z)); // a zoom under the view's own: twice the ground for each square
       ring(info.bases[n], bz, 2, 1 + GL_AHEAD_RINGS);
     });
@@ -4657,6 +4677,10 @@ function glVectorLayers() {
     osm("vt-track", "transportation", { type: "line", filter: ["==", ["get", "class"], "track"], paint: { "line-color": "#8a6a4a", "line-width": 1.2, "line-dasharray": [3, 2] } }),
     osm("vt-path", "transportation", { type: "line", filter: ["==", ["get", "class"], "path"], paint: { "line-color": "#b0412e", "line-width": zw(0.8, 1.6), "line-dasharray": [2, 1.5] } }),
     osm("vt-lift", "transportation", { type: "line", filter: ["==", ["get", "class"], "aerialway"], paint: { "line-color": "#333333", "line-width": 1 } }),
+    // State and country borders (on land only), purple-grey dash-dot, the country ones heavier
+    ...[[4, "state", "#8a7d9c", 0.8, 1.8], [2, "country", "#6e5a85", 1.4, 3]].map(([lvl, name, color, a, b]) =>
+      osm(`vt-border-${name}`, "boundary", { type: "line", filter: ["all", ["==", ["get", "admin_level"], lvl], ["!=", ["get", "maritime"], 1]],
+        layout: { "line-join": "round" }, paint: { "line-color": color, "line-opacity": 0.8, "line-width": ["interpolate", ["linear"], ["zoom"], 4, a, 12, b], "line-dasharray": [4, 2, 1, 2] } })),
     // Hybrid: over the imagery, light lines with dark edges
     osm("vh-stream", "waterway", { type: "line", minzoom: 11, paint: { "line-color": "#8fc3ee", "line-opacity": 0.8, "line-width": zw(0.6, 1.6) } }),
     ...road("vh", minor, "rgba(255,255,255,0.75)", "rgba(20,21,23,0.35)", 0.9),
@@ -5091,10 +5115,16 @@ function ski3dSet(id, yes) {
 // Whether a base map shows: the one picked, and the plain Topo under Topo high res while its slow
 // squares come in
 const TOPO_HR = "Topo high res";
-const glBaseShown = (n, picked) => n === picked || (picked === TOPO_HR && n === "Topo");
+// (Hi-res satellite's NAIP photos aren't drawn further out than zoom 11: the National Map's imagery
+// stands in for them there only, never loaded under them closer in)
+const glBaseShown = (n, picked, zoom = ski3d?.getZoom() ?? 0) => n === picked || (picked === TOPO_HR && n === "Topo")
+  || (picked === "Hi-res satellite" && n === "Satellite" && zoom < NAIP_FROM);
+function glBaseVisibility(name = ski3dCtx.layers.base) {
+  Object.keys(ski3dCtx.info.bases).forEach(n => { if (ski3d.getLayer(`base-${n}`)) ski3d.setLayoutProperty(`base-${n}`, "visibility", glBaseShown(n, name) ? "visible" : "none"); });
+}
 function ski3dBase(name) {
   ski3dCtx.layers.base = name;
-  Object.keys(ski3dCtx.info.bases).forEach(n => { if (ski3d.getLayer(`base-${n}`)) ski3d.setLayoutProperty(`base-${n}`, "visibility", glBaseShown(n, name) ? "visible" : "none"); });
+  glBaseVisibility(name);
   glVectorShow(); // the vector Topo, or Hybrid's roads and names, and the contour lines' colour
   ski3d.getContainer().classList.toggle("on-imagery", /satellite|Hybrid/i.test(name)); // light area names over imagery, as in 2D
   glDrawZones(); // the zones white over imagery, grey over maps
@@ -5270,7 +5300,8 @@ async function showSki3d(on, opts = {}) {
         "fog-color": "#e3e9ee", "fog-ground-blend": 0.35, "atmosphere-blend": 0 },
       sources: {
         ...Object.fromEntries(rasterBases.map(([n, url]) => [`base-${n}`, raster(url, { maxzoom: info.baseMax?.[n] ?? 16,
-          attribution: /arcgisonline/.test(url) ? "Imagery: Esri, Maxar, Earthstar Geographics" : "USGS The National Map" })])),
+          ...(url.startsWith(NAIP_PC) ? { minzoom: 11, attribution: NAIP_CREDIT } // (none drawn further out)
+            : { attribution: /arcgisonline/.test(url) ? "Imagery: Esri, Maxar, Earthstar Geographics" : "USGS The National Map" }) })])),
         ...vecSources,
         dem: { type: "raster-dem", tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
           encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
@@ -5281,7 +5312,7 @@ async function showSki3d(on, opts = {}) {
       },
       layers: [
         { id: "sky", type: "background", paint: { "background-color": "#c9dcec" } },
-        ...rasterBases.map(([n]) => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(glBaseShown(n, layers.base)) })),
+        ...rasterBases.map(([n]) => ({ id: `base-${n}`, type: "raster", source: `base-${n}`, layout: shown(glBaseShown(n, layers.base, cam.zoom)) })),
         ...vec.under.map(vecShown), // the vector Topo's ground, shading, water, roads and trails, and the contour lines (glVectorLayers)
         ...tiled.map(o => ({ id: o.id, type: "raster", source: o.id, layout: shown(o.on), paint: { "raster-opacity": o.opacity } })),
         ...(ofSkiMap ? zoneGlLayers() : []), // the area zones, under the lines
@@ -5380,6 +5411,13 @@ async function showSki3d(on, opts = {}) {
   const names = () => div.classList.toggle("ski3d-labels-off", ski3d.getZoom() < 10);
   ski3d.on("zoom", names);
   ski3d.on("moveend", glKeepGround); // the camera up with the raised ground (glKeepGround)
+  { // Hi-res satellite's NAIP photos at the address Planetary Computer gives this visit (naipReady)
+    const map = ski3d, url = info.bases["Hi-res satellite"];
+    if (url?.startsWith(NAIP_PC)) naipReady.then(() => { if (map === ski3d && naipTile() !== url) map.getSource("base-Hi-res satellite")?.setTiles([naipTile()]); });
+    // The National Map's imagery in for them further out than they're drawn, and out again closer in (glBaseShown)
+    let far = cam.zoom < NAIP_FROM;
+    map.on("zoom", () => { const now = map.getZoom() < NAIP_FROM; if (now !== far && map === ski3d) { far = now; if (ski3dCtx.layers.base === "Hi-res satellite") glBaseVisibility(); } });
+  }
   ski3d.on("idle", glKeepGround);
   ski3d.on("moveend", glAheadPlan); // squares fetched ahead (glAheadPlan)
   ski3d.on("idle", glAheadRun);
