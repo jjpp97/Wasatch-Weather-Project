@@ -3,16 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WildTour</title>
+  <title>ThickMap</title>
   <meta name="theme-color" content="#141517">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-title" content="WildTour">
+  <meta name="apple-mobile-web-app-title" content="ThickMap">
+  <link rel="icon" type="image/png" href="thickmap-icon.png">
+  <link rel="apple-touch-icon" href="thickmap-icon.png">
   <!-- Barlow Condensed for headings, Public Sans for everything else (style.css) -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
-  <link rel="stylesheet" href="style.css?v=20261216-48">
+  <link rel="stylesheet" href="style.css?v=20261216-51">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
@@ -75,13 +77,9 @@
       </nav>
     </details>
     </div>
-    <!-- The WildTour logo: mountain and wind lines, with the name in Space Grotesk -->
+    <!-- The ThickMap logo: the T icon, with the name in Space Grotesk (style.css .brand-logo) -->
     <h1 class="brand">
-      <svg class="brand-logo" viewBox="0 0 182 48" fill="none" role="img" aria-label="WildTour">
-        <path d="M3 42 L19 16 L27 28 L32 21 L45 42 Z" stroke="#E8EEF2" stroke-width="2.5" stroke-linejoin="round"/>
-        <path d="M24 8 H39 M29 13.5 H45" stroke="#7CC4E4" stroke-width="2.5" stroke-linecap="round"/>
-        <text x="58" y="34" fill="#FFFFFF" font-family="'Space Grotesk', Inter, system-ui, sans-serif" font-size="28" font-weight="500">WildTour</text>
-      </svg>
+      <span class="brand-logo" role="img" aria-label="ThickMap"><img src="thickmap-icon.png" alt=""><span>ThickMap</span></span>
     </h1>
   </div>
 
@@ -748,6 +746,7 @@
         <li><span class="sym">🧭</span><span>Turn the map with two fingers on a phone, Shift + the mouse wheel or a right-button drag on a computer, or by dragging the compass button (top of the buttons, bottom left). Tap the compass to put north back up. Your area names turn with the map, staying as you set them on the ground.</span></li>
         <li><span class="sym">⛰️</span><span>Press <b>3D</b> to tilt the map and see the terrain, and <b>2D</b> to flatten it again. If the map is slow or acts up on your device, pick <b>Use the classic map</b> at the bottom of the layers menu; the <b>Smooth map</b> button brings the new one back.</span></li>
         <li><span class="sym">🗺️</span><span><b>Topo</b> is a vector map: it's drawn fresh at every zoom, so it stays sharp however close you go, and its names stand upright in 3D. Contour lines are in feet, and <b>Hybrid</b> puts the roads, trails and names over satellite imagery. State and country borders are drawn as purple dash-dot lines. Map data © OpenStreetMap contributors, via OpenFreeMap. The classic map keeps the USGS topo.</span></li>
+        <li><span class="sym">〰️</span><span>The named drainages of Millcreek, Big Cottonwood and Little Cottonwood show as thin blue lines once you zoom in, each following its valley floor with its name reading up it. A few have their common name in brackets, like Mill D South Fork (Cardiff Fork). Names are the official ones from the USGS (GNIS), so most local ski names aren't among them.</span></li>
         <li><span class="sym">🛰️</span><span><b>Hi-res satellite</b> is the USDA's NAIP aerial photos (about 2 ft detail, taken in summer), so you see rock, trees and gullies rather than snow. They show from a valley-wide zoom inward and can take a few seconds to appear the first time; zoomed further out you see the regular satellite imagery.</span></li>
         <li><span class="sym">🌲</span><span>The topo maps are shown without the Forest Service's green boundary lines. Turn on <b>Forest boundaries</b> in the layers menu to show them again, on any base map, satellite included.</span></li>
         <li><span class="sym">🎨</span><span>Each pin and drawn line is colored by the avalanche danger where it sits. A red slash marks a persistent weak layer problem.</span></li>
@@ -1014,6 +1013,6 @@
     </footer>
   </main>
 
-  <script src="app.js?v=20261216-48"></script>
+  <script src="app.js?v=20261216-51"></script>
 </body>
 </html>

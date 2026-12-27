@@ -320,7 +320,7 @@ const track = (tabs, url) => { tabs.forEach(t => tabDownloads[t].add(new URL(url
 // one of its forecast points. In index.html, <span data-fill="main"> is filled with the text
 // for "main" below, and an element with data-area="solitude" only shows on the Solitude page.
 function showArea() {
-  document.title = `${LINE ? LINE.name : AREA.name} · WildTour`;
+  document.title = `${LINE ? LINE.name : AREA.name} · ThickMap`;
   // A tab for every resort in AREAS beside the refresh button, the one being shown highlighted.
   // They scroll sideways when there is not room for them all.
   const nav = document.getElementById("loc-name");
@@ -4643,8 +4643,15 @@ function glVectorSources() {
     osm: { type: "vector", url: "https://tiles.openfreemap.org/planet", attribution: VT_CREDIT },
     shade: { type: "raster-dem", tiles: [DEM_TILE], encoding: "terrarium", tileSize: 256, maxzoom: 15 },
     ...(contours ? { contours: { type: "vector", tiles: [contours], maxzoom: 15 } } : {}),
+    drainages: { type: "geojson", data: new URL(DRAINAGES_URL, location.href).href, attribution: "Drainage names: USGS GNIS" },
   };
 }
+// The named drainages of Millcreek, Big and Little Cottonwood (drainages.geojson): official names
+// from USGS GNIS (public domain), each line traced down its valley floor on the ground's heights
+// and smoothed; basins as points. A faint line with its name in the middle, reading up it, from
+// zoom 11.5; names hidden rather than crossing other names. Slate blue on maps, white over imagery.
+const DRAINAGES_URL = "drainages.geojson?v=1";
+const DR_INK = "#3f6584";
 // Its layers in two parts: what lies under the overlays (ground, shading, water, roads, trails), and
 // its lettering, over them
 function glVectorLayers() {
@@ -4687,6 +4694,9 @@ function glVectorLayers() {
     ...road("vh", major, "#f6d58f", "rgba(20,21,23,0.45)", 1.6),
     osm("vh-path", "transportation", { type: "line", filter: cls(["path", "track"]), paint: { "line-color": "#ffb38a", "line-width": zw(0.8, 1.6), "line-dasharray": [2, 1.5] } }),
     osm("vh-lift", "transportation", { type: "line", filter: ["==", ["get", "class"], "aerialway"], paint: { "line-color": "#ffffff", "line-width": 1 } }),
+    // The named drainages' lines, over any base map (DRAINAGES_URL)
+    { id: "vd-line", type: "line", source: "drainages", minzoom: 11.5, filter: ["==", ["geometry-type"], "LineString"], layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": DR_INK, "line-opacity": 0.55, "line-width": 1.1 } },
   ];
   const label = (p, dark) => {
     const ink = dark ? "#ffffff" : "#3b3530", halo = dark ? "rgba(20,21,23,0.85)" : "#ffffff";
@@ -4711,6 +4721,11 @@ function glVectorLayers() {
       layout: { "symbol-placement": "line", "text-field": ["number-format", ["get", "ele"], {}], "text-font": F.reg, "text-size": 9.5,
         "text-letter-spacing": 0.05, "symbol-spacing": 350, "text-padding": 4, "text-max-angle": 25 },
       paint: { "text-color": "#5f5f5f", "text-opacity": 0.8, "text-halo-color": "#f4f2ea", "text-halo-width": 2.5 } }] : []),
+    // The drainages' names: small, reading up each one from its mouth, never over other names
+    ...[["vd-name", "LineString", { "symbol-placement": "line-center", "text-keep-upright": false, "text-max-angle": 40 }], ["vd-basin", "Point", {}]].map(([id, type, more]) => ({
+      id, type: "symbol", source: "drainages", minzoom: 11.5, filter: ["==", ["geometry-type"], type],
+      layout: { "text-field": ["get", "name"], "text-font": F.reg, "text-size": ["interpolate", ["linear"], ["zoom"], 11.5, 9, 15, 11.5], "text-letter-spacing": 0.04, "text-padding": 4, ...more },
+      paint: { "text-color": DR_INK, "text-opacity": 0.85, "text-halo-color": "rgba(255,255,255,0.85)", "text-halo-width": 1.4 } })),
     ...label("vt", false), ...label("vh", true),
   ];
   return { under, over };
@@ -4728,6 +4743,12 @@ function glVectorShow() {
   if (!ski3d?.getStyle()) return;
   const img = ski3dCtx.layers.base !== "Topo";
   ski3d.getStyle().layers.filter(l => /^v[thc]-/.test(l.id)).forEach(l => ski3d.setLayoutProperty(l.id, "visibility", glVectorShown(l.id) ? "visible" : "none"));
+  // The drainages slate blue on the Topo, white over imagery
+  if (ski3d.getLayer("vd-line")) ski3d.setPaintProperty("vd-line", "line-color", img ? "#ffffff" : DR_INK);
+  ["vd-name", "vd-basin"].filter(id => ski3d.getLayer(id)).forEach(id => {
+    ski3d.setPaintProperty(id, "text-color", img ? "#ffffff" : DR_INK);
+    ski3d.setPaintProperty(id, "text-halo-color", img ? "rgba(20,21,23,0.75)" : "rgba(255,255,255,0.85)");
+  });
   // The contour lines grey on the Topo, white over imagery
   if (ski3d.getLayer("vc-line")) ski3d.setPaintProperty("vc-line", "line-color", img ? "#ffffff" : "#6e6e6e");
   if (ski3d.getLayer("vc-label")) {
@@ -4856,10 +4877,10 @@ function glNameEditor(n, moved, turned) {
 // lines with no `bold` (a line's GPS tracks in Preview line) as 3D always drew them
 const skiGlWidth = edge => ["interpolate", ["linear"], ["zoom"], ...[10, 11, 12, 13, 14].flatMap(g => {
   const f = Math.min(1, 0.75 ** (14 - g)), w = base => { const line = Math.max(1, base * f); return edge ? line + Math.max(1, 1.5 * f) : line; };
-  return [g, ["case", ["==", ["get", "bold"], true], w(2.5), ["==", ["get", "bold"], false], w(1.75), edge ? 5 : 2.5]];
+  return [g, ["case", ["==", ["get", "bold"], true], w(1.9), ["==", ["get", "bold"], false], w(1.4), edge ? 5 : 2.5]]; // (thin and sharp, no edge: ski-edge)
 })];
 // The lines' names written on the lines themselves, like a trail's name on a paper map: in the line's
-// colour (skiNameInk) with a pale cream edge, so the line looks broken around the letters, small
+// colour (skiNameInk) with a thin white edge, so the line looks broken around the letters, small
 // (skiGlNamePx). Each copy is locked to one spot on its line, so a name never slides or jumps as the
 // map moves: the line's middle, then, zoomed in further, its quarters, then its eighths, and so on,
 // each set shown once its copies are far enough apart on screen (SKI_NAME_GAP_PX, and more than a
@@ -4867,7 +4888,7 @@ const skiGlWidth = edge => ["interpolate", ["linear"], ["zoom"], ...[10, 11, 12,
 // SVG over the map, under the markers, and redrawn on every frame (skiGlNamesDraw), so never lagging.
 const SKI_GL_FONTS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf"; // (VT_FONTS)
 const SKI_NAME_GAP_PX = 170, SKI_NAME_LEVELS = 7, SVG_NS = "http://www.w3.org/2000/svg";
-const SKI_NAME_SIZES = [[9, 6.5], [11, 7.3], [12, 8], [13, 8.8], [14, 9.6], [16, 10.5]]; // map zoom, letter px
+const SKI_NAME_SIZES = [[9, 6.5], [11, 7], [12, 7.6], [13, 8.3], [14, 9], [16, 9.5]]; // map zoom, letter px
 function skiGlNamePx(z) {
   const s = SKI_NAME_SIZES, i = s.findIndex(([g]) => g > z);
   if (i < 0) return s.at(-1)[1];
@@ -4962,7 +4983,7 @@ function skiGlNamesDraw() {
         if (el.tp.textContent !== l.name) el.tp.textContent = l.name;
         el.text.setAttribute("fill", l.color || "#1f4e8c");
         el.text.style.fontSize = `${px.toFixed(2)}px`;
-        el.text.style.strokeWidth = `${(px * 0.3).toFixed(2)}px`;
+        el.text.style.strokeWidth = `${(px * 0.2).toFixed(2)}px`; // a thin white halo (.ski-gl-names text)
         el.text.style.display = "";
       }
     }
@@ -5318,7 +5339,8 @@ async function showSki3d(on, opts = {}) {
         ...(ofSkiMap ? zoneGlLayers() : []), // the area zones, under the lines
         ...vec.over.map(vecShown), // its lettering
         { id: "ski-edge", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
-          paint: { "line-color": "#141517", "line-width": skiGlWidth(true), "line-opacity": 0.45 } },
+          // (saved lines have no dark edge, for a thin, sharp look; GPS tracks keep theirs)
+          paint: { "line-color": "#141517", "line-width": skiGlWidth(true), "line-opacity": ["case", ["has", "bold"], 0, 0.45] } },
         { id: "ski-line", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
           paint: { "line-color": ["get", "color"], "line-width": skiGlWidth(false) } },
         // Wide and see-through, so a line is easy to click
@@ -9206,7 +9228,7 @@ const vertTried = new Set(); // tracks whose vertical has been asked for on this
 // A track as a GPX file to save
 function downloadGpx(track) {
   const esc = s => String(s).replace(/[<&>"]/g, c => ({ "<": "&lt;", "&": "&amp;", ">": "&gt;", '"': "&quot;" })[c]);
-  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="WildTour" xmlns="http://www.topografix.com/GPX/1/1">\n` +
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="ThickMap" xmlns="http://www.topografix.com/GPX/1/1">\n` +
     `<trk><name>${esc(track.name)}</name><trkseg>\n${track.coords.map(([la, lo]) => `<trkpt lat="${la}" lon="${lo}"/>`).join("\n")}\n</trkseg></trk>\n</gpx>\n`;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
@@ -9398,7 +9420,7 @@ function drawLineTracks(holder) {
 }
 
 // A line's tracks on a map filling the window, from Expand on its GPS Tracks map: the Ski Line Map's
-// look (the WildTour logo at the top, the base maps and layers in the bottom left corner, all
+// look (the ThickMap logo at the top, the base maps and layers in the bottom left corner, all
 // topoMap's), the line and its tracks drawn as on the small map, and in the bottom right corner the
 // line's name, vertical and aspect with "Expand in 3D" and "Exit" (back to the line's page).
 // Expand in 3D opens the 3D view (showSki3d) on satellite pictures, looking straight at the slope.

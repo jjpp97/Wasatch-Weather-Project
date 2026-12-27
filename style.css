@@ -62,16 +62,22 @@ a { color: var(--accent); }
   color: var(--text);
   text-wrap: balance;
 }
-/* The WildTour logo in place of a written title */
+/* The ThickMap logo in place of a written title: the T icon, then the name in Space Grotesk, white,
+   its letters as tall as the old WildTour logo's; the rule under it in the icon's purple, orange and
+   yellow stripes (--logo-stripes) */
+:root { --logo-stripes: linear-gradient(90deg, #8b4c9c 0 33.3%, #f2663c 33.3% 66.6%, #fac44c 66.6%); }
 .masthead h1.brand { line-height: 0; }
-.brand-logo { display: block; height: clamp(44px, 6vw, 60px); width: auto; overflow: visible; }
+.brand-logo { display: flex; align-items: center; gap: calc(clamp(44px, 6vw, 60px) * 0.22); height: clamp(44px, 6vw, 60px); width: max-content; }
+.brand-logo img { height: 88%; width: auto; }
+.brand-logo span { font: 500 calc(clamp(44px, 6vw, 60px) * 0.583)/1 "Space Grotesk", Inter, system-ui, sans-serif; color: #fff;
+  letter-spacing: 0.005em; white-space: nowrap; position: relative; top: 0.14em; }
 /* A heavy rule under the title, like a section heading */
 .masthead::after {
   content: "";
   display: block;
-  height: 2px;
+  height: 3px;
   margin-top: 12px;
-  background: var(--text);
+  background: var(--logo-stripes);
   margin-right: 110px; /* clear of the corner menus */
 }
 .loc-row { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
@@ -247,7 +253,7 @@ body.skimap-full .masthead { max-width: none; margin: 0; padding: 10px 14px 0; }
 body.skimap-full .corner-menus { top: 12px; right: 14px; }
 body.skimap-full .masthead::after { display: none; }
 body.skimap-full .masthead h1.brand {
-  display: inline-block; padding-bottom: 6px; border-bottom: 2px solid var(--text);
+  display: inline-block; padding-bottom: 3px; border-bottom: 3px solid; border-image: var(--logo-stripes) 1; /* the stripes, as on the other pages */
   box-shadow: 0 2px 2px -1px rgba(0, 0, 0, 0.6);
 }
 body.skimap-full .brand-logo { filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.9)) drop-shadow(0 0 8px rgba(0, 0, 0, 0.5)); }
@@ -548,10 +554,10 @@ body.map-mode footer { display: none; }
   text-shadow: 0 0 1px rgba(244, 241, 230, 0.8), 0 0 2px rgba(244, 241, 230, 0.6); }
 .zone-name-img span, #ski-map-3d.on-imagery .zone-name span { color: rgba(255, 255, 255, 0.8); text-shadow: 0 0 2px rgba(20, 21, 23, 0.7); }
 #ski-map-3d .maplibregl-marker.zone-name { z-index: 0; } /* under the lines' markers, as the area names are */
-/* The lines' names on the smooth map, locked along the lines (skiGlNamesDraw): small, in the line's colour, a pale cream edge */
+/* The lines' names on the smooth map, locked along the lines (skiGlNamesDraw): small, in the line's colour, a thin white edge */
 .ski-gl-names { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .ski-gl-names path { fill: none; stroke: none; }
-.ski-gl-names text { font: 700 10px var(--body); letter-spacing: 0.04em; paint-order: stroke; stroke: #f4f1e6; stroke-linejoin: round; }
+.ski-gl-names text { font: 700 10px var(--body); letter-spacing: 0.03em; paint-order: stroke; stroke: #ffffff; stroke-linejoin: round; }
 .ski-gl-names .ski-gl-measure { visibility: hidden; }
 /* A peak's name in the air above it in 3D (glPeaks): a small pale label on a thin stem standing on the summit */
 #ski-map-3d .maplibregl-marker.ski3d-peak { z-index: 0; pointer-events: none; display: flex; flex-direction: column; align-items: center; transition: opacity .2s; }
