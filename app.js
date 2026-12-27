@@ -1829,7 +1829,8 @@ function topoMap(elId, viewKey, between = null) {
   if (view.sunHours) sunHours.addTo(map);
   if (view.sat) sat.addTo(map);
   if (view.forest) forest.addTo(map);
-  if (view.contours !== false) contours.addTo(map);
+  // (on again once for everyone with the vector contours: the old 3D cleanup could save them off unasked)
+  if (view.contours !== false || !view.vecContours) contours.addTo(map);
   if (view.slope) slope.addTo(map);
   if (view.aspect) aspect.addTo(map);
   // The bottom left corner, from the bottom up: the layer switcher, + and − (added after it, so
@@ -1872,7 +1873,7 @@ function topoMap(elId, viewKey, between = null) {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), forest: map.hasLayer(forest), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
         sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames),
-        bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true }));
+        bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true, vecContours: true }));
     } catch { /* not saved */ }
   };
   // Light lettering over imagery, dark over maps (the area names; .on-imagery in style.css)
@@ -4649,7 +4650,7 @@ function glVectorLayers() {
     osm("vt-water", "water", { type: "fill", paint: { "fill-color": "#a9cbe6" } }),
     osm("vt-stream", "waterway", { type: "line", paint: { "line-color": "#6fa8d6", "line-width": zw(0.6, 1.8) } }),
     ...(glDemSrc ? [{ id: "vc-line", type: "line", source: "contours", "source-layer": "contours",
-      paint: { "line-color": "#a0774f", "line-opacity": ["match", ["get", "level"], 1, 0.55, 0.3], "line-width": ["match", ["get", "level"], 1, 1, 0.5] } }] : []),
+      paint: { "line-color": "#6e6e6e", "line-opacity": ["match", ["get", "level"], 1, 0.4, 0.25], "line-width": ["match", ["get", "level"], 1, 1, 0.7] } }] : []),
     osm("vt-building", "building", { type: "fill", minzoom: 14, paint: { "fill-color": "#cfc8bf" } }),
     ...road("vt", minor, "#ffffff", "#b5ada2", 1.2),
     ...road("vt", major, "#f6cf8c", "#c4955a", 2),
@@ -4680,9 +4681,12 @@ function glVectorLayers() {
     ];
   };
   const over = [
-    ...(glDemSrc ? [{ id: "vc-label", type: "symbol", source: "contours", "source-layer": "contours", filter: ["==", ["get", "level"], 1],
-      layout: { "symbol-placement": "line", "text-field": ["concat", ["number-format", ["get", "ele"], {}], "'"], "text-font": F.reg, "text-size": 10, "symbol-spacing": 300 },
-      paint: { "text-color": "#8a6440", "text-halo-color": "#f4f2ea", "text-halo-width": 1.5 } }] : []),
+    // The heights sit in the line itself, close in only: the line's own grey, a wide halo of the
+    // ground's colour cutting the line where the number sits
+    ...(glDemSrc ? [{ id: "vc-label", type: "symbol", source: "contours", "source-layer": "contours", filter: ["==", ["get", "level"], 1], minzoom: 13,
+      layout: { "symbol-placement": "line", "text-field": ["number-format", ["get", "ele"], {}], "text-font": F.reg, "text-size": 9.5,
+        "text-letter-spacing": 0.05, "symbol-spacing": 350, "text-padding": 4, "text-max-angle": 25 },
+      paint: { "text-color": "#5f5f5f", "text-opacity": 0.8, "text-halo-color": "#f4f2ea", "text-halo-width": 2.5 } }] : []),
     ...label("vt", false), ...label("vh", true),
   ];
   return { under, over };
@@ -4700,10 +4704,10 @@ function glVectorShow() {
   if (!ski3d?.getStyle()) return;
   const img = ski3dCtx.layers.base !== "Topo";
   ski3d.getStyle().layers.filter(l => /^v[thc]-/.test(l.id)).forEach(l => ski3d.setLayoutProperty(l.id, "visibility", glVectorShown(l.id) ? "visible" : "none"));
-  // The contour lines brown on the Topo, white over imagery
-  if (ski3d.getLayer("vc-line")) ski3d.setPaintProperty("vc-line", "line-color", img ? "#ffffff" : "#a0774f");
+  // The contour lines grey on the Topo, white over imagery
+  if (ski3d.getLayer("vc-line")) ski3d.setPaintProperty("vc-line", "line-color", img ? "#ffffff" : "#6e6e6e");
   if (ski3d.getLayer("vc-label")) {
-    ski3d.setPaintProperty("vc-label", "text-color", img ? "#ffffff" : "#8a6440");
+    ski3d.setPaintProperty("vc-label", "text-color", img ? "#ffffff" : "#5f5f5f");
     ski3d.setPaintProperty("vc-label", "text-halo-color", img ? "rgba(20,21,23,0.75)" : "#f4f2ea");
   }
 }
