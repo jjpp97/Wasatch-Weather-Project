@@ -4888,6 +4888,7 @@ const skiGlWidth = edge => ["interpolate", ["linear"], ["zoom"], ...[10, 11, 12,
 // SVG over the map, under the markers, and redrawn on every frame (skiGlNamesDraw), so never lagging.
 const SKI_GL_FONTS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf"; // (VT_FONTS)
 const SKI_NAME_GAP_PX = 170, SKI_NAME_LEVELS = 7, SVG_NS = "http://www.w3.org/2000/svg";
+const SKI_NAME_HIDE = 0.006; // how much further than the ground a name's spot may be and still show (MapLibre's markers' allowance)
 const SKI_NAME_SIZES = [[9, 6.5], [11, 7], [12, 7.6], [13, 8.3], [14, 9], [16, 9.5]]; // map zoom, letter px
 function skiGlNamePx(z) {
   const s = SKI_NAME_SIZES, i = s.findIndex(([g]) => g > z);
@@ -4932,6 +4933,7 @@ function skiGlNamesDraw() {
     if (!st.widths.has(name)) { st.measure.textContent = name; st.widths.set(name, st.measure.getComputedTextLength() + 4); }
     return (st.widths.get(name) * px) / 10; // measured at 10 px
   };
+  const tr = map.getTerrain() && map.getPitch() > 1 ? map.terrain : null; // (flat: nothing hides them)
   let used = 0;
   for (const l of st.lines) {
     const [w0, s0, e0, n0] = l.box;
@@ -4949,7 +4951,16 @@ function skiGlNamesDraw() {
       let lo = 0, hi = scum.length - 1;
       while (hi - lo > 1) { const m = (lo + hi) >> 1; if (scum[m] <= s) lo = m; else hi = m; }
       const f = (s - scum[lo]) / (scum[hi] - scum[lo] || 1);
-      return { j: lo, x: pts[lo].x + f * (pts[hi].x - pts[lo].x), y: pts[lo].y + f * (pts[hi].y - pts[lo].y) };
+      return { j: lo, f, x: pts[lo].x + f * (pts[hi].x - pts[lo].x), y: pts[lo].y + f * (pts[hi].y - pts[lo].y) };
+    };
+    // In 3D, whether the ground hides that screen point's spot on the line (a ridge in front of it):
+    // its depth from the camera against the ground's drawn there, as MapLibre's markers do
+    const hidden = p => {
+      if (!tr || p.x < 0 || p.y < 0 || p.x >= W || p.y >= H) return false;
+      const A = l.c[idx[p.j]], B = l.c[idx[Math.min(p.j + 1, idx.length - 1)]];
+      const ll = new maplibregl.LngLat(A[0] + p.f * (B[0] - A[0]), A[1] + p.f * (B[1] - A[1]));
+      const ground = tr.depthAtPoint({ x: Math.round(p.x), y: Math.round(p.y) });
+      return map.transform.lngLatToCameraDepth(ll, tr.getElevationForLngLatZoom(ll, map.transform.tileZoom)) - ground > SKI_NAME_HIDE;
     };
     const need = Math.max(SKI_NAME_GAP_PX, w + 60);
     for (let lv = 0; lv < SKI_NAME_LEVELS; lv++) {
@@ -4965,6 +4976,7 @@ function skiGlNamesDraw() {
         if (s - w / 2 < 3 || s + w / 2 > total - 3) continue; // the whole name doesn't fit there
         const a = at(s - w / 2 - 6), c = at(s + w / 2 + 6), mid = at(s);
         if (mid.x < -w || mid.x > W + w || mid.y < -w || mid.y > H + w) continue;
+        if (hidden(mid) || hidden(a) || hidden(c)) continue; // any of it behind a ridge
         let sub = [a, ...pts.slice(a.j + 1, c.j + 1), c];
         if (c.x < a.x) sub = sub.reverse(); // read upright
         let el = st.pool[used];
