@@ -272,6 +272,7 @@ async function main() {
     const loc = locations[0];
     showArea();
     if (LINE) setupLinePage();
+    else setupSummaryCard();
 
     // Run the NWS request in parallel; it renders on its own and never blocks the page
     loadNws(loc);
@@ -1788,13 +1789,13 @@ function topoMap(elId, viewKey, between = null) {
     "Topo high res": detailTopo(),
   };
   bases.Topo.url3d = "vector:topo"; // the smooth map's Topo is a vector map (glVectorLayers); this one's the classic map's
-  // Hi-res satellite opens first; a map left on another base before it existed moves to it once
-  // (`hires` marks the views saved since), then keeps whatever is picked
-  if (!view.hires) view.base = "Hi-res satellite";
   // "Topo" meant the improved topo until the plain one came back under that name; a map left on
   // it then stays on the improved one (`topoHr` marks the views saved since)
   if (!view.topoHr && view.base === "Topo") view.base = "Topo high res";
-  (bases[view.base] ?? bases["Hi-res satellite"]).addTo(map);
+  // Topo opens first; a map left on another base before then moves to it once (`topoStart` marks
+  // the views saved since), then keeps whatever is picked
+  if (!view.topoStart) view.base = "Topo";
+  (bases[view.base] ?? bases.Topo).addTo(map);
   // Contour lines drawn over whichever map is picked: the National Map's contours (40-foot steps
   // with height labels close in, 50 and 100 feet further out), on a clear background. The
   // service has no ready-made tiles, so each square is drawn on request, which can take a few seconds.
@@ -1886,14 +1887,17 @@ function topoMap(elId, viewKey, between = null) {
     if (map.hasLayer(snotel)) snotelKey.addTo(map);
   };
   map.on("zoomend", () => { if (shaded()) showKey(); });
-  let base = bases[view.base] ? view.base : "Hi-res satellite";
+  let base = bases[view.base] ? view.base : "Topo";
   const save = () => {
+    // The smooth map on top of this one saves the view itself (glSaveView); this map, moved along
+    // under it, would put back its own base over the one picked there
+    try { if (map === skiMap && skiGlMain()) return; } catch { /* (not set up yet) */ }
     const c = map.getCenter();
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), forest: map.hasLayer(forest), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
         sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames),
-        bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true, vecContours: true }));
+        bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true, topoStart: true, vecContours: true }));
     } catch { /* not saved */ }
   };
   // Light lettering over imagery, dark over maps (the area names; .on-imagery in style.css)
@@ -2584,6 +2588,7 @@ const SKI_PAST_DAYS = 14; // how far back each line's Snow Summary scrolls
 const USGS_ELEVATION = "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/identify";
 const COMPASS8 = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 let skiMap = null, skiMarkers = null, skiPopupOpen = false;
+let routesLayer = null, routeEditingId = null; // the classic map's routes, and the route being changed (Routes section)
 let skiPointPicker = null; // while a new line is collecting extra points, map clicks go here
 let skiDraft = null, skiDraftChoose = null; // a new line's shape so far, and its main-point choosing, for the 3D view (newSkiLine)
 let skiStopPicking = null; // ends that, for leaving the page mid-way
@@ -2775,6 +2780,14 @@ async function syncOnce() {
     return n && (n.updated || 0) > (r.updated || 0) ? n : r;
   }), ...localNames.filter(n => !remoteNames.some(r => r.id === n.id))].filter(n => !(gone[n.id] != null && gone[n.id] >= (n.updated || 0)));
   if (JSON.stringify(names) !== JSON.stringify(localNames)) saveMapNames(names, false);
+  // Routes: merged the same way
+  const remoteRoutes = Array.isArray(remote.routes) ? remote.routes : [], localRoutes = loadRoutes();
+  const localRouteById = new Map(localRoutes.map(r => [r.id, r]));
+  const routes = [...remoteRoutes.map(r => {
+    const mine = localRouteById.get(r.id);
+    return mine && (mine.updated || 0) > (r.updated || 0) ? mine : r;
+  }), ...localRoutes.filter(r => !remoteRoutes.some(x => x.id === r.id))].filter(r => !(gone[r.id] != null && gone[r.id] >= (r.updated || 0)));
+  if (JSON.stringify(routes) !== JSON.stringify(localRoutes)) saveRoutes(routes, false);
 
   // Photos: upload new ones from here, download new ones from elsewhere, remove removed ones on both
   let localPhotos = [];
@@ -2804,8 +2817,8 @@ async function syncOnce() {
 
   // The file, written back when it differs
   const sorted = obj => Object.fromEntries(Object.entries(obj).sort(([a], [b]) => (a < b ? -1 : 1)));
-  const doc = { version: 1, lines, names, photos: [...index.values()].sort((a, b) => a.added - b.added || (a.id < b.id ? -1 : 1)), gone: sorted(gone) };
-  const was = { version: 1, lines: remoteLines, names: remoteNames, photos: remotePhotos, gone: sorted(remote.gone || {}) };
+  const doc = { version: 1, lines, names, routes, photos: [...index.values()].sort((a, b) => a.added - b.added || (a.id < b.id ? -1 : 1)), gone: sorted(gone) };
+  const was = { version: 1, lines: remoteLines, names: remoteNames, routes: remoteRoutes, photos: remotePhotos, gone: sorted(remote.gone || {}) };
   if (file && JSON.stringify(doc) === JSON.stringify(was)) return true;
   return (await ghWrite(SYNC_FILE, new TextEncoder().encode(JSON.stringify(doc, null, 1)), file?.sha, "Ski lines updated")) != null;
 }
@@ -2999,7 +3012,9 @@ function showSkiMap(on) {
   // Zone sunny days and Zone weekend: zones coming into view, and the markers' size for the zoom
   skiMap.on("moveend", drawZoneMarkers);
   skiMap.on("zoomend", () => skiZoneMarks.forEach(redrawZoneMark));
+  routesLayer = L.layerGroup().addTo(skiMap); // the saved routes, under the lines (drawRoutes)
   skiMarkers = L.layerGroup().addTo(skiMap);
+  drawRoutes();
   skiMap.on("popupopen", () => { skiPopupOpen = true; });
   skiMap.on("popupclose", e => {
     skiPopupOpen = false;
@@ -3015,7 +3030,7 @@ function showSkiMap(on) {
     if (skiAdding) {
       const kind = skiAdding;
       setSkiAdding(false);
-      if (kind === "name") editMapName(e.latlng.wrap()); else newSkiLine(e.latlng.wrap());
+      skiAddAt(kind, e.latlng.wrap());
     }
   });
   drawSkiMarkers();
@@ -3023,9 +3038,11 @@ function showSkiMap(on) {
 }
 
 // A saved line's details, in a panel down the right side of the map instead of a window over it.
-// Opening it moves the map so the line and its avalanche spots sit in the part left uncovered.
+// Opened from the Ski Lines page it moves the map so the line and its avalanche spots sit in the part
+// left uncovered; clicked on the map, the map stays put.
 const SKI_PANEL_W = 340;
 let skiPanel = null, skiPanelLine = null, skiPanelExtras = null, skiPanelGl = [];
+// The map moves onto the line (and stays there when the panel closes)
 function openSkiPanel(l, box, extras) {
   if (!skiPanel) {
     skiPanel = document.createElement("div");
@@ -3554,10 +3571,44 @@ const CUBE_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="
 // and pressing + again calls it off). Without it a tap only closes what's open, so double-tapping
 // to zoom on a phone doesn't start lines.
 const PLUS_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
-let skiAdding = false; // false, or what the next tap adds: "line", or "name" (an area name, Aa)
+let skiAdding = false; // false, or what the next tap adds: "line", "forecast" (a forecast point), "route", or "name" (an area name, Aa)
+const SKI_ADD_KINDS = { line: ["Ski line", "the line starts"], forecast: ["Forecast point", "you want the forecast"], route: ["Route", "the route starts"] };
+// What a tap on the map does once + and one of its choices were picked
+function skiAddAt(kind, ll) {
+  if (kind === "name") editMapName(ll);
+  else if (kind === "forecast") openSpotForecast(ll, skiMap, skiMapTop() + 16);
+  else if (kind === "route") newRoute(ll); // the first point; then each tap adds the next (newRoute)
+  else newSkiLine(ll);
+}
+// + opens a little menu beside it: Ski line, Forecast point or Route. Picking one, the next tap on the
+// map is where it goes (a hint says so). Pressed while one's waiting, + calls it off.
+function skiAddPress(holder) {
+  document.querySelectorAll(".ski-add-menu").forEach(m => m.remove());
+  if (skiAdding && skiAdding !== "name") { setSkiAdding(false); return; }
+  skiStopPicking?.(); skiMap?.closePopup(); closeSkiSheet(); closeSkiPanel();
+  setSkiAdding(false);
+  const menu = document.createElement("div");
+  menu.className = "ski-add-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `<span class="ski-add-menu-title">Add</span>` + Object.entries(SKI_ADD_KINDS).map(([kind, [label]]) =>
+    `<button type="button" role="menuitem" data-kind="${kind}"><i class="ski-add-dot ski-add-${kind}"></i>${label}</button>`).join("");
+  ["click", "dblclick", "mousedown", "touchstart", "pointerdown", "wheel"].forEach(t => menu.addEventListener(t, e => e.stopPropagation()));
+  menu.onclick = e => {
+    const kind = e.target.closest("[data-kind]")?.dataset.kind;
+    if (!kind) return;
+    menu.remove();
+    setSkiAdding(true, kind);
+  };
+  holder.append(menu);
+  // Closed by a tap anywhere else (or Escape)
+  const away = e => { if (!menu.contains(e.target) && !holder.contains(e.target)) close(); };
+  const esc = e => { if (e.key === "Escape") close(); };
+  const close = () => { menu.remove(); document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", esc); };
+  setTimeout(() => { document.addEventListener("pointerdown", away, true); document.addEventListener("keydown", esc); });
+}
 function setSkiAdding(on, kind = "line") {
   skiAdding = on ? kind : false;
-  document.querySelectorAll(".ski-add-btn a, .ski-add-3d button").forEach(b => b.setAttribute("aria-pressed", skiAdding === "line"));
+  document.querySelectorAll(".ski-add-btn a, .ski-add-3d button").forEach(b => b.setAttribute("aria-pressed", !!skiAdding && skiAdding !== "name"));
   document.querySelectorAll(".ski-name-btn a").forEach(b => b.setAttribute("aria-pressed", skiAdding === "name"));
   document.querySelectorAll(".ski-add-hint").forEach(h => h.remove());
   skiMap?.getContainer().classList.toggle("ski-adding", !!skiAdding);
@@ -3565,7 +3616,7 @@ function setSkiAdding(on, kind = "line") {
   if (!skiAdding || !skiMap) return;
   const hint = document.createElement("div");
   hint.className = "ski-add-hint";
-  hint.innerHTML = `Tap the map where ${skiAdding === "name" ? "the name goes" : "the line starts"} <button type="button">Cancel</button>`;
+  hint.innerHTML = `Tap the map where ${skiAdding === "name" ? "the name goes" : SKI_ADD_KINDS[skiAdding]?.[1] ?? "the line starts"} <button type="button">Cancel</button>`;
   hint.querySelector("button").onclick = e => { e.stopPropagation(); setSkiAdding(false); };
   ["click", "dblclick", "mousedown", "touchstart", "pointerdown", "wheel"].forEach(t => hint.addEventListener(t, e => e.stopPropagation()));
   skiOverlayHost().append(hint);
@@ -3574,11 +3625,10 @@ function skiAddControl() {
   const ctl = L.control({ position: "bottomleft" });
   ctl.onAdd = () => {
     const div = L.DomUtil.create("div", "leaflet-bar ski-add-btn");
-    div.innerHTML = `<a href="#" role="button" title="Add a ski line" aria-label="Add a ski line" aria-pressed="false">${PLUS_ICON}</a>`;
+    div.innerHTML = `<a href="#" role="button" title="Add a ski line, forecast point or route" aria-label="Add a ski line, forecast point or route" aria-haspopup="menu" aria-pressed="false">${PLUS_ICON}</a>`;
     div.firstChild.addEventListener("click", e => {
       e.preventDefault(); e.stopPropagation();
-      if (skiAdding !== "line") { skiStopPicking?.(); skiMap.closePopup(); closeSkiSheet(); closeSkiPanel(); }
-      setSkiAdding(skiAdding !== "line");
+      skiAddPress(div);
     });
     L.DomEvent.disableClickPropagation(div);
     return div;
@@ -4427,7 +4477,7 @@ function glSaveView() {
   let v = {};
   try { v = JSON.parse(localStorage.getItem(SKI_MAP_VIEW_KEY)) || {}; } catch { /* a fresh one */ }
   const c = ski3d.getCenter(), { base, on } = ski3dCtx.layers;
-  Object.assign(v, { lat: c.lat, lon: c.lng, zoom: ski3d.getZoom() + 1, bearing: Math.round(-ski3d.getBearing() * 10) / 10, base, hires: true, topoHr: true });
+  Object.assign(v, { lat: c.lat, lon: c.lng, zoom: ski3d.getZoom() + 1, bearing: Math.round(-ski3d.getBearing() * 10) / 10, base, hires: true, topoHr: true, topoStart: true });
   const keys = { contours: "contours", forest: "forest", slope: "slope", aspect: "aspect", sat: "sat", avy: "avy", sun: "sun", hours: "sunHours", snotel: "snotel", names: "names" };
   Object.entries(keys).forEach(([id, key]) => { if (id in on) v[key] = !!on[id]; });
   try { localStorage.setItem(SKI_MAP_VIEW_KEY, JSON.stringify(v)); } catch { /* not saved */ }
@@ -4622,7 +4672,7 @@ async function glPeaks() {
 // roads, trails, streams, lakes, woods, lifts and named peaks from OpenStreetMap (OpenFreeMap's
 // squares); the shading from the ground's heights (the same squares 3D stands on); contour lines in
 // feet worked out from those heights in the browser (maplibre-contour). Hybrid uses the roads,
-// trails and names over the imagery. Layer ids: "vt-" Topo's, "vh-" Hybrid's, "vc-" the contour
+// trails and names over the imagery. Layer ids: "vt-" Topo's, "vh-" Hybrid's, "vb-" the borders (every base map), "vc-" the contour
 // lines (the Contour lines layer, over any base map). On satellite the contours go white.
 const VT_FONTS = { reg: ["Noto Sans Regular"], bold: ["Noto Sans Bold"], ital: ["Noto Sans Italic"] };
 const VT_CREDIT = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> © <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
@@ -4652,6 +4702,8 @@ function glVectorSources() {
 // zoom 11.5; names hidden rather than crossing other names. Slate blue on maps, white over imagery.
 const DRAINAGES_URL = "drainages.geojson?v=1";
 const DR_INK = "#3f6584";
+// The borders: admin level, name, colour on the Topo, colour over imagery, width at zoom 4 and 12
+const BORDER_INK = [[4, "state", "#8a7d9c", "#e4dcf2", 0.8, 1.8], [2, "country", "#6e5a85", "#f1ebfb", 1.4, 3]];
 // Its layers in two parts: what lies under the overlays (ground, shading, water, roads, trails), and
 // its lettering, over them
 function glVectorLayers() {
@@ -4684,9 +4736,10 @@ function glVectorLayers() {
     osm("vt-track", "transportation", { type: "line", filter: ["==", ["get", "class"], "track"], paint: { "line-color": "#8a6a4a", "line-width": 1.2, "line-dasharray": [3, 2] } }),
     osm("vt-path", "transportation", { type: "line", filter: ["==", ["get", "class"], "path"], paint: { "line-color": "#b0412e", "line-width": zw(0.8, 1.6), "line-dasharray": [2, 1.5] } }),
     osm("vt-lift", "transportation", { type: "line", filter: ["==", ["get", "class"], "aerialway"], paint: { "line-color": "#333333", "line-width": 1 } }),
-    // State and country borders (on land only), purple-grey dash-dot, the country ones heavier
-    ...[[4, "state", "#8a7d9c", 0.8, 1.8], [2, "country", "#6e5a85", 1.4, 3]].map(([lvl, name, color, a, b]) =>
-      osm(`vt-border-${name}`, "boundary", { type: "line", filter: ["all", ["==", ["get", "admin_level"], lvl], ["!=", ["get", "maritime"], 1]],
+    // State and country borders (on land only), purple-grey dash-dot, the country ones heavier; on
+    // every base map ("vb-"), light lilac over the imagery (BORDER_INK, glVectorShow)
+    ...BORDER_INK.map(([lvl, name, color, , a, b]) =>
+      osm(`vb-border-${name}`, "boundary", { type: "line", filter: ["all", ["==", ["get", "admin_level"], lvl], ["!=", ["get", "maritime"], 1]],
         layout: { "line-join": "round" }, paint: { "line-color": color, "line-opacity": 0.8, "line-width": ["interpolate", ["linear"], ["zoom"], 4, a, 12, b], "line-dasharray": [4, 2, 1, 2] } })),
     // Hybrid: over the imagery, light lines with dark edges
     osm("vh-stream", "waterway", { type: "line", minzoom: 11, paint: { "line-color": "#8fc3ee", "line-opacity": 0.8, "line-width": zw(0.6, 1.6) } }),
@@ -4743,6 +4796,10 @@ function glVectorShow() {
   if (!ski3d?.getStyle()) return;
   const img = ski3dCtx.layers.base !== "Topo";
   ski3d.getStyle().layers.filter(l => /^v[thc]-/.test(l.id)).forEach(l => ski3d.setLayoutProperty(l.id, "visibility", glVectorShown(l.id) ? "visible" : "none"));
+  // The borders on every base map: purple-grey on the Topo, light lilac over imagery
+  BORDER_INK.forEach(([, name, topo, light]) => {
+    if (ski3d.getLayer(`vb-border-${name}`)) ski3d.setPaintProperty(`vb-border-${name}`, "line-color", img ? light : topo);
+  });
   // The drainages slate blue on the Topo, white over imagery
   if (ski3d.getLayer("vd-line")) ski3d.setPaintProperty("vd-line", "line-color", img ? "#ffffff" : DR_INK);
   ["vd-name", "vd-basin"].filter(id => ski3d.getLayer(id)).forEach(id => {
@@ -5014,7 +5071,7 @@ function skiGlNamesDraw() {
 let ski3dCtx = null; // { from: the Leaflet map, info: its layers3d(), layers: { base, on }, ... }
 const SKI3D_ORDER = ["sat", "contours", "slope", "aspect", "sun", "hours", "avy-fill", "avy-line", "avy-x", "snotel"];
 // The first layer drawn above `id` that's there, to add `id` under it (the drawn lines above all)
-const ski3dBefore = id => SKI3D_ORDER.slice(SKI3D_ORDER.indexOf(id) + 1).find(l => ski3d.getLayer(l)) ?? "ski-edge";
+const ski3dBefore = id => SKI3D_ORDER.slice(SKI3D_ORDER.indexOf(id) + 1).find(l => ski3d.getLayer(l)) ?? (ski3d.getLayer("route-edge") ? "route-edge" : "ski-edge"); // (under the routes too)
 let sunProtocol = false, ski3dSunBusy = 0;
 function addSunProtocol() {
   if (sunProtocol) return;
@@ -5340,6 +5397,7 @@ async function showSki3d(on, opts = {}) {
           encoding: "terrarium", tileSize: 256, maxzoom: 15, attribution: "Terrain: Mapzen, AWS Open Data" },
         ...Object.fromEntries(tiled.map(o => [o.id, raster(o.tiles, { minzoom: o.minzoom ?? 0, maxzoom: o.maxzoom ?? 17 })])),
         "ski-lines": { type: "geojson", data: ski3dCtx.lines() },
+        routes: { type: "geojson", data: routesGeo() }, // the saved routes shown (routeGlLayers)
         "ski-draft": { type: "geojson", data: { type: "FeatureCollection", features: [] } }, // a new line being made
         ...(ofSkiMap ? zoneGlSources() : {}), // the area zones (zoneGlLayers)
       },
@@ -5350,6 +5408,7 @@ async function showSki3d(on, opts = {}) {
         ...tiled.map(o => ({ id: o.id, type: "raster", source: o.id, layout: shown(o.on), paint: { "raster-opacity": o.opacity } })),
         ...(ofSkiMap ? zoneGlLayers() : []), // the area zones, under the lines
         ...vec.over.map(vecShown), // its lettering
+        ...routeGlLayers(), // the routes, under the lines
         { id: "ski-edge", type: "line", source: "ski-lines", layout: { "line-join": "round", "line-cap": "round" },
           // (saved lines have no dark edge, for a thin, sharp look; GPS tracks keep theirs)
           paint: { "line-color": "#141517", "line-width": skiGlWidth(true), "line-opacity": ["case", ["has", "bold"], 0, 0.45] } },
@@ -5390,8 +5449,8 @@ async function showSki3d(on, opts = {}) {
     onAdd() {
       this.el = document.createElement("div");
       this.el.className = "maplibregl-ctrl maplibregl-ctrl-group ski-add-3d";
-      this.el.innerHTML = `<button type="button" title="Add a ski line" aria-label="Add a ski line" aria-pressed="${skiAdding}">${PLUS_ICON}</button>`;
-      this.el.firstChild.onclick = () => setSkiAdding(!skiAdding);
+      this.el.innerHTML = `<button type="button" title="Add a ski line, forecast point or route" aria-label="Add a ski line, forecast point or route" aria-haspopup="menu" aria-pressed="${!!skiAdding && skiAdding !== "name"}">${PLUS_ICON}</button>`;
+      this.el.firstChild.onclick = e => { e.stopPropagation(); skiAddPress(this.el); };
       return this.el;
     },
     onRemove() { this.el.remove(); },
@@ -5427,7 +5486,7 @@ async function showSki3d(on, opts = {}) {
       const ll = L.latLng(e.lngLat.lat, e.lngLat.lng).wrap();
       if (skiPointPicker) { if (!skiDraftChoose?.(e.point)) skiPointPicker(ll); return; }
       // A line or a SNOTEL station opens its own window; an open window just closes (by itself)
-      const clickable = ["ski-hit", "snotel"].filter(id => ski3d.getLayer(id));
+      const clickable = ["ski-hit", "route-hit", "snotel"].filter(id => ski3d.getLayer(id));
       if (ski3d.queryRenderedFeatures(e.point, { layers: clickable }).length) return;
       if (ski3d.getContainer().querySelector(".maplibregl-popup")) return;
       if (skiSheetNow?.shown) { closeSkiSheet(); return; }
@@ -5435,12 +5494,20 @@ async function showSki3d(on, opts = {}) {
       if (skiAdding) { // only after + (or Aa) was pressed, as in 2D
         const kind = skiAdding;
         setSkiAdding(false);
-        if (kind === "name") editMapName(ll); else newSkiLine(ll);
+        skiAddAt(kind, ll);
       }
     });
     ski3d.on("click", "ski-hit", e => { if (!skiPointPicker) ski3dOpenLine(e.features[0].properties.id); });
     ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
     ski3d.on("mouseleave", "ski-hit", () => { ski3d.getCanvas().style.cursor = ""; });
+    // A route opens its preview (openRoutePanel), unless a line is under the click too (the line wins)
+    ski3d.on("click", "route-hit", e => {
+      if (skiPointPicker || ski3d.queryRenderedFeatures(e.point, { layers: ["ski-hit"] }).length) return;
+      if (skiSheetNow?.shown) closeSkiSheet();
+      openRoutePanel(e.features[0].properties.id);
+    });
+    ski3d.on("mouseenter", "route-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
+    ski3d.on("mouseleave", "route-hit", () => { ski3d.getCanvas().style.cursor = ""; });
   }
   const names = () => div.classList.toggle("ski3d-labels-off", ski3d.getZoom() < 10);
   ski3d.on("zoom", names);
@@ -5488,7 +5555,7 @@ async function showSki3d(on, opts = {}) {
     map.on("zoomend", () => skiZoneMarks.forEach(redrawZoneMark));
     map.on("moveend", () => { if (map !== ski3d) return; drawZoneMarkers(); glSaveView(); });
     map.on("rotateend", glSaveView);
-    if (skiPanelLine) skiOpeners.get(skiPanelLine)?.(); // a line's panel already open (from Ski Lines) moves onto it
+    if (skiPanelLine) skiOpeners.get(skiPanelLine)?.(); // a line's panel already open moves onto it in the 3D view
     return;
   }
   map.on("load", () => {
@@ -6176,11 +6243,24 @@ function skiSheet(content, onClose) {
   el.querySelectorAll(".ski-sheet-scroll").forEach(b => {
     b.onclick = () => strip.scrollBy({ left: Number(b.dataset.dir) * strip.clientWidth * 0.8, behavior: "smooth" });
   });
-  let closed = false;
+  let closed = false, host = null;
+  // While it's open the map's corner buttons stay, lifted just above it (--ski-sheet-h, style.css), with
+  // a red × at the top of the left-hand ones (over the compass and zoom) that stops without saving
+  const lift = new ResizeObserver(() => host?.style.setProperty("--ski-sheet-h", `${el.offsetHeight}px`));
+  const cancel = document.createElement("div");
+  cancel.innerHTML = '<button type="button" title="Stop, without saving" aria-label="Stop, without saving">×</button>';
+  ["click", "dblclick", "mousedown", "touchstart", "pointerdown", "wheel"].forEach(t => cancel.addEventListener(t, e => e.stopPropagation()));
+  cancel.querySelector("button").onclick = () => sheet.close();
   const sheet = {
     shown: false,
     open() {
-      skiOverlayHost().appendChild(el);
+      host = skiOverlayHost();
+      host.appendChild(el);
+      host.style.setProperty("--ski-sheet-h", `${el.offsetHeight}px`);
+      lift.observe(el);
+      const gl = host.id === "ski-map-3d";
+      cancel.className = `ski-sheet-cancel ${gl ? "maplibregl-ctrl" : "leaflet-control"}`;
+      host.querySelector(gl ? ".maplibregl-ctrl-bottom-left" : ".leaflet-bottom.leaflet-left")?.prepend(cancel); // (the corner's first is its top)
       sheet.shown = skiPopupOpen = true;
       skiSheetNow = sheet;
       requestAnimationFrame(arrows);
@@ -6188,6 +6268,9 @@ function skiSheet(content, onClose) {
     },
     hide() {
       el.remove();
+      cancel.remove();
+      lift.disconnect();
+      host?.style.removeProperty("--ski-sheet-h");
       sheet.shown = skiPopupOpen = false;
       window.removeEventListener("resize", arrows);
     },
@@ -6224,15 +6307,15 @@ function newSkiLine(latlng, existing = null) {
     `<button type="button" class="fav-btn ski-chip" data-value="${value}" aria-pressed="false">${label}</button>`).join("")}</div>`;
   box.innerHTML = `<section class="ski-sheet-part">
       <b>${existing ? "Modify ski line" : "New ski line"}</b><div class="muted small ski-terrain">Checking the slope here…</div>
+      <div class="small ski-draw-tip">Tap the map for each point down the line, then <b>Save</b>.</div>
       <input class="fav-name" type="text" placeholder="Name this line" aria-label="Name this line">
-      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>${existing ? ""
-        : '<button type="button" class="fav-btn ski-just-forecast" data-go="forecast" title="No line: just the weather forecast for this spot">Just forecast point</button>'}<span class="ski-pick-tools" hidden></span></div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button><span class="ski-pick-tools" hidden></span></div>
     </section>
     <section class="ski-sheet-part ski-extra">
       <span class="muted small">Main point <i>(the marker, and what the forecast is for)</i></span>
       <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="move">⤧ Move main point</button></div>
       <span class="muted small">The rest of the line <i>(optional)</i></span>
-      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="route">✎ Draw the line</button></div>
+      <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="route">✎ Draw more of the line</button></div>
       <span class="muted small ski-note" data-note="route" hidden></span>
     </section>
     <section class="ski-sheet-part ski-extra">
@@ -6288,6 +6371,7 @@ function newSkiLine(latlng, existing = null) {
     spotsNote.hidden = !spots.length;
     spotsNote.textContent = spots.length ? `${spots.length} spot${spots.length === 1 ? "" : "s"}: ${describe(spots)}.` : "";
     pickTools.hidden = !mode;
+    box.querySelector(".ski-draw-tip").hidden = mode !== "route"; // the tip only while drawing
     pickTools.innerHTML = !mode ? "" : (mode === "main" ? '<span class="ski-pick-label">Choose Forecast Point</span>' : "") +
       (mode === "route" && route.length ? '<button type="button" class="fav-btn ski-pick-btn" data-pick="undo">Undo</button>' : "") +
       `<button type="button" class="fav-btn ski-pick-btn" data-pick="done">${mode === "move" ? "Cancel" : mode === "main" ? "Keep this one" : "Done"}</button>`;
@@ -6315,20 +6399,8 @@ function newSkiLine(latlng, existing = null) {
     return true;
   };
   ski3dDraftDraw(); // the start point shows in 3D at once
-  // "Just forecast point", beside Save, only while nothing's been started: no name, no line drawn,
-  // no avalanche spots or picked aspects or bands, and not picking on the map
-  const justForecast = box.querySelector('[data-go="forecast"]');
-  const drawJustForecast = () => {
-    if (!justForecast) return;
-    justForecast.hidden = !!(box.querySelector("input").value.trim() || route.length || spots.length || mode ||
-      box.querySelector('.ski-chip[aria-pressed="true"]:not(.own)'));
-  };
-  justForecast?.addEventListener("click", e => {
-    e.stopPropagation(); // not a map click
-    const at = latlng;
-    popup.close();
-    openSpotForecast(at, skiMap, skiMapTop() + 16);
-  });
+  // (a forecast point or a route is picked from +'s menu instead: skiAddPress)
+  const drawJustForecast = () => {};
   // A point clicked now (its aspect and height looked up), or one already saved (`saved`)
   const point = (ll, saved = null) => {
     const p = { lat: Number(ll.lat.toFixed(5)), lon: Number(ll.lng.toFixed(5)), ready: false };
@@ -6450,6 +6522,9 @@ function newSkiLine(latlng, existing = null) {
     (existing.points || []).forEach(p => addSpot(L.latLng(p.lat, p.lon), p));
   }
   let terrain = lookUpStart(existing ? Promise.resolve({ ft: existing.ft, aspect: existing.aspect, slope: existing.slope }) : terrainAt(lat, lon));
+  // Drawing from the start, as a route is: each tap on the map adds the line's next point (Undo and
+  // Done beside Save; Done goes on to choosing the main point), with no "Draw the line" to press first
+  picking("route");
   if (matchMedia("(pointer: fine)").matches) input.focus(); // with a mouse; on a touch screen it would raise the keyboard over the map
   // Save: the line is saved and the window closed at once, with whatever heights and aspects are
   // known; any still being looked up are filled into the saved line when they come
@@ -6894,7 +6969,290 @@ function openSkiLines(id) {
 function showSkiLineOnMap(id) {
   document.querySelector('.tab[data-view="skimap"]').click();
   if (!skiMap) return;
-  skiOpeners.get(id)?.();
+  skiOpeners.get(id)?.(); // the map moves onto it
+}
+
+// ---------- Routes ----------
+// A route is a way through the mountains drawn on the Ski Line Map: usually up a skin track, down a
+// line, maybe on to more lines or areas, wherever someone means to go. Made from the + window's
+// "Route" button (newRoute): each click on the map adds a point. Saved in this browser under
+// ROUTES_KEY, and synced with the lines (syncOnce) and stamped and removed the same way. Each keeps
+// its distance, its climb and descent, and its height profile, worked out from AWS's elevation tiles
+// (the 3D view's, demTile) every ROUTE_STEP_M along it. Drawn on both maps in ROUTE_INK with a white
+// edge and its name along it, under the lines; "Show on map" (on the Routes page) hides or shows each.
+const ROUTES_KEY = "wasatch-routes-v1", ROUTE_INK = "#7b3fa0", ROUTE_INK_LIGHT = "#c49be0", ROUTE_DEM_Z = 14, ROUTE_STEP_M = 25;
+const loadRoutes = () => { try { const r = JSON.parse(localStorage.getItem(ROUTES_KEY)); return Array.isArray(r) ? r : []; } catch { return []; } };
+// Saves the routes; an edit stamps changed ones with `updated`, notes removed ones, and syncs (as saveSkiLines)
+function saveRoutes(routes, edited = true) {
+  if (edited) {
+    const now = Date.now(), before = new Map(loadRoutes().map(r => [r.id, r]));
+    routes.forEach(r => { const was = before.get(r.id); if (!was || JSON.stringify({ ...was, updated: 0 }) !== JSON.stringify({ ...r, updated: 0 })) r.updated = now; });
+    noteGone([...before.keys()].filter(id => !routes.some(r => r.id === id)));
+    skiSyncSoon();
+  }
+  try { localStorage.setItem(ROUTES_KEY, JSON.stringify(routes)); } catch { alert("This browser wouldn't save the route."); }
+  drawRoutes();
+}
+const routeMetres = ([la1, lo1], [la2, lo2]) => Math.hypot((lo2 - lo1) * 111320 * Math.cos(((la1 + la2) / 2) * Math.PI / 180), (la2 - la1) * 110540);
+const routeLength = pts => pts.reduce((s, p, i) => (i ? s + routeMetres(pts[i - 1], p) : 0), 0);
+const routeMiles = m => `${(m / 1609.344).toFixed(m < 16093 ? 1 : 0)} mi`;
+const routeFt = ft => `${Math.round(ft).toLocaleString()} ft`;
+// The ground's height (m) at a spot: the tiles' heights between their four nearest points
+async function routeHeight(lat, lon) {
+  const n = 2 ** ROUTE_DEM_Z;
+  const x = ((lon + 180) / 360) * n * 256 - 0.5, y = ((1 - Math.asinh(Math.tan((lat * Math.PI) / 180)) / Math.PI) / 2) * n * 256 - 0.5;
+  const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
+  const at = async (X, Y) => { const t = await demTile(ROUTE_DEM_Z, Math.floor(X / 256), Math.floor(Y / 256)); return t ? t[(Y & 255) * 256 + (X & 255)] : null; };
+  const [a, b, c, d] = await Promise.all([at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1)]);
+  if ([a, b, c, d].some(v => v == null)) return a ?? b ?? c ?? d;
+  return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+// Along a route every ROUTE_STEP_M: its length (m), the climb and descent (ft; the heights evened out
+// over five steps first, so the tiles' small bumps don't add up), its highest and lowest points (ft),
+// and the profile, at most 120 points of [metres along, ft]
+async function routeProfile(pts) {
+  const samples = [{ d: 0, p: pts[0] }];
+  let run = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const seg = routeMetres(pts[i - 1], pts[i]), k = Math.max(1, Math.ceil(seg / ROUTE_STEP_M));
+    for (let j = 1; j <= k; j++) samples.push({ d: run + (seg * j) / k, p: [pts[i - 1][0] + ((pts[i][0] - pts[i - 1][0]) * j) / k, pts[i - 1][1] + ((pts[i][1] - pts[i - 1][1]) * j) / k] });
+    run += seg;
+  }
+  const raw = await Promise.all(samples.map(s => routeHeight(s.p[0], s.p[1])));
+  const m = raw.map((v, i) => v ?? raw.slice(0, i).reverse().find(x => x != null) ?? raw.find(x => x != null) ?? 0);
+  const even = m.map((_, i) => { const w = m.slice(Math.max(0, i - 2), i + 3); return w.reduce((s, v) => s + v, 0) / w.length; });
+  let up = 0, down = 0;
+  for (let i = 1; i < even.length; i++) { const dz = even[i] - even[i - 1]; if (dz > 0) up += dz; else down -= dz; }
+  const FT = 3.28084, every = Math.max(1, Math.ceil(samples.length / 120));
+  const prof = samples.filter((_, i) => i % every === 0 || i === samples.length - 1).map((s, j, kept) => [Math.round(s.d), Math.round(m[samples.indexOf(kept[j])] * FT)]);
+  return { dist: Math.round(run), up: Math.round(up * FT), down: Math.round(down * FT), top: Math.round(Math.max(...m) * FT), low: Math.round(Math.min(...m) * FT), prof };
+}
+// The little height-over-distance graph: the ground filled under the line, the top and bottom heights at the left
+function routeProfileSvg(prof, w = 260, h = 64) {
+  if (!prof?.length) return "";
+  const D = prof.at(-1)[0] || 1, fts = prof.map(p => p[1]), lo = Math.min(...fts), hi = Math.max(...fts), span = Math.max(hi - lo, 300);
+  const X = d => ((d / D) * w).toFixed(1), Y = f => (14 + (1 - (f - lo) / span) * (h - 18)).toFixed(1);
+  const line = prof.map(([d, f]) => `${X(d)},${Y(f)}`).join(" ");
+  return `<svg class="route-profile-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Height along the route, from ${routeFt(lo)} to ${routeFt(hi)}">
+    <polygon points="0,${h} ${line} ${w},${h}" fill="${ROUTE_INK}" fill-opacity="0.35"/>
+    <polyline points="${line}" fill="none" stroke="${ROUTE_INK_LIGHT}" stroke-width="1.6" stroke-linejoin="round"/>
+    <text x="2" y="10">${routeFt(hi)}</text><text x="2" y="${h - 3}">${routeFt(lo)}</text></svg>`;
+}
+const routeNumbers = r => `<b>↑ ${routeFt(r.up ?? 0)}</b> up · ${routeMiles(r.dist ?? routeLength(r.pts))} · ↓ ${routeFt(r.down ?? 0)} down`;
+// The routes shown, as GeoJSON for the smooth map (the one being changed is drawn by its window instead)
+function routesGeo() {
+  return { type: "FeatureCollection", features: loadRoutes().filter(r => r.shown !== false && r.id !== routeEditingId && r.pts?.length > 1)
+    .map(r => ({ type: "Feature", properties: { id: r.id, name: r.name }, geometry: { type: "LineString", coordinates: r.pts.map(([la, lo]) => [lo, la]) } })) };
+}
+// On the smooth map: a white edge, the purple line, its name along it (zoomed in), and a wide clear band to click
+const routeGlLayers = () => {
+  const round = { "line-join": "round", "line-cap": "round" }, w = (a, b) => ["interpolate", ["linear"], ["zoom"], 10, a, 15, b];
+  return [
+    { id: "route-edge", type: "line", source: "routes", layout: round, paint: { "line-color": "#ffffff", "line-width": w(3.4, 6), "line-opacity": 0.85 } },
+    { id: "route-line", type: "line", source: "routes", layout: round, paint: { "line-color": ROUTE_INK, "line-width": w(1.6, 3) } },
+    { id: "route-name", type: "symbol", source: "routes", minzoom: 11.5, layout: { "symbol-placement": "line", "text-field": ["get", "name"],
+      "text-font": VT_FONTS.bold, "text-size": 10.5, "text-letter-spacing": 0.03, "symbol-spacing": 420, "text-max-angle": 35 },
+      paint: { "text-color": ROUTE_INK, "text-halo-color": "#ffffff", "text-halo-width": 1.6 } },
+    { id: "route-hit", type: "line", source: "routes", paint: { "line-color": "#000", "line-width": 14, "line-opacity": 0 } },
+  ];
+};
+// Redraws the routes wherever they show: both maps, and the Routes page
+function drawRoutes() {
+  if (ski3d) ski3d.getSource("routes")?.setData(routesGeo());
+  if (routesLayer) {
+    routesLayer.clearLayers();
+    loadRoutes().filter(r => r.shown !== false && r.id !== routeEditingId && r.pts?.length > 1).forEach(r => {
+      L.polyline(r.pts, { color: "#ffffff", weight: 5.5, opacity: 0.85, interactive: false }).addTo(routesLayer);
+      L.polyline(r.pts, { color: ROUTE_INK, weight: 2.6, bubblingMouseEvents: false }).bindTooltip(escHtml(r.name), { sticky: true })
+        .on("click", () => { if (!skiPointPicker) openRoutePanel(r.id); }).addTo(routesLayer);
+    });
+  }
+  if (!document.getElementById("view-routes")?.hidden) renderRoutes();
+}
+function editRoute(id) {
+  const r = loadRoutes().find(x => x.id === id);
+  if (r) newRoute(null, r);
+}
+// A route as a GPX file (its points, in order), for a GPS watch or phone app (downloadGpx)
+function downloadRouteGpx(id) {
+  const r = loadRoutes().find(x => x.id === id);
+  if (r?.pts?.length) downloadGpx({ name: r.name, coords: r.pts });
+}
+// A route clicked on the map: a short preview in the lines' panel down the right side (openSkiPanel's),
+// with just its name, climb, distance and descent and its height graph (GPX, Modify and Remove under
+// them); the map moves onto the route
+function openRoutePanel(id) {
+  const r = loadRoutes().find(x => x.id === id);
+  if (!r) return;
+  if (!skiPanel) {
+    skiPanel = document.createElement("div");
+    skiPanel.className = "ski-panel";
+    L.DomEvent.disableClickPropagation(skiPanel);
+    L.DomEvent.disableScrollPropagation(skiPanel);
+    skiMap.getContainer().appendChild(skiPanel);
+  }
+  closeSkiPanel();
+  skiPanelLine = `route:${id}`; // (a click on the map closes it, as a line's)
+  const box = document.createElement("div");
+  box.className = "ski-pop ski-pop-wide route-pop";
+  box.innerHTML = `<button type="button" class="ski-panel-close" aria-label="Close" title="Close">×</button>
+    <div class="ski-pop-head"><b>${escHtml(r.name)}</b></div>
+    <p class="small route-nums">${routeNumbers(r)}</p>
+    ${routeProfileSvg(r.prof)}
+    <div class="ski-pop-tools"><button type="button" class="fav-btn" data-go="gpx" title="Download this route as a GPX file, for a GPS watch or app">⬇ GPX</button>
+      <button type="button" class="fav-btn" data-go="edit">Modify</button>
+      <button type="button" class="fav-btn" data-go="remove">Remove</button></div>`;
+  box.onclick = e => {
+    e.stopPropagation(); // never a map click
+    const go = e.target.closest("[data-go]")?.dataset.go;
+    if (e.target.closest(".ski-panel-close")) closeSkiPanel();
+    if (go === "gpx") downloadRouteGpx(id);
+    if (go === "edit") { closeSkiPanel(); editRoute(id); }
+    if (go === "remove" && confirm(`Remove the route "${r.name}"?`)) { closeSkiPanel(); saveRoutes(loadRoutes().filter(x => x.id !== id)); }
+  };
+  skiPanel.replaceChildren(box);
+  skiPanel.hidden = false;
+  const host = skiOverlayHost();
+  if (skiPanel.parentElement !== host) host.appendChild(skiPanel);
+  // The map moves onto the route, clear of the panel (and stays there when the panel closes)
+  if (r.pts?.length < 2) return;
+  const b = L.latLngBounds(r.pts.map(p => [p[0], p[1]])).pad(0.15);
+  if (host !== skiMap.getContainer()) {
+    const panelW = Math.min(SKI_PANEL_W, host.clientWidth - 120);
+    ski3d.fitBounds([[b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()]], { padding: { top: 60 + skiMapTop(), left: 60, right: panelW + 40, bottom: 40 },
+      maxZoom: 15, bearing: ski3d.getBearing(), pitch: ski3d.getPitch(), duration: 700 });
+  } else {
+    const panelW = Math.min(SKI_PANEL_W, skiMap.getSize().x - 120);
+    skiMap.fitBounds(b, { paddingTopLeft: [60, 60 + skiMapTop()], paddingBottomRight: [panelW + 40, 40], maxZoom: 16 });
+  }
+}
+// The window for a new route (from `start`) or a saved one: its name, distance, climb and profile as
+// it's drawn; every click on the map adds a point (Undo takes the last off); Save, and Remove for a saved one
+function newRoute(start, existing = null) {
+  if (existing) { routeEditingId = existing.id; drawRoutes(); }
+  const pts = existing ? existing.pts.map(p => [...p]) : [[Number(start.lat.toFixed(5)), Number(start.lng.toFixed(5))]];
+  const box = document.createElement("div");
+  box.className = "ski-pop ski-sheet-body";
+  box.innerHTML = `<section class="ski-sheet-part">
+      <b>${existing ? "Modify route" : "New route"}</b><div class="small route-sheet-nums"></div>
+      <input class="fav-name" type="text" placeholder="Name this route" aria-label="Name this route">
+      <div class="ski-pop-tools"><button type="button" class="fav-btn ski-save" data-go="save">Save</button>
+        <button type="button" class="fav-btn ski-pick-btn" data-go="undo">Undo</button>
+        ${existing ? '<button type="button" class="fav-btn" data-go="remove">Remove</button>' : ""}</div>
+    </section>
+    <section class="ski-sheet-part">
+      <span class="muted small">Click the map for each point along the way: up the skin track, down a line, on to the next one. <b>Undo</b> takes the last point off.</span>
+      <div class="route-sheet-profile"></div>
+    </section>`;
+  const name = box.querySelector("input");
+  name.value = existing?.name ?? "";
+  const drawn = L.layerGroup().addTo(skiMap); // the classic map's view of it (the smooth map's: skiDraft)
+  const sheet = skiSheet(box, () => { // saved or closed for good
+    skiPointPicker = skiStopPicking = null;
+    skiDraft = skiDraftChoose = null;
+    ski3dDraftDraw();
+    document.getElementById("ski-map-3d")?.classList.remove("ski-picking");
+    skiMap.getContainer().classList.remove("ski-picking");
+    drawn.remove();
+    if (routeEditingId) { routeEditingId = null; drawRoutes(); }
+  });
+  sheet.open();
+  let stats = existing?.prof ? existing : null, asked = 0;
+  // The numbers and graph: the distance at once, the climb and profile once the heights are in
+  const update = () => {
+    drawn.clearLayers();
+    L.polyline(pts, { color: "#ff5c8a", weight: 3, interactive: false }).addTo(drawn);
+    pts.forEach((p, i) => L.circleMarker(p, { radius: i ? 4 : 7, color: "#141517", weight: 1.5, fillColor: i ? "#ececed" : "#ff5c8a", fillOpacity: 1, interactive: false }).addTo(drawn));
+    ski3dDraftDraw();
+    box.querySelector('[data-go="undo"]').disabled = pts.length < 2;
+    const dist = routeLength(pts);
+    box.querySelector(".route-sheet-nums").innerHTML = pts.length < 2 ? '<span class="muted">Click the map for the next point.</span>'
+      : stats ? routeNumbers({ ...stats, dist }) : `${routeMiles(dist)} · <span class="muted">working out the climb…</span>`;
+    box.querySelector(".route-sheet-profile").innerHTML = pts.length > 1 && stats ? routeProfileSvg(stats.prof, 240, 56) : "";
+    const ask = ++asked;
+    if (pts.length > 1) routeProfile(pts).then(s => { if (ask !== asked) return; stats = s; update.nums(); }).catch(() => {});
+  };
+  update.nums = () => {
+    if (pts.length < 2 || !stats) return;
+    box.querySelector(".route-sheet-nums").innerHTML = routeNumbers(stats);
+    box.querySelector(".route-sheet-profile").innerHTML = routeProfileSvg(stats.prof, 240, 56);
+  };
+  skiDraft = () => ({ line: pts, spots: [], start: pts[0], choices: [] }); // drawn pink on the smooth map too
+  skiDraftChoose = null;
+  skiPointPicker = ll => { stats = null; pts.push([Number(ll.lat.toFixed(5)), Number(ll.lng.toFixed(5))]); update(); };
+  skiStopPicking = () => sheet.close(); // leaving the page
+  skiMap.getContainer().classList.add("ski-picking"); // crosshair over the map
+  document.getElementById("ski-map-3d")?.classList.add("ski-picking");
+  update();
+  box.onclick = async e => {
+    const go = e.target.closest("[data-go]")?.dataset.go;
+    if (go === "undo" && pts.length > 1) { pts.pop(); stats = null; update(); }
+    if (go === "remove" && confirm(`Remove the route "${existing.name}"?`)) {
+      saveRoutes(loadRoutes().filter(r => r.id !== existing.id));
+      sheet.close();
+    }
+    if (go === "save") {
+      if (pts.length < 2) { alert("Click the map for at least one more point first."); return; }
+      const btn = e.target.closest("button");
+      btn.disabled = true;
+      btn.textContent = "Saving…";
+      const s = await routeProfile(pts).catch(() => ({ dist: Math.round(routeLength(pts)), up: 0, down: 0, top: null, low: null, prof: [] }));
+      const route = { ...(existing || {}), id: existing?.id ?? newId(), name: name.value.trim() || "Untitled route", pts, ...s,
+        shown: existing?.shown ?? true, created: existing?.created ?? Date.now() };
+      const all = loadRoutes(), at = all.findIndex(r => r.id === route.id);
+      if (at >= 0) all[at] = route; else all.push(route);
+      saveRoutes(all);
+      sheet.close();
+    }
+  };
+}
+// Opens the Ski Line Map on a route, the whole of it in view (shown on the map, if it was hidden)
+function showRouteOnMap(id) {
+  const all = loadRoutes(), r = all.find(x => x.id === id);
+  if (!r?.pts?.length) return;
+  if (r.shown === false) { r.shown = true; saveRoutes(all); }
+  document.querySelector('.tab[data-view="skimap"]').click();
+  const lats = r.pts.map(p => p[0]), lons = r.pts.map(p => p[1]);
+  const s = Math.min(...lats), n = Math.max(...lats), w = Math.min(...lons), e = Math.max(...lons);
+  let tries = 0;
+  const go = () => {
+    if (skiGlMain() && ski3d.loaded()) { ski3d.fitBounds([[w, s], [e, n]], { padding: 90, maxZoom: 15.5, duration: 900 }); return true; }
+    if (skiMap && (!skiGlWanted() || tries > 40)) { skiMap.fitBounds([[s, w], [n, e]], { padding: [60, 60], maxZoom: 16 }); return true; }
+    return false;
+  };
+  const timer = setInterval(() => { if (go() || ++tries > 60) clearInterval(timer); }, 150);
+}
+// The Routes page: each route's name, climb, distance and descent, its height graph, and Show on map.
+// Clicking a route opens it on the Ski Line Map.
+function renderRoutes() {
+  const holder = document.getElementById("routes-list");
+  if (!holder) return;
+  const routes = loadRoutes();
+  if (!routes.length) {
+    holder.innerHTML = `<section class="card"><p class="muted">No routes yet. On the <b>Ski Line Map</b>, press <b>+</b>, pick <b>Route</b>, click where it starts,
+      then click the map along the way: up, down and on to wherever you're going. Name it and press <b>Save</b>.</p></section>`;
+    return;
+  }
+  holder.innerHTML = routes.map(r => `<section class="card route-card" data-id="${escHtml(r.id)}">
+      <div class="route-main" role="button" tabindex="0" title="Show this route on the Ski Line Map">
+        <div class="route-text"><h3>${escHtml(r.name)}</h3><p class="route-nums">${routeNumbers(r)}</p></div>
+        ${routeProfileSvg(r.prof)}
+      </div>
+      <div class="route-foot"><label class="small route-show"><input type="checkbox" data-show${r.shown !== false ? " checked" : ""}> Show on map</label>
+        <button type="button" class="fav-btn" data-gpx title="Download this route as a GPX file, for a GPS watch or app">⬇ GPX</button></div>
+    </section>`).join("");
+  holder.querySelectorAll(".route-card").forEach(card => {
+    const id = card.dataset.id, main = card.querySelector(".route-main");
+    main.onclick = () => showRouteOnMap(id);
+    main.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showRouteOnMap(id); } };
+    card.querySelector("[data-gpx]").onclick = () => downloadRouteGpx(id);
+    card.querySelector("[data-show]").onchange = e => {
+      const all = loadRoutes(), r = all.find(x => x.id === id);
+      if (!r) return;
+      r.shown = e.target.checked;
+      saveRoutes(all);
+    };
+  });
 }
 
 // The Ski Lines page lists the lines by avalanche forecast zone: a row for each zone (its name,
@@ -7052,7 +7410,10 @@ function drawSkiLines() {
 
 // The Snow Summary's key under the page, without rain (not shown on ski lines) and with the
 // high and low temperature lines
+// (made once, from index.html's key, before setupSummaryCard puts this one in its place)
+let skiLineKeyHtml = null;
 function skiLineKey() {
+  if (skiLineKeyHtml) return skiLineKeyHtml;
   const key = document.querySelector("#summary-scroll")?.closest(".card")?.querySelector(".line-key")?.cloneNode(true);
   if (!key) return "";
   key.querySelectorAll("span").forEach(s => { if (/^Rain$/.test(s.textContent.trim())) s.remove(); });
@@ -7061,7 +7422,7 @@ function skiLineKey() {
     '<span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="cold" x1="0" y1="5" x2="34" y2="5" stroke-width="2"/></svg>Low temperature</span>' +
     `<span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="${CLOUD_ALL_LINE}" stroke-width="1.5" stroke-dasharray="1.5 3"/></svg>All cloud, daytime</span>` +
     `<span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="${CLOUD_LINE}" stroke-width="1.5" stroke-dasharray="4 3"/></svg>Low and mid cloud only (cloud lines: bottom clear, top overcast)</span>`);
-  return key.outerHTML;
+  return (skiLineKeyHtml = key.outerHTML);
 }
 
 // ---------- Avalanche forecasts for ski lines ----------
@@ -8105,7 +8466,7 @@ function drawFavorites() {
         `<button type="button" class="range-btn${list.sort === v ? " active" : ""}" data-sort="${v}" aria-pressed="${list.sort === v}">${label}</button>`).join("")}</div>` : ""}
     </div>` +
     (!spots.length ? `<section class="card"><p class="muted">${list.id === FORECAST_POINTS
-      ? "No forecast points yet. On the <b>Ski Line Map</b>, click a spot, press <b>Just forecast point</b>, name it and press <b>Save</b>."
+      ? "No forecast points yet. On the <b>Ski Line Map</b>, press <b>+</b>, pick <b>Forecast point</b>, click a spot, name it and press <b>Save</b>."
       : `Nothing in this list yet. Open the <b>Map</b> from this menu, click a spot,
       pick <b>${escHtml(list.name)}</b> in its window, name the spot and press <b>Save</b>.`}</p></section>` : "") +
     shown.map(f => {
@@ -8542,7 +8903,8 @@ async function loadHistory(loc) {
   // A ski line's page needs only its 14 days, with cloud for the past days' symbols and gusts and
   // direction for the wind chart's past days
   const url = LINE ? historyUrl(loc, SKI_PAST_DAYS + 1, [...HISTORY_VARS, "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "is_day",
-    "wind_gusts_10m", "wind_direction_10m"]) : historyUrl(loc);
+    "wind_gusts_10m", "wind_direction_10m"]) : historyUrl(loc, HISTORY_DAYS, [...HISTORY_VARS, "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "is_day"]);
+  // (the other pages keep their months, for the rain and water chart, with cloud for the Snow Summary's past days)
   snowHistory = await rowsOf(await apiJson(track(["forecast"], url), { cache: "no-store" }));
   renderSummary();
   renderWater();
@@ -8791,10 +9153,23 @@ function dailyChart(o) {
 
 // Day-by-day snow at the page's forecast point: the last HISTORY_DAYS days (the model's estimate
 // of what fell), today and the next fifteen (the model average), with storm totals above the bars.
+// Every page's Snow Summary is drawn as a ski line's is: 14 days back, the highs and lows and the
+// cloud lines over the bars, no rain bars (setupSummaryCard gives it the temperature scale and key)
 function renderSummary() {
-  summaryChart(LINE
-    ? { id: "summary", rows: allRows, history: snowHistory, pastDays: SKI_PAST_DAYS, noRain: true, temps: true, cloud: true }
-    : { id: "summary", rows: allRows, history: snowHistory });
+  summaryChart({ id: "summary", rows: allRows, history: snowHistory, pastDays: SKI_PAST_DAYS, noRain: true, temps: true, cloud: true });
+}
+// The Snow Summary's card on the resorts' and map points' pages: the temperature scale beside the
+// chart and the Ski Lines key under it, as on a ski line's page (setupLinePage moves it into the line's card)
+function setupSummaryCard() {
+  const summary = document.getElementById("summary-scroll"), key = summary?.closest(".card")?.querySelector(".line-key");
+  if (!summary || !key) return;
+  const keyHtml = skiLineKey();
+  const wrap = document.createElement("div");
+  wrap.className = "temp-axis-wrap";
+  wrap.innerHTML = '<div id="summary-taxis" class="temp-axis" aria-hidden="true"></div>';
+  summary.before(wrap);
+  wrap.appendChild(summary);
+  key.outerHTML = keyHtml;
 }
 
 // A ski line's page (see LINE), laid out like its card on Ski Lines: one card with its name,
@@ -12047,7 +12422,7 @@ document.addEventListener("click", e => menus.forEach(m => { if (!m.contains(e.t
 document.addEventListener("keydown", e => { if (e.key === "Escape") menus.forEach(m => { m.open = false; }); });
 document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener("click", () => {
   const view = btn.dataset.view;
-  for (const v of ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "favorites", "storms", "mountains", "cameras", "allstations", "udot", "map", "skimap", "skilines", "mapguide"]) document.getElementById(`view-${v}`).hidden = v !== view;
+  for (const v of ["forecast", "machine-learning", "metrics", "models", "stations", "cams", "guide", "info", "favorites", "storms", "mountains", "cameras", "allstations", "udot", "map", "skimap", "skilines", "routes", "mapguide"]) document.getElementById(`view-${v}`).hidden = v !== view;
   document.querySelectorAll(".tab[data-view]").forEach(b => {
     b.classList.toggle("active", b === btn);
     b.setAttribute("aria-pressed", b === btn);
@@ -12058,7 +12433,7 @@ document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener
   document.getElementById("guide-toggle").classList.toggle("active", inGuide);
   if (inGuide) showGuideList(true);
   // Storm Results and Weather Cameras cover every resort, so the header shows their name instead
-  const global = { favorites: "Favorites", storms: "Storm Results", mountains: "Forecast Summaries", cameras: "Weather Cameras", allstations: "Weather Stations", udot: "UDOT", map: "Map", skimap: "Ski Line Map", skilines: "Ski Lines", mapguide: "Map Guide" }[view];
+  const global = { favorites: "Favorites", storms: "Storm Results", mountains: "Forecast Summaries", cameras: "Weather Cameras", allstations: "Weather Stations", udot: "UDOT", map: "Map", skimap: "Ski Line Map", skilines: "Ski Lines", routes: "Routes", mapguide: "Map Guide" }[view];
   document.body.classList.toggle("global-mode", !!global);
   document.body.classList.toggle("map-mode", view === "map" || view === "skimap"); // nothing under the map
   document.getElementById("global-title").textContent = global || "";
@@ -12079,6 +12454,7 @@ document.querySelectorAll(".tab[data-view]").forEach(btn => btn.addEventListener
   showUdot(view === "udot");
   showSkiMap(view === "skimap");
   if (view === "skilines") renderSkiLines().catch(err => console.warn("Ski lines unavailable", err));
+  if (view === "routes") renderRoutes();
   // Beside the title on either ski page, a button to the other one
   const jump = document.getElementById("ski-jump");
   jump.hidden = view !== "skimap" && view !== "skilines";
@@ -12136,6 +12512,15 @@ document.querySelectorAll("button.back").forEach(b => b.addEventListener("click"
   else if (onHomePage()) document.querySelector('.tab[data-view="skimap"]').click();
   else location.href = location.pathname;
 }));
+// The ThickMap logo: back to the Ski Line Map, which opens where it was left (its view is kept in
+// this browser, SKI_MAP_VIEW_KEY). On the home page it just switches tab; elsewhere (a resort's or a
+// line's page) the link goes to the home page, whose plain address opens the map.
+document.querySelector(".brand-home")?.addEventListener("click", e => {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.button) return; // a new tab or window: the link as it is
+  if (!onHomePage()) return;
+  e.preventDefault();
+  if (document.getElementById("view-skimap").hidden) document.querySelector('.tab[data-view="skimap"]').click();
+});
 // Opens the tab the address names (#models, #map …), without adding a history step. With none
 // named, the home page opens the Ski Line Map and a resort's page (?area=…) its Forecast tab.
 // #cams on a resort without cams stays on the Forecast tab.

@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
-  <link rel="stylesheet" href="style.css?v=20261216-52">
+  <link rel="stylesheet" href="style.css?v=20261216-62">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
@@ -40,6 +40,8 @@
         <button type="button" class="tab" data-view="skilines" aria-pressed="false">Ski Lines</button>
         <!-- Spots saved from the Ski Line Map's "Just forecast point", on the list page (forecastPointsList in app.js) -->
         <button type="button" class="tab" id="forecast-points-open">Forecast Points</button>
+        <!-- Routes drawn on the Ski Line Map (the + window's Route button), each with its climb, distance and height graph (Routes section in app.js) -->
+        <button type="button" class="tab" data-view="routes" aria-pressed="false">Routes</button>
         <div class="menu-sep" role="separator"></div>
         <!-- The saved-spot lists (Favorites, "+ New list") and Storm Results are off the menu for now; their
              pages still work from an old link (#favorites, #storms). The hidden button below is how app.js opens a list. -->
@@ -79,7 +81,8 @@
     </div>
     <!-- The ThickMap logo: the T icon, with the name in Space Grotesk (style.css .brand-logo) -->
     <h1 class="brand">
-      <span class="brand-logo" role="img" aria-label="ThickMap"><img src="thickmap-icon.png" alt=""><span>ThickMap</span></span>
+      <!-- A link back to the Ski Line Map, where it was left (the brand-home click in app.js) -->
+  <a class="brand-home" href="./" title="Back to the Ski Line Map"><span class="brand-logo" role="img" aria-label="ThickMap"><img src="thickmap-icon.png" alt=""><span>ThickMap</span></span></a>
     </h1>
   </div>
 
@@ -316,8 +319,13 @@
    <!-- Ski Line Map (from the Locations menu): press + then click a spot to name and save a ski line (showSkiMap in app.js) -->
    <div id="view-skimap" hidden>
     <div class="map-frame">
-     <div id="ski-map" class="map" aria-label="Map of your ski lines. Press the plus button, then click a spot to add one."></div>
+     <div id="ski-map" class="map" aria-label="Map of your ski lines. Press the plus button, pick a ski line, forecast point or route, then click a spot to add it."></div>
     </div>
+   </div>
+
+   <!-- Routes (from the Locations menu): each route's name, climb, distance and height graph; a click opens it on the Ski Line Map (renderRoutes in app.js) -->
+   <div id="view-routes" hidden>
+    <div id="routes-list"></div>
    </div>
 
    <!-- Ski Lines (from the Locations menu): each saved line's forecast and avalanche forecast (renderSkiLines in app.js) -->
@@ -741,12 +749,13 @@
     <section class="card">
       <h2>Ski Line Map</h2>
       <ul class="legend">
-        <li><span class="sym">📍</span><span>Press <b>+</b> (above the 3D button), then click a spot to name it and save it as a ski line. Without +, clicking or double-tapping the map just moves around it. You can draw the rest of the line, add avalanche-risk spots, and pick extra aspects and elevation bands before saving.</span></li>
+        <li><span class="sym">📍</span><span>Press <b>+</b> (above the 3D button) and pick what to add: <b>Ski line</b>, <b>Forecast point</b> or <b>Route</b>. Then click the spot on the map (for a route, where it starts). Press + again to call it off. Without +, clicking or double-tapping the map just moves around it. For a ski line, keep tapping the map to draw it down from that first point, the same way as a route (<b>Undo</b> takes off the last point). Before saving you can also add avalanche-risk spots and pick extra aspects and elevation bands.</span></li>
         <li><span class="sym">🏷️</span><span>Press <b>Aa</b> (above +) to mark out an area, like a bowl or drainage: tap round it on the map (<b>Undo</b> takes back the last point), press <b>Done</b>, and name it. It's drawn faintly so your lines stay clear, with its name in the middle facing uphill (readable looking up the slope), shrinking to stay inside the area as you zoom out. Click the name later to rename, turn or remove it. Turn areas off with <b>Area names</b> in the layers menu.</span></li>
         <li><span class="sym">🧭</span><span>Turn the map with two fingers on a phone, Shift + the mouse wheel or a right-button drag on a computer, or by dragging the compass button (top of the buttons, bottom left). Tap the compass to put north back up. Your area names turn with the map, staying as you set them on the ground.</span></li>
         <li><span class="sym">⛰️</span><span>Press <b>3D</b> to tilt the map and see the terrain, and <b>2D</b> to flatten it again. If the map is slow or acts up on your device, pick <b>Use the classic map</b> at the bottom of the layers menu; the <b>Smooth map</b> button brings the new one back.</span></li>
-        <li><span class="sym">🗺️</span><span><b>Topo</b> is a vector map: it's drawn fresh at every zoom, so it stays sharp however close you go, and its names stand upright in 3D. Contour lines are in feet, and <b>Hybrid</b> puts the roads, trails and names over satellite imagery. State and country borders are drawn as purple dash-dot lines. Map data © OpenStreetMap contributors, via OpenFreeMap. The classic map keeps the USGS topo.</span></li>
+        <li><span class="sym">🗺️</span><span><b>Topo</b> is a vector map: it's drawn fresh at every zoom, so it stays sharp however close you go, and its names stand upright in 3D. Contour lines are in feet, and <b>Hybrid</b> puts the roads, trails and names over satellite imagery. State and country borders are drawn as dash-dot lines on every base map: purple on the Topo, light lilac over the satellite imagery. Map data © OpenStreetMap contributors, via OpenFreeMap. The classic map keeps the USGS topo.</span></li>
         <li><span class="sym">〰️</span><span>The named drainages of Millcreek, Big Cottonwood and Little Cottonwood show as thin blue lines once you zoom in, each following its valley floor with its name reading up it. A few have their common name in brackets, like Mill D South Fork (Cardiff Fork). Names are the official ones from the USGS (GNIS), so most local ski names aren't among them.</span></li>
+        <li><span class="sym">🥾</span><span><b>Routes</b>: press <b>+</b>, pick <b>Route</b> and click where you'll start, then click the map along the way: up the skin track, down a line, on to the next. The window shows the distance, the climb and the height graph as you go; name it and press <b>Save</b>. Routes are purple lines with a white edge; click one for a preview of its climb, distance and height graph, where you can also change or remove it. <b>Routes</b> in the ☰ menu lists them, with Show on map for each.</span></li>
         <li><span class="sym">🛰️</span><span><b>Hi-res satellite</b> is the USDA's NAIP aerial photos (about 2 ft detail, taken in summer), so you see rock, trees and gullies rather than snow. They show from a valley-wide zoom inward and can take a few seconds to appear the first time; zoomed further out you see the regular satellite imagery.</span></li>
         <li><span class="sym">🌲</span><span>The topo maps are shown without the Forest Service's green boundary lines. Turn on <b>Forest boundaries</b> in the layers menu to show them again, on any base map, satellite included.</span></li>
         <li><span class="sym">🎨</span><span>Each pin and drawn line is colored by the avalanche danger where it sits. A red slash marks a persistent weak layer problem.</span></li>
@@ -1013,6 +1022,6 @@
     </footer>
   </main>
 
-  <script src="app.js?v=20261216-52"></script>
+  <script src="app.js?v=20261216-62"></script>
 </body>
 </html>
