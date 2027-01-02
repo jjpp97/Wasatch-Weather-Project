@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
-  <link rel="stylesheet" href="style.css?v=20261216-75">
+  <link rel="stylesheet" href="style.css?v=20261216-76">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
@@ -45,6 +45,8 @@
         <button type="button" class="tab" id="forecast-points-open">Forecast Points</button>
         <!-- Routes drawn on the Ski Line Map (the + window's Route button), each with its climb, distance and height graph (Routes section in app.js) -->
         <button type="button" class="tab" data-view="routes" aria-pressed="false">Routes</button>
+        <!-- Signing in, so your lines, routes and forecast points are kept in your account (Accounts section in app.js; "Account" once signed in) -->
+        <button type="button" class="tab" id="account-open">Sign in</button>
         <div class="menu-sep" role="separator"></div>
         <!-- The saved-spot lists (Favorites, "+ New list") and Storm Results are off the menu for now; their
              pages still work from an old link (#favorites, #storms). The hidden button below is how app.js opens a list. -->
@@ -335,6 +337,11 @@
 
    <!-- Ski Lines (from the Locations menu): each saved line's forecast and avalanche forecast (renderSkiLines in app.js) -->
    <div id="view-skilines" hidden>
+    <!-- Your account: sign in or create one; signed in, the lines, routes, area names and forecast points are saved to it (drawAccount in app.js fills it) -->
+    <details class="card ski-sync ski-account" id="ski-account">
+      <summary><b>Your account</b> <span class="muted small" id="account-state"></span></summary>
+      <div id="account-body"></div>
+    </details>
     <!-- Syncing between devices through a private GitHub repo (drawSyncState in app.js fills it) -->
     <details class="card ski-sync">
       <summary><b>Sync between devices</b> <span class="muted small" id="ski-sync-state"></span>
@@ -1027,6 +1034,6 @@
     </footer>
   </main>
 
-  <script src="app.js?v=20261216-75"></script>
+  <script src="app.js?v=20261216-76"></script>
 </body>
 </html>

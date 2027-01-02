@@ -2809,6 +2809,7 @@ const syncConfig = () => { try { const c = JSON.parse(localStorage.getItem(SYNC_
 let syncTimer = null, syncRunning = null, syncAgain = false, syncedAt = 0, syncProblem = "";
 
 function skiSyncSoon(ms = 2000) {
+  sbSyncSoon(ms); // the account too, when signed in (Accounts section)
   if (!syncConfig()) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => { syncTimer = null; skiSync(); }, ms);
@@ -2816,6 +2817,7 @@ function skiSyncSoon(ms = 2000) {
 // A change still waiting its couple of seconds goes now, when the page is left (switching apps,
 // closing the tab, or opening another page of the site); whatever doesn't finish goes on the next visit
 function skiSyncNow() {
+  if (sbSyncTimer) { clearTimeout(sbSyncTimer); sbSyncTimer = null; sbSync(); }
   if (!syncTimer) return;
   clearTimeout(syncTimer);
   syncTimer = null;
@@ -3030,10 +3032,277 @@ function drawSyncState(doing = "") {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") { skiSyncNow(); return; }
   if (syncConfig() && Date.now() - syncedAt > 30000) skiSync();
+  if (sbUser && Date.now() - sbSyncedAt > 30000) sbSync();
 });
 // Asks the browser not to clear this site's storage on its own (to make room, or after a week
 // unvisited in Safari). Browsers decide; most say yes for a site that's used often or installed.
 navigator.storage?.persist?.().catch(() => {});
+
+// ---------- Accounts (Supabase) ----------
+// Signed in (the Your account card on the Ski Lines page, or Sign in in the menu), each person's ski
+// lines (with their links and tracks), routes, area names and zones, and saved-spot lists (Forecast
+// Points) are kept in their account, one row each in Supabase's user_items table (its rules let
+// each person see only their own: scripts/supabase-setup.sql), and the same on every device they
+// sign in on. Each sync fetches the rows changed since the last one, merges them as the GitHub sync
+// does (the later `updated` wins; a removal later than the last change removes it), then sends
+// what changed here. It runs on signing in, a couple of seconds after each change, on coming back
+// to the tab and on leaving it. Photos stay on the device (and in the GitHub sync) for now.
+// The sign-in code (supabase-js) is only downloaded for someone signing in, or signed in already.
+// The key is Supabase's publishable one, made to be in a web page; the rules do the guarding.
+const SB_URL = "https://xqzftwcyesyyzhqaswst.supabase.co", SB_KEY = "sb_publishable_1Dl5Z9V5rwjd0rBqpi-pRg_H9_plAT4";
+const SB_LIB = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js";
+const SB_LIB_HASH = "sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p"; // (pinned, checked against its hash)
+const SB_SESSION_KEY = "sb-xqzftwcyesyyzhqaswst-auth-token"; // where supabase-js keeps the sign-in
+const SB_STATE_KEY = "wasatch-account-v1"; // { owner: whose things are in this browser, pulled, sent: { id: its `updated` in the account } }
+const SB_PAGE = 500, SB_BATCH = 40, SB_OVERLAP_MS = 60000; // rows per fetch and per send; a minute's overlap between fetches
+// (var: skiSyncSoon may ask for a sync before this part of the file has run)
+var sbClient = null, sbLoading = null, sbUser = null, sbSyncTimer = null, sbRunning = null, sbAgain = false, sbSyncedAt = 0, sbProblem = "";
+const sbState = () => { try { return JSON.parse(localStorage.getItem(SB_STATE_KEY)) || {}; } catch { return {}; } };
+const sbSaveState = s => { try { localStorage.setItem(SB_STATE_KEY, JSON.stringify(s)); } catch { /* not saved */ } };
+// What's kept, by the `kind` of its rows: how to read and save each (a save from the account doesn't re-stamp it)
+const sbSavedLists = () => { try { const l = JSON.parse(localStorage.getItem(LISTS_KEY)); return Array.isArray(l) ? l : []; } catch { return []; } };
+const SB_KINDS = {
+  line: { load: () => loadSkiLines(), save: x => saveSkiLines(x, false) },
+  route: { load: () => loadRoutes(), save: x => saveRoutes(x, false) },
+  name: { load: () => loadMapNames(), save: x => saveMapNames(x, false) },
+  list: { load: () => sbSavedLists(), save: x => saveLists(x, false) },
+};
+
+// Downloads supabase-js (once) and starts it; it then reports the sign-in it finds (onAuthStateChange)
+function sbLoad() {
+  return (sbLoading ??= new Promise((ok, fail) => {
+    if (window.supabase?.createClient) { ok(); return; }
+    const s = document.createElement("script");
+    Object.assign(s, { src: SB_LIB, integrity: SB_LIB_HASH, crossOrigin: "anonymous", async: true });
+    s.onload = ok;
+    s.onerror = () => { s.remove(); fail(new Error("Couldn't load the sign-in. Check the connection and try again.")); };
+    document.head.append(s);
+  }).then(() => {
+    sbClient = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+    // (its own calls can't be made inside this listener, so the rest waits a moment)
+    sbClient.auth.onAuthStateChange((event, session) => setTimeout(() => sbSignedIn(session?.user ?? null), 0));
+    return sbClient;
+  }).catch(err => { sbLoading = null; throw err; }));
+}
+// What's in this browser, in words ("3 ski lines and 1 route"), for the question on first signing in
+function sbLocalText() {
+  const n = { "ski line": loadSkiLines().length, route: loadRoutes().length, "area name": loadMapNames().length,
+    "saved spot": sbSavedLists().reduce((s, l) => s + (l.spots?.length || 0), 0) };
+  const parts = Object.entries(n).filter(([, c]) => c).map(([w, c]) => `${c} ${w}${c === 1 ? "" : "s"}`);
+  return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0] ?? "";
+}
+// Takes this browser's lines, routes, names and lists off it (signing out, or another account's left here)
+function sbClearLocal() {
+  saveSkiLines([], false);
+  saveRoutes([], false);
+  saveMapNames([], false);
+  try { localStorage.removeItem(LISTS_KEY); localStorage.removeItem(OLD_FAV_KEY); } catch { /* storage blocked */ }
+  saveGone({});
+  skiData.clear();
+  sbRedraw();
+}
+// Redraws what shows them after a sync changed them
+function sbRedraw() {
+  restoredSkiLines();
+  renderListMenu();
+  if (!document.getElementById("view-favorites")?.hidden) renderFavorites();
+  if (!document.getElementById("view-routes")?.hidden) renderRoutes();
+}
+// Signed in (or out, or the page opened signed in). The first sign-in in a browser asks before
+// adding what's already in it to the account; another account's things left in it are taken off first.
+async function sbSignedIn(user) {
+  const was = sbUser?.id;
+  sbUser = user;
+  if (!user || was === user.id) { drawAccount(); return; } // signed out, or only the sign-in renewed
+  const st = sbState();
+  if (st.owner && st.owner !== user.id) sbClearLocal();
+  else if (!st.owner) {
+    const here = sbLocalText();
+    if (here && !confirm(`Add the ${here} in this browser to your account (${user.email})?\n\nCancel signs you out again, leaving them here as they are.`)) {
+      sbUser = null;
+      await sbClient.auth.signOut({ scope: "local" }).catch(() => {});
+      drawAccount();
+      return;
+    }
+  }
+  sbSaveState(st.owner === user.id ? st : { owner: user.id });
+  drawAccount();
+  sbSync();
+}
+function sbSyncSoon(ms = 2000) {
+  if (!sbUser) return;
+  clearTimeout(sbSyncTimer);
+  sbSyncTimer = setTimeout(() => { sbSyncTimer = null; sbSync(); }, ms);
+}
+function sbSync() {
+  if (!sbUser || !sbClient) return Promise.resolve();
+  if (sbRunning) { sbAgain = true; return sbRunning; }
+  sbRunning = (async () => {
+    sbProblem = "";
+    drawAccount("Saving…");
+    try {
+      await sbSyncOnce();
+      sbSyncedAt = Date.now();
+    } catch (err) {
+      const msg = err?.message || String(err);
+      sbProblem = /fetch|network|load failed/i.test(msg) ? "Couldn't reach your account. It will try again." : msg;
+      console.warn("Account sync failed", err);
+    } finally {
+      sbRunning = null;
+      drawAccount();
+      if (sbAgain) { sbAgain = false; sbSync(); }
+    }
+  })();
+  return sbRunning;
+}
+async function sbSyncOnce() {
+  const uid = sbUser.id, st = sbState();
+  if (st.owner !== uid) return;
+  const sent = st.sent || {};
+  // 1. The rows changed in the account since the last look (all of them the first time)
+  const since = st.pulled ? new Date(Date.parse(st.pulled) - SB_OVERLAP_MS).toISOString() : null;
+  const rows = [];
+  for (let from = 0; ; from += SB_PAGE) {
+    let q = sbClient.from("user_items").select("id,kind,data,deleted,updated_ms,updated_at").order("updated_at").order("id").range(from, from + SB_PAGE - 1);
+    if (since) q = q.gt("updated_at", since);
+    const { data, error } = await q;
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < SB_PAGE) break;
+  }
+  // 2. Merged with what's here
+  const gone = loadGone();
+  rows.filter(r => r.deleted).forEach(r => {
+    const at = Number(r.updated_ms) || 0;
+    if ((gone[r.id] || 0) <= at) { gone[r.id] = at; sent[r.id] = `gone ${at}`; }
+  });
+  saveGone(gone);
+  const isGone = x => gone[x.id] != null && gone[x.id] >= (x.updated || 0);
+  let changed = false;
+  for (const [kind, k] of Object.entries(SB_KINDS)) {
+    const local = k.load(), byId = new Map(local.map(x => [x.id, x])), out = local.slice();
+    let did = false;
+    rows.filter(r => !r.deleted && r.kind === kind).forEach(({ data: r }) => {
+      const mine = byId.get(r.id);
+      if (!mine) { out.push(r); did = true; }
+      else if ((r.updated || 0) > (mine.updated || 0)) { out[out.indexOf(mine)] = r; did = true; }
+      if (!mine || (r.updated || 0) >= (mine.updated || 0)) sent[r.id] = r.updated || 0;
+    });
+    const kept = out.filter(x => !isGone(x));
+    if (!did && kept.length === local.length) continue;
+    if (kind === "line") kept.forEach(l => { if (JSON.stringify(l) !== JSON.stringify(byId.get(l.id))) skiData.delete(l.id); }); // its forecast again
+    k.save(kept);
+    changed = true;
+  }
+  if (changed) sbRedraw();
+  // 3. What changed here goes to the account: changed or new things, and removals
+  const up = [];
+  for (const [kind, k] of Object.entries(SB_KINDS)) k.load().forEach(x => {
+    if (!isGone(x) && (!(x.id in sent) || sent[x.id] !== (x.updated || 0))) up.push({ mark: x.updated || 0, row: { owner: uid, id: x.id, kind, data: x, deleted: false, updated_ms: x.updated || 0 } });
+  });
+  Object.entries(gone).forEach(([id, at]) => {
+    if (sent[id] !== `gone ${at}`) up.push({ mark: `gone ${at}`, row: { owner: uid, id, kind: "gone", data: {}, deleted: true, updated_ms: at } });
+  });
+  for (let i = 0; i < up.length; i += SB_BATCH) {
+    const batch = up.slice(i, i + SB_BATCH);
+    const { error } = await sbClient.from("user_items").upsert(batch.map(b => b.row), { onConflict: "owner,id" });
+    if (error) throw error;
+    batch.forEach(b => { sent[b.row.id] = b.mark; });
+    if (sbState().owner === uid) sbSaveState({ ...sbState(), sent }); // (kept as it goes, in case it's cut short)
+  }
+  if (sbState().owner !== uid) return; // signed out meanwhile
+  const pulled = rows.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), st.pulled || "");
+  sbSaveState({ owner: uid, pulled: pulled || null, sent });
+}
+async function sbSignOut() {
+  if (!confirm("Sign out? Your ski lines, routes and forecast points stay in your account, and come off this browser until you sign in again.")) return;
+  clearTimeout(sbSyncTimer);
+  sbSyncTimer = null;
+  await sbSync();
+  if (sbProblem && !confirm(`Your latest changes couldn't be saved to your account (${sbProblem}).\n\nSign out anyway and lose them?`)) return;
+  sbClearLocal();
+  sbSaveState({});
+  sbUser = null;
+  await sbClient?.auth.signOut({ scope: "local" }).catch(() => {});
+  drawAccount();
+}
+
+// The Your account card on the Ski Lines page (signing in, creating an account, or the account's
+// state with Save now and Sign out), and the menu's Sign in / Account button
+function drawAccount(doing = "") {
+  const menu = document.getElementById("account-open");
+  if (menu) menu.textContent = sbUser ? "Account" : "Sign in";
+  const state = document.getElementById("account-state"), body = document.getElementById("account-body");
+  if (!state || !body) return;
+  const at = sbSyncedAt ? `saved ${new Date(sbSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
+  state.textContent = !sbUser ? "Not signed in" : doing || (sbProblem ? "Not saving, see below" : `${sbUser.email}${at ? ` · ${at}` : ""}`);
+  state.classList.toggle("sync-bad", !!(sbUser && sbProblem && !doing));
+  if (sbUser) {
+    if (body.dataset.mode !== `in ${sbUser.id}`) {
+      body.dataset.mode = `in ${sbUser.id}`;
+      body.innerHTML = `<p class="small">Signed in as <b>${escHtml(sbUser.email)}</b>. Your ski lines, routes, area names and
+        forecast points are saved to your account, and show on any device you sign in on.</p>
+        <p class="small sync-problem sync-bad"></p>
+        <button type="button" class="fav-btn" data-act="now">⟳ Save now</button>
+        <button type="button" class="fav-btn" data-act="out">Sign out</button>`;
+      body.querySelector('[data-act="now"]').onclick = () => sbSync();
+      body.querySelector('[data-act="out"]').onclick = () => sbSignOut();
+    }
+    body.querySelector(".sync-problem").textContent = sbProblem;
+    return;
+  }
+  if (body.dataset.mode === "out") return;
+  body.dataset.mode = "out";
+  body.innerHTML = `<p class="small">Sign in to keep your ski lines, routes, area names and forecast points in your
+      account, on every device you use.</p>
+    <form class="line-link-form account-form">
+      <input class="fav-name" name="email" type="email" placeholder="Email" aria-label="Email" autocomplete="email" required>
+      <input class="fav-name" name="password" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" minlength="6" required>
+      <button type="submit" class="fav-btn ski-save" data-act="in">Sign in</button>
+      <button type="submit" class="fav-btn" data-act="new">Create account</button>
+    </form>
+    <p class="small account-note"></p>`;
+  const form = body.querySelector("form"), note = body.querySelector(".account-note");
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const creating = e.submitter?.dataset.act === "new", email = form.email.value.trim(), password = form.password.value;
+    note.classList.remove("sync-bad");
+    note.textContent = creating ? "Creating your account…" : "Signing in…";
+    form.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    try {
+      await sbLoad();
+      if (creating) {
+        const { data, error } = await sbClient.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+        if (error) throw error;
+        if (!data.session) note.textContent = `Almost done: open the email sent to ${email} and press its link, then sign in here.`;
+      } else {
+        const { error } = await sbClient.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      }
+    } catch (err) {
+      note.classList.add("sync-bad");
+      const msg = err?.message || String(err);
+      note.textContent = /invalid login/i.test(msg) ? "That email and password don't match an account."
+        : /not confirmed/i.test(msg) ? "That account's email isn't confirmed yet: press the link in the email it was sent."
+        : /fetch|network/i.test(msg) ? "Couldn't reach the sign-in. Check the connection and try again." : msg;
+    } finally {
+      form.querySelectorAll("button").forEach(b => { b.disabled = false; });
+    }
+  };
+}
+// The menu's Sign in / Account: the Ski Lines page, with the card open
+document.getElementById("account-open")?.addEventListener("click", () => {
+  document.querySelector('.tab[data-view="skilines"]')?.click();
+  const card = document.getElementById("ski-account");
+  if (card) { card.open = true; card.scrollIntoView({ block: "start" }); card.querySelector("input")?.focus({ preventScroll: true }); }
+});
+// On load: starts supabase-js for someone already signed in, or coming back from an email's link
+(() => {
+  let signedIn = false;
+  try { signedIn = !!localStorage.getItem(SB_SESSION_KEY); } catch { /* storage blocked */ }
+  if (signedIn || /access_token=|error_description=/.test(location.hash) || /[?&]code=/.test(location.search)) sbLoad().catch(err => console.warn(err));
+  drawAccount();
+})();
 const aspect8 = deg => (deg == null ? null : COMPASS8[Math.round(deg / 45) % 8]);
 const skiTerrainText = l => [
   l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null,
@@ -8846,7 +9115,17 @@ function loadLists() {
     return [{ id: "favorites", name: "Favorites", sort: "default", spots: [] }];
   }
 }
-const saveLists = lists => { try { localStorage.setItem(LISTS_KEY, JSON.stringify(lists)); } catch { /* not saved */ } };
+// Saves the lists; an edit stamps changed ones with `updated`, notes removed ones, and saves to the
+// account (as saveSkiLines); lists from the account itself are saved as they are
+function saveLists(lists, edited = true) {
+  if (edited) {
+    const now = Date.now(), before = new Map(loadLists().map(l => [l.id, l]));
+    lists.forEach(l => { const was = before.get(l.id); if (!was || JSON.stringify({ ...was, updated: 0 }) !== JSON.stringify({ ...l, updated: 0 })) l.updated = now; });
+    noteGone([...before.keys()].filter(id => !lists.some(l => l.id === id)));
+    skiSyncSoon();
+  }
+  try { localStorage.setItem(LISTS_KEY, JSON.stringify(lists)); } catch { /* not saved */ }
+}
 const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const escHtml = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 let openListId = (() => { try { return localStorage.getItem(LIST_OPEN_KEY); } catch { return null; } })();
