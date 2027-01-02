@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ThickMap</title>
+  <title>ThickTracks</title>
   <meta name="theme-color" content="#141517">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-title" content="ThickMap">
+  <meta name="apple-mobile-web-app-title" content="ThickTracks">
   <link rel="icon" type="image/png" href="thickmap-icon.png">
   <link rel="apple-touch-icon" href="thickmap-icon.png">
   <!-- Barlow Condensed for headings, Public Sans for everything else (style.css) -->
@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
-  <link rel="stylesheet" href="style.css?v=20261216-62">
+  <link rel="stylesheet" href="style.css?v=20261216-69">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
@@ -79,11 +79,13 @@
       </nav>
     </details>
     </div>
-    <!-- The ThickMap logo: the T icon, with the name in Space Grotesk (style.css .brand-logo) -->
+    <!-- The ThickTracks logo: the T icon, with the name in Space Grotesk (style.css .brand-logo) -->
     <h1 class="brand">
       <!-- A link back to the Ski Line Map, where it was left (the brand-home click in app.js) -->
-  <a class="brand-home" href="./" title="Back to the Ski Line Map"><span class="brand-logo" role="img" aria-label="ThickMap"><img src="thickmap-icon.png" alt=""><span>ThickMap</span></span></a>
+  <a class="brand-home" href="./" title="Back to the Ski Line Map"><span class="brand-logo" role="img" aria-label="ThickTracks"><img src="thickmap-icon.png" alt=""><span>ThickTracks</span></span></a>
     </h1>
+    <!-- On the Ski Line Map in Avalanche danger, zoomed in: the one danger every line in view shares, instead of a dot on each (skiOneDanger in app.js) -->
+    <div id="ski-danger-now" class="ski-danger-now" hidden></div>
   </div>
 
   <header class="top">
@@ -1022,6 +1024,6 @@
     </footer>
   </main>
 
-  <script src="app.js?v=20261216-62"></script>
+  <script src="app.js?v=20261216-69"></script>
 </body>
 </html>
