@@ -1836,16 +1836,19 @@ function topoMap(elId, viewKey, between = null) {
   const sun = sunLayer(map, "sun"), sunHours = sunLayer(map, "hours");
   // Every SNOTEL station, coloured by today's snow water as a percent of normal (snotelLayer)
   const snotel = snotelLayer(map);
+  // The trailheads, park and rides and the reservation lot (accessLayer), on unless turned off
+  const access = accessLayer(map);
   // Your own area names (Aa on the Ski Line Map; mapNamesLayer), on unless turned off
   const areaNames = mapNamesLayer(map);
   // The Topo's green national forest boundaries and private land squares, taken from its pictures
   // (forestLinesFilter), so they show over any base map; off unless turned on
   const forest = forestTopo(TOPO_TILE, "lines", { maxNativeZoom: 16, maxZoom: 18, keepBuffer: 4 });
   const overlays = { "Recent satellite": sat, "Forest boundaries": forest, "Contour lines": contours, "Slope angle": slope, "Slope aspect": aspect,
-    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy, SNOTEL: snotel, "Area names": areaNames };
+    "Sun and shade": sun, "Sun hours": sunHours, "Avalanche danger": avy, SNOTEL: snotel, "Trailheads & parking": access, "Area names": areaNames };
   if (view.names !== false) areaNames.addTo(map);
   if (view.avy) avy.addTo(map);
   if (view.snotel) snotel.addTo(map);
+  if (view.access !== false) access.addTo(map);
   if (view.sun) sun.addTo(map);
   if (view.sunHours) sunHours.addTo(map);
   if (view.sat) sat.addTo(map);
@@ -1896,7 +1899,7 @@ function topoMap(elId, viewKey, between = null) {
     try {
       localStorage.setItem(viewKey, JSON.stringify({ lat: c.lat, lon: c.lng, zoom: map.getZoom(), base,
         contours: map.hasLayer(contours), forest: map.hasLayer(forest), slope: map.hasLayer(slope), aspect: map.hasLayer(aspect), sat: map.hasLayer(sat), avy: map.hasLayer(avy),
-        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), names: map.hasLayer(areaNames),
+        sun: map.hasLayer(sun), sunHours: map.hasLayer(sunHours), snotel: map.hasLayer(snotel), access: map.hasLayer(access), names: map.hasLayer(areaNames),
         bearing: Math.round((map.getBearing?.() ?? 0) * 10) / 10, hires: true, topoHr: true, topoStart: true, vecContours: true }));
     } catch { /* not saved */ }
   };
@@ -1915,7 +1918,7 @@ function topoMap(elId, viewKey, between = null) {
   const elevation = USGS_ELEVATION.replace(/identify$/, "exportImage");
   // Every layer, in the 2D order (bottom to top), whether it's on, and how 3D draws it: raster tiles,
   // or "sun" / "hours" / "avy", which the 3D view draws itself. Recent satellite only once a pass is picked.
-  const byId = { sat, forest, contours, slope, aspect, sun, hours: sunHours, avy, snotel, names: areaNames };
+  const byId = { sat, forest, contours, slope, aspect, sun, hours: sunHours, avy, snotel, access, names: areaNames };
   // (MapLibre's maps have one Topo, the vector one, sharp at every zoom, so Topo high res isn't
   // among them: picked here, they open on Topo; and their contour lines are vector ones too)
   const gl = n => n !== TOPO_HR;
@@ -1933,6 +1936,7 @@ function topoMap(elId, viewKey, between = null) {
       { id: "hours", name: "Sun hours", kind: "hours", opacity: 0.62 },
       { id: "avy", name: "Avalanche danger", kind: "avy" },
       { id: "snotel", name: "SNOTEL", kind: "snotel" },
+      { id: "access", name: "Trailheads & parking", kind: "access" }, // (ski3dAccess)
       { id: "names", name: "Area names", kind: "names" }, // drawn by the smooth Ski Line Map only (glDrawMapNames)
     ].map(o => ({ ...o, on: map.hasLayer(byId[o.id]) })).filter(o => o.kind || o.tiles),
   });
@@ -2052,6 +2056,86 @@ function satLayer(map) {
 // browsers may read directly. The stations come in one download (kept a week); the readings (the
 // last 8 days of SWE with each day's median, and snow depth) come a state at a time, as the server
 // only gives them so, slowly: the states in view first, two at a time, each kept for a few hours.
+// ---------- Trailheads and parking ----------
+// The Wasatch's trailheads (green dots), park and rides (blue P) and Alta's early morning reservation
+// lot (light blue), from access.geojson (scripts/fetch_access.py: UGRC's Utah Trailheads, UTA's P+R
+// stops and OpenStreetMap). A layer of its own in the layer list ("Trailheads & parking"), on unless
+// turned off; clicked, a window with its name, what's known of it, and a forecast and directions.
+const ACCESS_URL = "access.geojson?v=1";
+const ACCESS_KIND = { trailhead: "Trailhead", parkride: "Park and ride", reserve: "Reservation parking" };
+const ACCESS_SRC = { UGRC: "Utah UGRC", UTA: "UTA", OpenStreetMap: "OpenStreetMap contributors" };
+const ACCESS_LOT = { fill: "#4cb8ff", edge: "#1e96dc", text: "#0d5a8c" }; // the reservation lot, light blue
+const ACCESS_HIT = ["access-th", "access-pr", "access-lot"]; // its clickable layers on the smooth map (ski3dAccess)
+const ACCESS_CREDIT = 'Trailheads: <a href="https://gis.utah.gov/products/sgid/recreation/trailheads/" target="_blank" rel="noopener">UGRC</a> · Park and rides: UTA, © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
+let accessData = null;
+const accessLoad = () => (accessData ??= fetch(new URL(ACCESS_URL, location.href).href)
+  .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+  .catch(err => { accessData = null; throw err; }));
+// A shape's middle (the average of its corners), [lat, lon]: where an outline's name goes
+function accessMiddle(f) {
+  const g = f.geometry;
+  if (g.type === "Point") return [g.coordinates[1], g.coordinates[0]];
+  const pts = g.type === "MultiPolygon" ? g.coordinates.flat(2) : g.coordinates.flat(1);
+  return [pts.reduce((a, p) => a + p[1], 0) / pts.length, pts.reduce((a, p) => a + p[0], 0) / pts.length];
+}
+// Its window: `forecast` on the Ski Line Map, where a spot's forecast opens over the map
+function accessPopupHtml(p, lat, lon, forecast) {
+  const at = `${lat.toFixed(5)},${lon.toFixed(5)}`;
+  return `<div class="access-pop"><b>${escHtml(p.name)}</b>
+    <span class="muted small">${ACCESS_KIND[p.kind] ?? ""}${p.info ? ` · ${escHtml(p.info)}` : ""}</span>
+    <div class="access-pop-tools">${forecast ? `<button type="button" class="fav-btn" data-access-fc="${at}">Forecast here</button>` : ""}
+      <a class="fav-btn" href="https://www.google.com/maps/dir/?api=1&destination=${at}" target="_blank" rel="noopener">Directions</a></div>
+    <span class="muted small access-src">From ${escHtml(ACCESS_SRC[p.src] ?? p.src ?? "")}</span></div>`;
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest?.("[data-access-fc]");
+  if (!b) return;
+  const [lat, lon] = b.dataset.accessFc.split(",").map(Number);
+  skiGlPopup?.remove(); // (this window goes; the forecast's opens in its place)
+  skiMap.closePopup();
+  document.querySelectorAll("#ski-map-3d .access-popup").forEach(el => el.remove());
+  openSpotForecast(L.latLng(lat, lon), skiMap, skiMapTop() + 16);
+});
+// The classic (Leaflet) maps' layer: park and rides from zoom 9, trailheads from 11, names from 13,
+// the reservation lot's outline and name from 14 (.access-z* on the map, style.css)
+function accessLayer(map) {
+  const group = L.layerGroup();
+  group.getAttribution = () => ACCESS_CREDIT; // (credited in the corner while shown)
+  let drawn = false;
+  const zoomed = () => {
+    const z = map.getZoom(), div = map.getContainer();
+    [9, 11, 13, 14].forEach(n => div.classList.toggle(`access-z${n}`, z >= n));
+  };
+  const icon = kind => L.divIcon({ className: "", html: `<div class="access-pin access-${kind}">${kind === "parkride" ? "P" : ""}</div>`,
+    iconSize: [16, 16], iconAnchor: [8, 8] });
+  group.on("add", async () => {
+    zoomed();
+    map.on("zoomend", zoomed);
+    if (drawn) return;
+    let d;
+    try { d = await accessLoad(); } catch { return; }
+    if (drawn) return;
+    drawn = true;
+    d.features.forEach(f => {
+      const p = f.properties;
+      if (f.geometry.type === "Point") {
+        const [lon, lat] = f.geometry.coordinates;
+        L.marker([lat, lon], { icon: icon(p.kind), title: p.name, keyboard: false })
+          .bindTooltip(escHtml(p.name), { permanent: true, direction: "right", offset: [8, 0], className: `access-label access-label-${p.kind}` })
+          .bindPopup(() => accessPopupHtml(p, lat, lon, map === skiMap), { className: "access-popup", maxWidth: 260 }).addTo(group);
+        return;
+      }
+      const [lat, lon] = accessMiddle(f);
+      L.geoJSON(f, { style: { color: ACCESS_LOT.edge, weight: 1.5, fillColor: ACCESS_LOT.fill, fillOpacity: 0.35, className: "access-lot" } })
+        .bindPopup(() => accessPopupHtml(p, lat, lon, map === skiMap), { className: "access-popup", maxWidth: 260 }).addTo(group);
+      L.marker([lat, lon], { interactive: false, keyboard: false,
+        icon: L.divIcon({ className: "", html: `<div class="access-lot-name">${escHtml(p.name)}</div>`, iconSize: [0, 0] }) }).addTo(group);
+    });
+  });
+  group.on("remove", () => map.off("zoomend", zoomed));
+  return group;
+}
+
 // Shared by the 2D layer and the 3D view (snotelListen tells both when a state's readings arrive).
 const AWDB = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1";
 const SNOTEL_BANDS = [ // percent of median: up to `below`, its colour (NRCS's usual steps)
@@ -2981,8 +3065,8 @@ function skiMapFull(on) {
   document.body.classList.toggle("skimap-full", on);
   const row = document.querySelector(".global-row"), tools = document.getElementById("corner-tools");
   const buttons = [row.querySelector(".back") ?? tools.querySelector(".back"), document.getElementById("global-refresh")];
-  if (on) tools.append(...buttons);
-  else row.prepend(...buttons);
+  if (on) tools.append(...buttons, document.getElementById("map-search")); // back, refresh, then search, just left of the menu
+  else { row.prepend(...buttons); closeMapSearch(); }
   if (on) document.documentElement.style.setProperty("--map-top", `${skiMapTop() + 8}px`);
 }
 window.addEventListener("resize", () => {
@@ -3023,7 +3107,11 @@ function showSkiMap(on) {
     const id = `chart-${e.popup.chartId}`;
     if (e.popup.chartId && charts[id]) { charts[id].destroy(); delete charts[id]; }
   });
+  // Held down on the map itself (not a marker, line, window or button): that spot's forecast (skiLongPress)
+  skiLongPress(skiMap.getContainer(), e => (e.target.closest(".leaflet-marker-icon, .leaflet-popup, .leaflet-control, .leaflet-tooltip, .ski-panel, .ski-sheet, path.leaflet-interactive")
+    ? null : skiMap.mouseEventToLatLng(e).wrap()));
   skiMap.on("click", e => {
+    if (skiHeld()) return; // the click after a hold (skiLongPress)
     if (skiPointPicker) { skiPointPicker(e.latlng.wrap()); return; }
     if (skiPopupOpen) { closeSkiSheet(); skiMap.closePopup(); return; }
     if (skiPanelLine) { closeSkiPanel(); return; }
@@ -3577,6 +3665,218 @@ const PLUS_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="
 let skiAdding = false; // false, or what the next tap adds: "line", "forecast" (a forecast point), "route", or "name" (an area name, Aa)
 const SKI_ADD_KINDS = { line: ["Ski line", "the line starts"], forecast: ["Forecast point", "you want the forecast"], route: ["Route", "the route starts"] };
 // What a tap on the map does once + and one of its choices were picked
+// Pressed and held on the Ski Line Map (a finger or the mouse, kept still): the forecast for that
+// exact spot, as + then Forecast point gives. `el` gets the presses; `at(e)` turns one into a latlng
+// (or null where a press doesn't count: on a marker, a button, a window). The click that follows the
+// hold is ignored (skiHeld), so it doesn't also close or open something. Not while drawing a line or route.
+const SKI_HOLD_MS = 550, SKI_HOLD_SLOP_PX = 8;
+let skiHeldAt = 0, skiHoldEat = false;
+const skiHeld = () => skiHoldEat || Date.now() - skiHeldAt < 800; // (the click after a hold)
+// The one click the browser sends on letting go after a hold is eaten before the maps see it, so the
+// forecast window (which closes on a map click) stays open however long it was held
+window.addEventListener("click", e => {
+  if (!skiHoldEat) return;
+  skiHoldEat = false;
+  if (e.target.closest?.("#ski-map, #ski-map-3d")) { e.stopPropagation(); e.preventDefault(); }
+}, true);
+function skiLongPress(el, at) {
+  let press = null;
+  const cancel = () => { if (press) clearTimeout(press.timer); press = null; };
+  el.addEventListener("pointerdown", e => {
+    if (!press) skiHoldEat = false; // (a new press: no click came after the last hold)
+    if (press) { cancel(); return; } // a second finger: a pinch, not a hold
+    if (e.button !== 0 || !e.isPrimary || skiPointPicker) return;
+    const ll = at(e);
+    if (!ll) return;
+    press = { x: e.clientX, y: e.clientY, ll, timer: setTimeout(() => {
+      const { ll: here } = press;
+      press = null;
+      skiHeldAt = Date.now();
+      skiHoldEat = true;
+      if (skiAdding) setSkiAdding(false);
+      navigator.vibrate?.(15); // (a little buzz on phones that have it)
+      openSpotForecast(here, skiMap, skiMapTop() + 16);
+    }, SKI_HOLD_MS) };
+  });
+  el.addEventListener("pointermove", e => {
+    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > SKI_HOLD_SLOP_PX) cancel(); // dragging the map
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(t => el.addEventListener(t, cancel));
+  el.addEventListener("contextmenu", e => { if (press || skiHeld()) e.preventDefault(); }); // a phone's own long-press menu
+}
+// ---------- Map search ----------
+// The magnifier by the menu on the Ski Line Map: type a name, and the map goes to it. It finds the
+// person's own things first (ski lines, routes, zones and area names, at once, from this browser),
+// then what's named on the map: USGS's place names (GNIS, the same service the peaks' names come
+// from: summits, basins, canyons, ridges, passes, streams and forks, lakes, towns) around where the
+// map is, and the names in the Topo's squares already loaded (trails, roads, ski areas and the like).
+// A place is marked with a pin; pressed, the pin gives that spot's forecast.
+const SEARCH_GNIS = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer";
+const SEARCH_GNIS_LAYERS = [5, 6, 7, 3]; // landforms, streams (at the mouth), other water, populated places
+const SEARCH_REACH_DEG = 1.5; // how far around the middle of the map USGS's names are looked for
+const SEARCH_MAX = 30;
+// Each kind's dot: the + menu's blue for lines and the routes' purple (ROUTE_INK, set further down the file), greys for
+// zones and names; the map's own names green
+const SEARCH_KIND_INK = { "Ski line": "#2f7de1", Route: "#7b3fa0", Zone: "#7a7d85", "Area name": "#4a4d55" };
+const GNIS_KIND = { Summit: "Peak", Valley: "Canyon", Gap: "Pass", Stream: "Stream", Lake: "Lake", Reservoir: "Lake", Basin: "Basin", Ridge: "Ridge",
+  Flat: "Flat", Cliff: "Cliff", Spring: "Spring", Arch: "Arch", Bench: "Bench", Slope: "Slope", Populated: "Town", "Populated Place": "Town", Falls: "Falls" };
+const OSM_SEARCH = [["mountain_peak", "Peak"], ["place", "Place"], ["water_name", "Water"], ["park", "Park"], ["transportation_name", "Trail or road"], ["poi", "Place"]];
+var searchPanel = null, searchPin = null, searchSeq = 0; // (var: closeMapSearch may run before this line, as the map page is set up)
+const searchMiddle = () => { const c = skiGlMain() ? ski3d.getCenter() : skiMap.getCenter(); return L.latLng(c.lat, c.lng); };
+const searchNorm = s => String(s ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+// How well a name answers the words typed: 3 the whole name (or with "The" before it), 2 the start
+// of any of its words ("pfeif": The Pfeifferhorn as much as Pfeiffer Canyon, then the nearer first),
+// 1 anywhere, 0 not
+function searchScore(name, q) {
+  const n = searchNorm(name);
+  if (!q || !n.includes(q)) return 0;
+  return n === q || n === `the ${q}` ? 3 : n.split(/[\s\-/(]+/).some(w => w.startsWith(q)) || n.startsWith(q) ? 2 : 1;
+}
+// The person's own: ski lines, routes, zones and area names
+function searchMine(q) {
+  const out = [];
+  loadSkiLines().forEach(l => out.push({ kind: "Ski line", name: l.name, lat: l.lat, lon: l.lon, mine: true, go: () => showSkiLineOnMap(l.id) }));
+  loadRoutes().filter(r => r.pts?.length > 1).forEach(r => out.push({ kind: "Route", name: r.name, lat: r.pts[0][0], lon: r.pts[0][1], mine: true,
+    go: () => { if (r.shown === false) showRouteOnMap(r.id); else openRoutePanel(r.id); } }));
+  loadMapNames().forEach(n => {
+    if (isZone(n)) {
+      const [lat, lon] = zoneCentre(n.ring), b = L.latLngBounds(n.ring);
+      out.push({ kind: "Zone", name: (n.text || "").replace(/\n/g, " "), lat, lon, mine: true, go: () => searchFly(lat, lon, b) });
+    } else out.push({ kind: "Area name", name: (n.text || "").replace(/\n/g, " "), lat: n.lat, lon: n.lon, mine: true, go: () => searchFly(n.lat, n.lon, null, n.text) });
+  });
+  return out.map(r => ({ ...r, score: searchScore(r.name, q) })).filter(r => r.score > 0);
+}
+// Names in the Topo's squares already loaded (the smooth map only)
+function searchLoaded(q) {
+  if (!skiGlMain() || !ski3d.getSource("osm")) return [];
+  const out = [], seen = new Set();
+  OSM_SEARCH.forEach(([layer, kind]) => {
+    let feats = [];
+    try { feats = ski3d.querySourceFeatures("osm", { sourceLayer: layer }); } catch { return; }
+    feats.forEach(f => {
+      const name = f.properties?.name_en || f.properties?.name, score = searchScore(name, q);
+      if (!score) return;
+      const g = f.geometry, c = g.type === "Point" ? g.coordinates : g.type === "LineString" ? g.coordinates[Math.floor(g.coordinates.length / 2)]
+        : g.type === "MultiLineString" ? g.coordinates[0][Math.floor(g.coordinates[0].length / 2)] : g.type === "Polygon" ? g.coordinates[0][0] : null;
+      if (!c) return;
+      const key = `${searchNorm(name)}|${c[1].toFixed(2)}|${c[0].toFixed(2)}`; // (a name in several squares, once)
+      if (seen.has(key)) return;
+      seen.add(key);
+      const k = layer === "transportation_name" ? (["path", "track"].includes(f.properties.class) ? "Trail" : "Road") : layer === "poi" && /ski|aerialway/.test(f.properties.class ?? "") ? "Ski area" : kind;
+      out.push({ kind: k, name, lat: c[1], lon: c[0], score, go: () => searchFly(c[1], c[0], null, name) });
+    });
+  });
+  // A road or trail in several squares comes once: the same name and kind within 3 km, the nearest kept
+  const mid = searchMiddle(), kept = [];
+  out.sort((a, b) => mid.distanceTo([a.lat, a.lon]) - mid.distanceTo([b.lat, b.lon])).forEach(r => {
+    if (!kept.some(k => k.kind === r.kind && searchNorm(k.name) === searchNorm(r.name) && L.latLng(k.lat, k.lon).distanceTo([r.lat, r.lon]) < 3000)) kept.push(r);
+  });
+  return kept;
+}
+// USGS's names around the middle of the map, from the four GNIS layers at once
+async function searchGnis(q) {
+  const mid = searchMiddle(), r = SEARCH_REACH_DEG, like = q.replace(/'/g, "''").toUpperCase();
+  const lists = await Promise.all(SEARCH_GNIS_LAYERS.map(id => {
+    const p = new URLSearchParams({ where: `UPPER(gaz_name) LIKE '%${like}%'`, geometry: `${mid.lng - r * 1.3},${mid.lat - r},${mid.lng + r * 1.3},${mid.lat + r}`,
+      geometryType: "esriGeometryEnvelope", inSR: 4326, outSR: 4326, outFields: "gaz_name,gaz_featureclass", returnGeometry: true, resultRecordCount: 25, f: "json" });
+    return fetch(`${SEARCH_GNIS}/${id}/query?${p}`).then(res => res.json()).then(j => (j.features ?? []).map(f => {
+      const pt = f.geometry?.points?.[0] ?? (f.geometry?.x != null ? [f.geometry.x, f.geometry.y] : null);
+      if (!pt) return null;
+      const name = f.attributes.gaz_name, cls = f.attributes.gaz_featureclass ?? "";
+      return { kind: GNIS_KIND[cls] ?? cls, name, lat: pt[1], lon: pt[0], score: searchScore(name, searchNorm(q)), go: () => searchFly(pt[1], pt[0], null, name) };
+    }).filter(Boolean)).catch(() => []);
+  }));
+  const seen = new Set(); // (a peak on a county line is listed once for each county)
+  return lists.flat().filter(x => { const k = `${searchNorm(x.name)}|${x.lat.toFixed(3)}|${x.lon.toFixed(3)}`; if (seen.has(k)) return false; seen.add(k); return true; });
+}
+// The map moved onto a result: a spot (with a pin there) or an outline's bounds
+function searchFly(lat, lon, bounds = null, pinName = null) {
+  searchPin?.remove();
+  searchPin = null;
+  const top = skiMapTop() + 50;
+  if (skiGlMain()) {
+    if (bounds) ski3d.fitBounds([[bounds.getWest(), bounds.getSouth()], [bounds.getEast(), bounds.getNorth()]], { padding: { top, left: 60, right: 60, bottom: 60 }, maxZoom: 15, duration: 900 });
+    else ski3d.flyTo({ center: [lon, lat], zoom: Math.max(ski3d.getZoom(), 13), duration: 900 });
+  } else if (bounds) skiMap.fitBounds(bounds.pad(0.2), { paddingTopLeft: [40, top], maxZoom: 16 });
+  else skiMap.setView([lat, lon], Math.max(skiMap.getZoom(), 14));
+  if (!pinName) return;
+  const el = document.createElement("div");
+  el.className = "search-pin";
+  el.title = `${pinName}: press for the forecast here`;
+  el.innerHTML = `<span>${escHtml(pinName)}</span><i></i>`;
+  el.addEventListener("click", e => { e.stopPropagation(); openSpotForecast(L.latLng(lat, lon), skiMap, skiMapTop() + 16); });
+  searchPin = skiGlMain()
+    ? new maplibregl.Marker({ element: el, anchor: "bottom" }).setLngLat([lon, lat]).addTo(ski3d)
+    : L.marker([lat, lon], { icon: L.divIcon({ className: "", html: el.outerHTML, iconSize: [0, 0], iconAnchor: [0, 0] }) })
+      .on("click", () => openSpotForecast(L.latLng(lat, lon), skiMap, skiMapTop() + 16)).addTo(skiMap);
+}
+function closeMapSearch() {
+  if (!searchPanel || searchPanel.hidden) return;
+  searchPanel.hidden = true;
+  document.getElementById("map-search")?.setAttribute("aria-expanded", "false");
+}
+function openMapSearch() {
+  if (!searchPanel) {
+    searchPanel = document.createElement("div");
+    searchPanel.className = "map-search";
+    searchPanel.hidden = true;
+    searchPanel.innerHTML = `<input type="search" class="map-search-input" placeholder="Search the map" aria-label="Search the map" autocomplete="off" spellcheck="false">
+      <div class="map-search-list" role="listbox" aria-label="Results"></div>`;
+    document.body.appendChild(searchPanel);
+    const input = searchPanel.querySelector("input"), list = searchPanel.querySelector(".map-search-list");
+    let results = [], active = 0, timer = null;
+    const pick = r => { if (!r) return; closeMapSearch(); r.go(); };
+    const draw = (waiting = false) => {
+      const q = searchNorm(input.value);
+      if (q.length < 2) {
+        list.innerHTML = '<p class="map-search-note">Your ski lines, routes, zones and area names, and peaks, canyons, lakes, trails and places on the map.</p>';
+        return;
+      }
+      const mid = searchMiddle();
+      const away = r => mid.distanceTo([r.lat, r.lon]);
+      results.sort((a, b) => (b.mine - a.mine) || (b.score - a.score) || (away(a) - away(b)));
+      results = results.slice(0, SEARCH_MAX);
+      active = Math.min(active, Math.max(0, results.length - 1));
+      const mi = m => (m < 1609 ? "here" : `${(m / 1609.34).toFixed(m < 16093 ? 1 : 0)} mi`);
+      list.innerHTML = results.map((r, i) => `<button type="button" role="option" class="map-search-item${i === active ? " on" : ""}" data-i="${i}" aria-selected="${i === active}">
+          <span class="map-search-dot" style="background:${SEARCH_KIND_INK[r.kind] ?? "#5e8a63"}"></span>
+          <span class="map-search-name">${escHtml(r.name)}</span><span class="map-search-kind">${escHtml(r.kind)} · ${mi(away(r))}</span></button>`).join("") +
+        (waiting ? '<p class="map-search-note">Searching the map…</p>' : results.length ? "" : '<p class="map-search-note">Nothing by that name near here.</p>');
+    };
+    list.addEventListener("click", e => { const b = e.target.closest("[data-i]"); if (b) pick(results[Number(b.dataset.i)]); });
+    input.addEventListener("input", () => {
+      const q = searchNorm(input.value), seq = ++searchSeq;
+      clearTimeout(timer);
+      active = 0;
+      if (q.length < 2) { results = []; draw(); return; }
+      const near = [...searchMine(q), ...searchLoaded(q)];
+      results = near;
+      draw(true);
+      timer = setTimeout(async () => {
+        const far = await searchGnis(input.value.trim());
+        if (seq !== searchSeq) return; // typed more meanwhile
+        // A USGS name and a loaded square's for the same place (within 1 km): USGS's kept
+        const loaded = near.filter(r => !r.mine && !far.some(g => searchNorm(g.name) === searchNorm(r.name) && L.latLng(g.lat, g.lon).distanceTo([r.lat, r.lon]) < 1000));
+        results = [...near.filter(r => r.mine), ...far, ...loaded];
+        draw();
+      }, 250);
+    });
+    input.addEventListener("keydown", e => {
+      if (e.key === "Escape") { closeMapSearch(); document.getElementById("map-search")?.focus(); }
+      else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); active = Math.max(0, Math.min(results.length - 1, active + (e.key === "ArrowDown" ? 1 : -1))); draw(); }
+      else if (e.key === "Enter") { e.preventDefault(); pick(results[active]); }
+    });
+    // A press anywhere else closes it
+    document.addEventListener("pointerdown", e => { if (!searchPanel.hidden && !searchPanel.contains(e.target) && !e.target.closest("#map-search")) closeMapSearch(); }, true);
+  }
+  searchPanel.hidden = false;
+  document.getElementById("map-search")?.setAttribute("aria-expanded", "true");
+  const input = searchPanel.querySelector("input");
+  input.focus();
+  input.select();
+  input.dispatchEvent(new Event("input")); // (the list for what's there already)
+}
+document.getElementById("map-search")?.addEventListener("click", () => (searchPanel && !searchPanel.hidden ? closeMapSearch() : openMapSearch()));
 function skiAddAt(kind, ll) {
   if (kind === "name") editMapName(ll);
   else if (kind === "forecast") openSpotForecast(ll, skiMap, skiMapTop() + 16);
@@ -4481,7 +4781,7 @@ function glSaveView() {
   try { v = JSON.parse(localStorage.getItem(SKI_MAP_VIEW_KEY)) || {}; } catch { /* a fresh one */ }
   const c = ski3d.getCenter(), { base, on } = ski3dCtx.layers;
   Object.assign(v, { lat: c.lat, lon: c.lng, zoom: ski3d.getZoom() + 1, bearing: Math.round(-ski3d.getBearing() * 10) / 10, base, hires: true, topoHr: true, topoStart: true });
-  const keys = { contours: "contours", forest: "forest", slope: "slope", aspect: "aspect", sat: "sat", avy: "avy", sun: "sun", hours: "sunHours", snotel: "snotel", names: "names" };
+  const keys = { contours: "contours", forest: "forest", slope: "slope", aspect: "aspect", sat: "sat", avy: "avy", sun: "sun", hours: "sunHours", snotel: "snotel", access: "access", names: "names" };
   Object.entries(keys).forEach(([id, key]) => { if (id in on) v[key] = !!on[id]; });
   try { localStorage.setItem(SKI_MAP_VIEW_KEY, JSON.stringify(v)); } catch { /* not saved */ }
 }
@@ -5128,7 +5428,7 @@ function skiGlNamesDraw() {
 // through a made-up "wtsun://" address, and the avalanche zones as shapes. Their boxes (day,
 // time, colours) and the avalanche key sit in the bottom right corner.
 let ski3dCtx = null; // { from: the Leaflet map, info: its layers3d(), layers: { base, on }, ... }
-const SKI3D_ORDER = ["sat", "contours", "slope", "aspect", "sun", "hours", "avy-fill", "avy-line", "avy-x", "snotel"];
+const SKI3D_ORDER = ["sat", "contours", "slope", "aspect", "sun", "hours", "avy-fill", "avy-line", "avy-x", "snotel", "access"];
 // The first layer drawn above `id` that's there, to add `id` under it (the drawn lines above all)
 const ski3dBefore = id => SKI3D_ORDER.slice(SKI3D_ORDER.indexOf(id) + 1).find(l => ski3d.getLayer(l)) ?? (ski3d.getLayer("route-edge") ? "route-edge" : "ski-edge"); // (under the routes too)
 let sunProtocol = false, ski3dSunBusy = 0;
@@ -5248,6 +5548,50 @@ async function ski3dSnotel(yes) {
   map.on("moveend", load);
   load();
 }
+// Trailheads & parking on the smooth map (accessLayer's, drawn by MapLibre): the reservation lot
+// light blue with its name on it (from zoom 13), park and rides as blue circles with a P (from 9),
+// trailheads as green dots (from 10.5), their names from 12.5; each opens its window when clicked
+const ACCESS_GL_IDS = ["access-lot", "access-lot-edge", "access-pr", "access-pr-p", "access-th", "access-name", "access-lot-name"];
+async function ski3dAccess(yes) {
+  if (ski3d.getLayer("access-th")) { ACCESS_GL_IDS.forEach(id => ski3d.getLayer(id) && ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none")); return; }
+  if (!yes) return;
+  let d;
+  try { d = await accessLoad(); } catch { return; }
+  const map = ski3d;
+  if (!map || !ski3dCtx.layers.on.access || map.getLayer("access-th")) return;
+  const kind = k => ["==", ["get", "kind"], k];
+  const lotNames = { type: "FeatureCollection", features: d.features.filter(f => f.geometry.type !== "Point")
+    .map(f => ({ type: "Feature", properties: f.properties, geometry: { type: "Point", coordinates: accessMiddle(f).reverse() } })) };
+  map.addSource("access", { type: "geojson", data: d, attribution: ACCESS_CREDIT });
+  map.addSource("access-lot-names", { type: "geojson", data: lotNames });
+  const before = ski3dBefore("access"); // (under the routes and lines)
+  const halo = { "text-halo-color": "rgba(255,255,255,0.92)", "text-halo-width": 1.4 };
+  map.addLayer({ id: "access-lot", type: "fill", source: "access", filter: kind("reserve"), minzoom: 13, paint: { "fill-color": ACCESS_LOT.fill, "fill-opacity": 0.35 } }, before);
+  map.addLayer({ id: "access-lot-edge", type: "line", source: "access", filter: kind("reserve"), minzoom: 13, paint: { "line-color": ACCESS_LOT.edge, "line-width": 1.5 } }, before);
+  map.addLayer({ id: "access-pr", type: "circle", source: "access", filter: kind("parkride"), minzoom: 9, paint: { "circle-color": "#1f6fd1",
+    "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 4, 12, 7, 15, 9], "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.5 } }, before);
+  map.addLayer({ id: "access-pr-p", type: "symbol", source: "access", filter: kind("parkride"), minzoom: 11, layout: { "text-field": "P", "text-font": VT_FONTS.bold,
+    "text-size": ["interpolate", ["linear"], ["zoom"], 11, 9, 15, 12], "text-allow-overlap": true, "text-ignore-placement": true }, paint: { "text-color": "#ffffff" } }, before);
+  map.addLayer({ id: "access-th", type: "circle", source: "access", filter: kind("trailhead"), minzoom: 10.5, paint: { "circle-color": "#2f8a4e",
+    "circle-radius": ["interpolate", ["linear"], ["zoom"], 10.5, 3, 13, 5, 16, 7], "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.5 } }, before);
+  map.addLayer({ id: "access-name", type: "symbol", source: "access", filter: ["==", ["geometry-type"], "Point"], minzoom: 12.5,
+    layout: { "text-field": ["get", "name"], "text-font": VT_FONTS.bold, "text-size": 11, "text-anchor": "left", "text-offset": [0.9, 0], "text-max-width": 9, "text-optional": true },
+    paint: { "text-color": ["match", ["get", "kind"], "parkride", "#1a5cb0", "#22663a"], ...halo } });
+  map.addLayer({ id: "access-lot-name", type: "symbol", source: "access-lot-names", minzoom: 14,
+    layout: { "text-field": ["get", "name"], "text-font": VT_FONTS.bold, "text-size": 11, "text-max-width": 8, "text-allow-overlap": true },
+    paint: { "text-color": ACCESS_LOT.text, ...halo } });
+  ACCESS_HIT.forEach(id => {
+    map.on("click", id, e => {
+      if (skiPointPicker || skiHeld()) return;
+      const f = e.features[0], p = f.properties;
+      const [lat, lon] = f.geometry.type === "Point" ? [f.geometry.coordinates[1], f.geometry.coordinates[0]] : [e.lngLat.lat, e.lngLat.lng];
+      new maplibregl.Popup({ maxWidth: "260px", className: "access-popup" }).setLngLat([lon, lat])
+        .setHTML(accessPopupHtml(p, lat, lon, ski3dCtx?.from === skiMap)).addTo(map);
+    });
+    map.on("mouseenter", id, () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", id, () => { map.getCanvas().style.cursor = ""; });
+  });
+}
 // One layer on or off in 3D
 function ski3dSet(id, yes) {
   ski3dCtx.layers.on[id] = yes;
@@ -5256,6 +5600,7 @@ function ski3dSet(id, yes) {
   else if (o.kind === "contours") glVectorShow();
   else if (o.tiles) ski3d.setLayoutProperty(id, "visibility", yes ? "visible" : "none");
   else if (o.kind === "snotel") ski3dSnotel(yes);
+  else if (o.kind === "access") ski3dAccess(yes);
   else if (o.kind === "avy") ski3dAvy(yes);
   else ski3dSun(o.kind, yes);
   ski3dDrawBoxes();
@@ -5542,11 +5887,21 @@ async function showSki3d(on, opts = {}) {
     // Clicking in 3D works as in 2D: while a new line is picking points, the click is its point (or,
     // choosing the main point, the corner nearest it); a click on a line opens it; with a new line's
     // window open, a click elsewhere closes it; after + was pressed, anywhere else starts a new line there
+    // Held down on the map (the ground itself, not a marker, a window or a button): that spot's forecast
+    {
+      const map = ski3d, canvas = map.getCanvas();
+      skiLongPress(map.getCanvasContainer(), e => {
+        if (e.target !== canvas || map !== ski3d) return null;
+        const r = canvas.getBoundingClientRect(), ll = map.unproject([e.clientX - r.left, e.clientY - r.top]);
+        return L.latLng(ll.lat, ll.lng).wrap();
+      });
+    }
     ski3d.on("click", e => {
+      if (skiHeld()) return; // the click after a hold (skiLongPress)
       const ll = L.latLng(e.lngLat.lat, e.lngLat.lng).wrap();
       if (skiPointPicker) { if (!skiDraftChoose?.(e.point)) skiPointPicker(ll); return; }
       // A line or a SNOTEL station opens its own window; an open window just closes (by itself)
-      const clickable = ["ski-hit", "route-hit", "snotel"].filter(id => ski3d.getLayer(id));
+      const clickable = ["ski-hit", "route-hit", "snotel", ...ACCESS_HIT].filter(id => ski3d.getLayer(id));
       if (ski3d.queryRenderedFeatures(e.point, { layers: clickable }).length) return;
       if (ski3d.getContainer().querySelector(".maplibregl-popup")) return;
       if (skiSheetNow?.shown) { closeSkiSheet(); return; }
@@ -5557,12 +5912,12 @@ async function showSki3d(on, opts = {}) {
         skiAddAt(kind, ll);
       }
     });
-    ski3d.on("click", "ski-hit", e => { if (!skiPointPicker) ski3dOpenLine(e.features[0].properties.id); });
+    ski3d.on("click", "ski-hit", e => { if (!skiPointPicker && !skiHeld()) ski3dOpenLine(e.features[0].properties.id); });
     ski3d.on("mouseenter", "ski-hit", () => { ski3d.getCanvas().style.cursor = "pointer"; });
     ski3d.on("mouseleave", "ski-hit", () => { ski3d.getCanvas().style.cursor = ""; });
     // A route opens its preview (openRoutePanel), unless a line is under the click too (the line wins)
     ski3d.on("click", "route-hit", e => {
-      if (skiPointPicker || ski3d.queryRenderedFeatures(e.point, { layers: ["ski-hit"] }).length) return;
+      if (skiPointPicker || skiHeld() || ski3d.queryRenderedFeatures(e.point, { layers: ["ski-hit"] }).length) return;
       if (skiSheetNow?.shown) closeSkiSheet();
       openRoutePanel(e.features[0].properties.id);
     });
@@ -5592,7 +5947,7 @@ async function showSki3d(on, opts = {}) {
   const map = ski3d;
   map.once("style.load", () => {
     if (map !== ski3d) return;
-    ["sun", "hours", "avy", "snotel"].filter(id => layers.on[id]).forEach(id => ski3dSet(id, true));
+    ["sun", "hours", "avy", "snotel", "access"].filter(id => layers.on[id]).forEach(id => ski3dSet(id, true));
   });
   // The day's sunlight where it's looking, and the slope key's "Zoom in to see it"
   map.on("moveend", () => { if (map === ski3d && ["sun", "hours", "slope", "aspect"].some(id => layers.on[id])) ski3dDrawBoxes(); });

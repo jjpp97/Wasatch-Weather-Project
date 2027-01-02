@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
   <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
-  <link rel="stylesheet" href="style.css?v=20261216-69">
+  <link rel="stylesheet" href="style.css?v=20261216-73">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <!-- Leaflet draws the Map tab -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
@@ -27,7 +27,10 @@
     <!-- The two drop-downs in the top right corner of the page, one under the other -->
     <div class="corner-menus">
     <!-- On the full-window Ski Line Map, the back and refresh buttons move in here, left of the menu (app.js) -->
-    <div id="corner-tools" class="corner-tools"></div>
+    <div id="corner-tools" class="corner-tools">
+      <!-- Search the map: the person's lines, routes, zones and names, and the map's own names (Map search in app.js) -->
+      <button type="button" id="map-search" class="refresh map-search-btn" aria-label="Search the map" title="Search the map" aria-expanded="false"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button>
+    </div>
     <!-- Locations: app.js lists every resort in it -->
     <details id="area-menu" class="menu area-menu">
       <summary class="tab burger" aria-label="Locations menu" title="Locations">
@@ -1024,6 +1027,6 @@
     </footer>
   </main>
 
-  <script src="app.js?v=20261216-69"></script>
+  <script src="app.js?v=20261216-73"></script>
 </body>
 </html>
