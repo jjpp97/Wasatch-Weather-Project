@@ -2061,11 +2061,14 @@ function satLayer(map) {
 // lot (light blue), from access.geojson (scripts/fetch_access.py: UGRC's Utah Trailheads, UTA's P+R
 // stops and OpenStreetMap). A layer of its own in the layer list ("Trailheads & parking"), on unless
 // turned off; clicked, a window with its name, what's known of it, and a forecast and directions.
-const ACCESS_URL = "access.geojson?v=1";
+const ACCESS_URL = "access.geojson?v=2";
 const ACCESS_KIND = { trailhead: "Trailhead", parkride: "Park and ride", reserve: "Reservation parking" };
 const ACCESS_SRC = { UGRC: "Utah UGRC", UTA: "UTA", OpenStreetMap: "OpenStreetMap contributors" };
 const ACCESS_LOT = { fill: "#4cb8ff", edge: "#1e96dc", text: "#0d5a8c" }; // the reservation lot, light blue
-const ACCESS_HIT = ["access-th", "access-pr", "access-lot"]; // its clickable layers on the smooth map (ski3dAccess)
+const ACCESS_HIT = ["access-th", "access-pr", "access-lot", "access-lot-name"]; // its clickable layers on the smooth map (ski3dAccess)
+// The reservation lot (or its name) clicked: straight to where it's booked (its `url`, Alta's
+// altaearlyparking.com), in a new tab; a lot without one opens its window as the rest do
+const accessBook = p => !!p?.url && !!window.open(p.url, "_blank", "noopener");
 const ACCESS_CREDIT = 'Trailheads: <a href="https://gis.utah.gov/products/sgid/recreation/trailheads/" target="_blank" rel="noopener">UGRC</a> · Park and rides: UTA, © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
 let accessData = null;
 const accessLoad = () => (accessData ??= fetch(new URL(ACCESS_URL, location.href).href)
@@ -2126,10 +2129,15 @@ function accessLayer(map) {
         return;
       }
       const [lat, lon] = accessMiddle(f);
+      const book = e => {
+        L.DomEvent.stop(e);
+        if (skiPointPicker || skiHeld()) return;
+        if (!accessBook(p)) L.popup({ className: "access-popup", maxWidth: 260 }).setLatLng([lat, lon]).setContent(accessPopupHtml(p, lat, lon, map === skiMap)).openOn(map);
+      };
       L.geoJSON(f, { style: { color: ACCESS_LOT.edge, weight: 1.5, fillColor: ACCESS_LOT.fill, fillOpacity: 0.35, className: "access-lot" } })
-        .bindPopup(() => accessPopupHtml(p, lat, lon, map === skiMap), { className: "access-popup", maxWidth: 260 }).addTo(group);
-      L.marker([lat, lon], { interactive: false, keyboard: false,
-        icon: L.divIcon({ className: "", html: `<div class="access-lot-name">${escHtml(p.name)}</div>`, iconSize: [0, 0] }) }).addTo(group);
+        .bindTooltip(p.url ? "Book an early morning reservation" : escHtml(p.name), { sticky: true }).on("click", book).addTo(group);
+      L.marker([lat, lon], { keyboard: false, title: p.url ? "Book an early morning reservation" : p.name,
+        icon: L.divIcon({ className: "", html: `<div class="access-lot-name">${escHtml(p.name)}</div>`, iconSize: [0, 0] }) }).on("click", book).addTo(group);
     });
   });
   group.on("remove", () => map.off("zoomend", zoomed));
@@ -5584,6 +5592,7 @@ async function ski3dAccess(yes) {
     map.on("click", id, e => {
       if (skiPointPicker || skiHeld()) return;
       const f = e.features[0], p = f.properties;
+      if (p.kind === "reserve" && accessBook(p)) return; // (the lot: its booking page)
       const [lat, lon] = f.geometry.type === "Point" ? [f.geometry.coordinates[1], f.geometry.coordinates[0]] : [e.lngLat.lat, e.lngLat.lng];
       new maplibregl.Popup({ maxWidth: "260px", className: "access-popup" }).setLngLat([lon, lat])
         .setHTML(accessPopupHtml(p, lat, lon, ski3dCtx?.from === skiMap)).addTo(map);

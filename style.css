@@ -272,7 +272,7 @@ body.skimap-full .masthead h1.brand {
 .leaflet-container:not(.access-z13) .access-label { display: none; }
 .leaflet-container:not(.access-z14) .access-lot, .leaflet-container:not(.access-z14) .access-lot-name { display: none; }
 .access-lot-name { transform: translate(-50%, -50%); width: 90px; text-align: center; color: #0d5a8c; font: 800 11px/1.15 system-ui, sans-serif;
-  text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff; pointer-events: none; }
+  text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff; cursor: pointer; }
 .access-pop { display: grid; gap: 6px; min-width: 190px; }
 .access-pop-tools { display: flex; gap: 6px; flex-wrap: wrap; }
 .access-src { font-size: 0.72rem; }/* Map search (the magnifier left of the menu on the Ski Line Map; Map search in app.js) */
@@ -619,7 +619,8 @@ body.map-mode footer { display: none; }
 .zone-name span { position: absolute; left: 0; top: 0; white-space: pre; text-align: center; cursor: pointer;
   font: 700 13px/1.2 "Open Sans", var(--body); letter-spacing: 0.18em; color: rgba(55, 134, 186, 0.92); /* the ski lines' name blue (skiNameInk(SKI_LINE_BLUE)) */
   text-shadow: 0 0 2px #fff, 0 0 2px #fff, 0 0 3px rgba(255, 255, 255, 0.9); }
-.zone-name-img span, #ski-map-3d.on-imagery .zone-name span { color: rgba(255, 255, 255, 0.8); text-shadow: 0 0 2px rgba(20, 21, 23, 0.7); }
+/* (on satellite too: the same blue, a fuller white edge so it reads on the photos, as the lines' names do) */
+.zone-name-img span, #ski-map-3d.on-imagery .zone-name span { color: rgb(55, 134, 186); text-shadow: 0 0 2px #fff, 0 0 2px #fff, 0 0 3px #fff, 0 0 4px rgba(255, 255, 255, 0.9); }
 #ski-map-3d .maplibregl-marker.zone-name { z-index: 0; } /* under the lines' markers, as the area names are */
 /* The lines' names on the smooth map, locked along the lines (skiGlNamesDraw): small, in the line's colour, a thin white edge */
 .ski-gl-names { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }

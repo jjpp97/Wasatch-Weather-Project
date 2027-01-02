@@ -12,7 +12,7 @@ Sources (each feature keeps its source in "src"):
   one lot (and a stop's two directions) become one point.
 - Alta's early morning reservation lot: the South Flagstaff lot, between the Alta Lodge and the
   Rustler Lodge on the south side of SR 210 (as Alta describes it), OpenStreetMap's outlines
-  973195475 and 973195476.
+  973195475 (the outline north of the road, 973195476, is the separate overnight lot).
 OpenStreetMap data is ODbL: credited on the map as "© OpenStreetMap contributors".
 """
 import csv, json, math, re, sys, urllib.parse, urllib.request
@@ -21,7 +21,7 @@ from pathlib import Path
 BOX = (39.90, -112.15, 41.40, -111.15)  # south, west, north, east: Ogden to Nebo, the valley to Park City and Heber
 UA = {"User-Agent": "thicktracks-access-script"}
 OUT = Path(__file__).resolve().parent.parent / "access.geojson"
-ALTA_LOT_WAYS = [973195475, 973195476]
+ALTA_LOT_WAYS = [973195475]
 
 def get(url, data=None):
     return json.load(urllib.request.urlopen(urllib.request.Request(url, data=data, headers=UA), timeout=180))
@@ -107,7 +107,8 @@ def alta_lot():
     ids = ",".join(map(str, ALTA_LOT_WAYS))
     rings = [[[round(n["lon"], 6), round(n["lat"], 6)] for n in e["geometry"]] for e in overpass(f"[out:json];way(id:{ids});out geom;")]
     return {"type": "Feature", "properties": {"kind": "reserve", "name": "Early Morning Reservation Lot",
-            "info": "Alta's South Flagstaff lot: parking from 6 am with an early morning reservation (altaearlyparking.com)", "src": "OpenStreetMap"},
+            "info": "Alta's South Flagstaff lot: parking from 6 am with an early morning reservation (book at altaearlyparking.com)",
+            "url": "https://www.altaearlyparking.com/", "src": "OpenStreetMap"},
             "geometry": {"type": "MultiPolygon", "coordinates": [[r] for r in rings]}}
 
 def main():
