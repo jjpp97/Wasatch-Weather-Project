@@ -178,7 +178,9 @@ const POINT = (() => {
 const LINE = POINT ? (() => {
   const q = new URLSearchParams(location.search), id = q.get("line"), zone = q.get("zone");
   if (zone) return { id: `zone-${zone}`, zone, name: q.get("zname") || "Avalanche zone", lat: POINT.lat, lon: POINT.lon, ft: POINT.ft };
-  try { return id ? (JSON.parse(localStorage.getItem("wasatch-ski-lines-v1")) || []).find(l => l.id === id) ?? null : null; } catch { return null; }
+  // (one of the person's own, or else a published one, from the copy kept of those: Published section)
+  const pub = () => { try { const p = (JSON.parse(localStorage.getItem("wasatch-published-v1"))?.lines || []).find(l => l.id === id); return p ? { ...p, pub: true } : null; } catch { return null; } };
+  try { return id ? (JSON.parse(localStorage.getItem("wasatch-ski-lines-v1")) || []).find(l => l.id === id) ?? pub() : null; } catch { return pub(); }
 })() : null;
 const AREA_KEY = POINT ? "point" : (() => {
   const asked = (new URLSearchParams(location.search).get("area") || "").toLowerCase();
@@ -3113,6 +3115,7 @@ function sbRedraw() {
 async function sbSignedIn(user) {
   const was = sbUser?.id;
   sbUser = user;
+  if (!user) sbAdmin = false;
   if (!user || was === user.id) { drawAccount(); return; } // signed out, or only the sign-in renewed
   const st = sbState();
   if (st.owner && st.owner !== user.id) sbClearLocal();
@@ -3126,8 +3129,10 @@ async function sbSignedIn(user) {
     }
   }
   sbSaveState(st.owner === user.id ? st : { owner: user.id });
+  sbAdmin = false;
   drawAccount();
   sbSync();
+  sbCheckAdmin().catch(err => console.warn("Admin check failed", err)); // (an admin's card gets Publish)
 }
 function sbSyncSoon(ms = 2000) {
   if (!sbUser) return;
@@ -3223,6 +3228,7 @@ async function sbSignOut() {
   sbClearLocal();
   sbSaveState({});
   sbUser = null;
+  sbAdmin = false;
   await sbClient?.auth.signOut({ scope: "local" }).catch(() => {});
   drawAccount();
 }
@@ -3238,14 +3244,21 @@ function drawAccount(doing = "") {
   state.textContent = !sbUser ? "Not signed in" : doing || (sbProblem ? "Not saving, see below" : `${sbUser.email}${at ? ` · ${at}` : ""}`);
   state.classList.toggle("sync-bad", !!(sbUser && sbProblem && !doing));
   if (sbUser) {
-    if (body.dataset.mode !== `in ${sbUser.id}`) {
-      body.dataset.mode = `in ${sbUser.id}`;
+    if (body.dataset.mode !== `in ${sbUser.id} ${sbAdmin}`) {
+      body.dataset.mode = `in ${sbUser.id} ${sbAdmin}`;
       body.innerHTML = `<p class="small">Signed in as <b>${escHtml(sbUser.email)}</b>. Your ski lines, routes, area names and
         forecast points are saved to your account, and show on any device you sign in on.</p>
         <p class="small sync-problem sync-bad"></p>
         <button type="button" class="fav-btn" data-act="now">⟳ Save now</button>
-        <button type="button" class="fav-btn" data-act="out">Sign out</button>`;
+        <button type="button" class="fav-btn" data-act="out">Sign out</button>
+        ${sbAdmin ? `<div class="account-admin"><p class="small"><b>Admin:</b> publish your ski lines and zones, so everyone sees them on the
+          Ski Line Map, signed in or not. Only each line's drawn line, name, height, aspect and avalanche spots go: never its photos,
+          links, notes or GPS tracks. Press it again after changes to update what's published.</p>
+          <button type="button" class="fav-btn ski-save" data-act="pub">Publish my lines and zones</button>
+          <p class="small pub-note"></p></div>` : ""}`;
       body.querySelector('[data-act="now"]').onclick = () => sbSync();
+      const pub = body.querySelector('[data-act="pub"]');
+      if (pub) pub.onclick = async () => { pub.disabled = true; try { await pubPublishAll(body.querySelector(".pub-note")); } finally { pub.disabled = false; } };
       body.querySelector('[data-act="out"]').onclick = () => sbSignOut();
     }
     body.querySelector(".sync-problem").textContent = sbProblem;
@@ -3303,6 +3316,105 @@ document.getElementById("account-open")?.addEventListener("click", () => {
   if (signedIn || /access_token=|error_description=/.test(location.hash) || /[?&]code=/.test(location.search)) sbLoad().catch(err => console.warn(err));
   drawAccount();
 })();
+
+// ---------- Published lines and zones ----------
+// Ski lines and zones an admin has published (the Publish button in their Your account card),
+// shown on everyone's Ski Line Map, signed in or not, alongside their own: in Supabase's
+// published_lines and published_zones tables, which anyone may read and only admins change
+// (scripts/supabase-setup.sql). A published line keeps only how it's drawn, its name, its terrain
+// and its avalanche spots (pubLine): never its photos, links, notes, GPS tracks or marks. It can't
+// be changed or removed from the map; "+ Add to my lines" copies it into the person's own (same
+// id, so their copy shows in its place, as an admin's own lines do over their published copies).
+// They're read with plain requests (no sign-in code) and kept in localStorage (PUB_KEY), so they
+// show at once on the next visit, with Supabase away, and on a published line's own page.
+const PUB_KEY = "wasatch-published-v1", PUB_PAGE = 1000, PUB_EVERY_MS = 10 * 60000;
+const PUB_LINE_KEEP = ["id", "name", "lat", "lon", "ft", "aspect", "slope", "route", "mainAt", "points", "updated"];
+const pubLine = l => Object.fromEntries(PUB_LINE_KEEP.filter(k => l[k] !== undefined).map(k => [k, l[k]]));
+const pubZone = ({ drawing, pub, ...z }) => z;
+var pubNow = null, pubAt = 0; // (var: the map may ask before this part of the file has run)
+function pubData() {
+  if (pubNow) return pubNow;
+  try { const c = JSON.parse(localStorage.getItem(PUB_KEY)); if (Array.isArray(c?.lines) && Array.isArray(c?.zones)) return (pubNow = c); } catch { /* none kept */ }
+  return (pubNow = { lines: [], zones: [] });
+}
+// The lines to draw: the person's own, then the published ones they don't have themselves (`pub`)
+function skiLinesShown() {
+  const own = loadSkiLines(), ids = new Set(own.map(l => l.id));
+  return [...own, ...pubData().lines.filter(l => !ids.has(l.id)).map(l => ({ ...l, pub: true }))];
+}
+async function pubFetch(table) {
+  const out = [];
+  for (let from = 0; ; from += PUB_PAGE) {
+    const res = await fetch(`${SB_URL}/rest/v1/${table}?select=id,data&deleted=eq.false&order=id&limit=${PUB_PAGE}&offset=${from}`,
+      { headers: { apikey: SB_KEY }, cache: "no-store" });
+    if (!res.ok) throw new Error(`${table}: HTTP ${res.status}`);
+    const rows = await res.json();
+    out.push(...rows.map(r => r.data).filter(d => d?.id));
+    if (rows.length < PUB_PAGE) return out;
+  }
+}
+// Fetches them again, and redraws the maps if they changed
+async function pubRefresh() {
+  pubAt = Date.now();
+  let lines, zones;
+  try { [lines, zones] = await Promise.all([pubFetch("published_lines"), pubFetch("published_zones")]); }
+  catch (err) { console.warn("Published lines unavailable", err); return; }
+  const was = pubData();
+  if (JSON.stringify({ lines, zones }) === JSON.stringify({ lines: was.lines, zones: was.zones })) return;
+  pubNow = { lines, zones };
+  try { localStorage.setItem(PUB_KEY, JSON.stringify({ at: Date.now(), lines, zones })); } catch { /* shown this visit only */ }
+  if (skiMap) drawSkiMarkers();
+  redrawMapNames();
+}
+setTimeout(pubRefresh, 0);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && Date.now() - pubAt > PUB_EVERY_MS) pubRefresh(); });
+// Whether the signed-in person is an admin (their profile's is_admin, which only they can read)
+async function sbCheckAdmin() {
+  const uid = sbUser?.id;
+  const { data, error } = await sbClient.from("profiles").select("is_admin").eq("id", uid).maybeSingle();
+  if (error) throw error;
+  if (sbUser?.id === uid) { sbAdmin = !!data?.is_admin; drawAccount(); }
+}
+var sbAdmin = false;
+// Publish (admins): everything published becomes the admin's lines and zones as they are now:
+// each one added or brought up to date, and any published before that they no longer have taken off
+async function pubPublishAll(note) {
+  note.classList.remove("sync-bad");
+  await sbSync();
+  if (sbProblem) { note.classList.add("sync-bad"); note.textContent = `Your account isn't saving (${sbProblem}), so nothing was published.`; return; }
+  const lines = loadSkiLines().map(pubLine), zones = loadMapNames().filter(isZone).map(pubZone);
+  if (!confirm(`Publish your ${lines.length} ski line${lines.length === 1 ? "" : "s"} and ${zones.length} zone${zones.length === 1 ? "" : "s"} so anyone can see them, signed in or not?\n\n` +
+    "Only each line's drawn line, name, height, aspect and avalanche spots are published: not its photos, links, notes or GPS tracks.\n\n" +
+    "Anything published before that's no longer in your lines and zones comes off.")) return;
+  note.textContent = "Publishing…";
+  try {
+    for (const [table, items] of [["published_lines", lines], ["published_zones", zones]]) {
+      const had = [];
+      for (let from = 0; ; from += PUB_PAGE) {
+        const { data, error } = await sbClient.from(table).select("id").eq("deleted", false).order("id").range(from, from + PUB_PAGE - 1);
+        if (error) throw error;
+        had.push(...data.map(r => r.id));
+        if (data.length < PUB_PAGE) break;
+      }
+      for (let i = 0; i < items.length; i += SB_BATCH) {
+        const { error } = await sbClient.from(table).upsert(items.slice(i, i + SB_BATCH).map(x => ({ id: x.id, data: x, deleted: false })), { onConflict: "id" });
+        if (error) throw error;
+      }
+      const keep = new Set(items.map(x => x.id)), off = had.filter(id => !keep.has(id));
+      for (let i = 0; i < off.length; i += SB_BATCH) {
+        const { error } = await sbClient.from(table).update({ deleted: true }).in("id", off.slice(i, i + SB_BATCH));
+        if (error) throw error;
+      }
+    }
+    note.textContent = `Published ${lines.length} ski line${lines.length === 1 ? "" : "s"} and ${zones.length} zone${zones.length === 1 ? "" : "s"}. ` +
+      "After changing your lines or zones, press Publish again to update what everyone sees.";
+    pubRefresh();
+  } catch (err) {
+    note.classList.add("sync-bad");
+    const msg = err?.message || String(err);
+    note.textContent = /row-level security|permission/i.test(msg) ? "Supabase refused: this account isn't an admin." : `Publishing failed: ${msg}`;
+  }
+}
 const aspect8 = deg => (deg == null ? null : COMPASS8[Math.round(deg / 45) % 8]);
 const skiTerrainText = l => [
   l.ft ? `${Math.round(l.ft).toLocaleString()} ft` : null,
@@ -4012,10 +4124,10 @@ function searchScore(name, q) {
 // The person's own: ski lines, routes, zones and area names
 function searchMine(q) {
   const out = [];
-  loadSkiLines().forEach(l => out.push({ kind: "Ski line", name: l.name, lat: l.lat, lon: l.lon, mine: true, go: () => showSkiLineOnMap(l.id) }));
+  skiLinesShown().forEach(l => out.push({ kind: "Ski line", name: l.name, lat: l.lat, lon: l.lon, mine: !l.pub, go: () => showSkiLineOnMap(l.id) })); // (published ones too)
   loadRoutes().filter(r => r.pts?.length > 1).forEach(r => out.push({ kind: "Route", name: r.name, lat: r.pts[0][0], lon: r.pts[0][1], mine: true,
     go: () => { if (r.shown === false) showRouteOnMap(r.id); else openRoutePanel(r.id); } }));
-  loadMapNames().forEach(n => {
+  [...loadMapNames(), ...allZones().filter(z => z.pub)].forEach(n => {
     if (isZone(n)) {
       const [lat, lon] = zoneCentre(n.ring), b = L.latLngBounds(n.ring);
       out.push({ kind: "Zone", name: (n.text || "").replace(/\n/g, " "), lat, lon, mine: true, go: () => searchFly(lat, lon, b) });
@@ -4461,8 +4573,10 @@ const isZone = n => Array.isArray(n?.ring) && n.ring.length >= 3;
 let zonePreview = null; // the zone being drawn or edited, shown in place of its saved self
 const zoneOnImagery = map => (map === ski3d ? /satellite|Hybrid/i.test(ski3dCtx?.layers?.base ?? "") : map.getContainer().classList.contains("on-imagery"));
 // The zones to draw: the saved ones, with the one being drawn or edited in place of its saved self
+// (and the published ones, `pub`, except any the person has themselves: Published section)
 function allZones() {
-  const list = loadMapNames().filter(n => isZone(n) && n.id !== zonePreview?.id);
+  const own = loadMapNames(), ids = new Set(own.map(n => n.id));
+  const list = [...own, ...pubData().zones.filter(z => !ids.has(z.id)).map(z => ({ ...z, pub: true }))].filter(n => isZone(n) && n.id !== zonePreview?.id);
   return zonePreview ? [...list, zonePreview] : list;
 }
 // A zone's middle: the centre of its area (the corners' average for a sliver)
@@ -6641,7 +6755,7 @@ function drawSkiMarkers() {
   skiOpeners.clear();
   skiMains.clear();
   ski3dSoon();
-  const lines = loadSkiLines().filter(l => l.id !== skiEditingId);
+  const lines = skiLinesShown().filter(l => l.id !== skiEditingId); // the person's own and the published ones
   const wxAreas = skiWxAreas(lines); // one forecast per area in Line weekend and Line sunny days
   lines.forEach(l => {
     const linesMode = skiDotMode === "lines";
@@ -6659,13 +6773,16 @@ function drawSkiMarkers() {
       <div class="small ski-pop-storm"></div>
       <div class="ski-pop-avy"></div>
       <div class="ski-pop-tools"><a class="fav-btn" href="${skiLineHref(l)}">Details</a>
-      <button type="button" class="fav-btn" data-go="edit">Modify</button>
-      <button type="button" class="fav-btn" data-go="remove">Remove</button>${skiLineMarks(l)}</div>`;
+      ${l.pub ? `<button type="button" class="fav-btn" data-go="copy" title="Copy this line into your own ski lines, to change it, mark it skied, or add notes, photos and GPS tracks">+ Add to my lines</button>`
+        : `<button type="button" class="fav-btn" data-go="edit">Modify</button>
+      <button type="button" class="fav-btn" data-go="remove">Remove</button>${skiLineMarks(l)}`}</div>`;
     // Preview line: the line on satellite pictures in 3D, facing it, with its GPS tracks (skiLine3d),
     // ready before the forecast loads
     box.querySelector(".ski-expand-3d").onclick = e => { e.stopPropagation(); skiLine3d(l, e.currentTarget); };
-    box.querySelector("[data-pin]").onchange = e => { setPinShown(l.id, e.target.checked); skiOpeners.get(l.id)?.(); };
-    box.querySelector("[data-skied]").onclick = () => { setSkied(l.id, !l.skied); skiOpeners.get(l.id)?.(); };
+    if (!l.pub) { // (a published line can't be changed; copied into the person's own, it can)
+      box.querySelector("[data-pin]").onchange = e => { setPinShown(l.id, e.target.checked); skiOpeners.get(l.id)?.(); };
+      box.querySelector("[data-skied]").onclick = () => { setSkied(l.id, !l.skied); skiOpeners.get(l.id)?.(); };
+    }
     box.onclick = e => {
       // Never a click on the map: a button here may redraw the panel, and Leaflet, no longer finding
       // the clicked button inside the panel, would take it for a map click and close what just opened
@@ -6675,6 +6792,11 @@ function drawSkiMarkers() {
       if (go === "lines") openSkiLines(l.id);
       if (go === "edit") { closeSkiPanel(); newSkiLine(L.latLng(l.lat, l.lon), l); }
       if (go === "remove" && confirm(`Remove the ski line "${l.name}"?`)) removeSkiLine(l.id);
+      if (go === "copy" && l.pub) { // the same id, so the person's copy shows in its place
+        saveSkiLines([...loadSkiLines().filter(x => x.id !== l.id), pubLine(l)]);
+        drawSkiMarkers();
+        skiOpeners.get(l.id)?.();
+      }
     };
     const look = { skiSkied: !!l.skied, skiWxArea: wxAreas.get(l.id) }; // until its danger comes in
     const main = L.marker([l.lat, l.lon], { icon: skiMarkIcon(look, skiPinSize()), title: l.name })
@@ -10070,7 +10192,7 @@ function setupLinePage() {
     ' <span class="muted small">(14 days back, scroll left · forecast to the end)</span>');
 
   // A line's own sections (not on a zone's page): notes, photos, links and GPS tracks
-  if (!l.zone) {
+  if (!l.zone && !l.pub) {
     // Notes about the line, after the avalanche forecast
     const notes = document.createElement("div");
     notes.className = "line-section";
