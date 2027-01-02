@@ -1,0 +1,1080 @@
+<!doctype html>
+<html lang="en">
+<head><script>
+(()=>{const route=[];for(let i=1;i<=10;i++)route.push({lat:40.592-0.0016*i,lon:-111.66+0.0012*i+(i%2?0.0002:-0.0002),ft:null,aspect:null,slope:null});
+const r2=[];for(let i=1;i<=6;i++)r2.push({lat:40.588-0.0012*i,lon:-111.645-0.0006*i,ft:null,aspect:null,slope:null});
+localStorage.setItem("wasatch-ski-lines-v1",JSON.stringify([
+ {id:"a",name:"Long Tour",lat:40.592,lon:-111.66,ft:10000,aspect:90,slope:35,route,mainAt:0,points:[{lat:40.586,lon:-111.655,ft:9800,aspect:45,slope:30}],links:[],tracks:[]},
+ {id:"b",name:"Short Chute",lat:40.588,lon:-111.645,ft:10000,aspect:0,slope:38,route:r2,mainAt:0,points:[],links:[],tracks:[]},
+ {id:"c",name:"Just A Dot",lat:40.580,lon:-111.630,ft:9000,aspect:180,slope:20,route:[],mainAt:0,points:[],links:[],tracks:[]}]));
+localStorage.setItem("wasatch-map-names-v1",JSON.stringify([{id:"n1",text:"Albion Basin",lat:40.584,lon:-111.648,zoom:14,size:13,angle:20}]));
+localStorage.setItem("wasatch-ski-dots-v1","lines");
+localStorage.setItem("wasatch-ski-map-view-v1",JSON.stringify({lat:40.584,lon:-111.652,zoom:14,base:"Topo",topoHr:true,hires:true}));})();
+window.__errs=[];window.addEventListener("error",e=>{window.__errs.push(e.message)});window.addEventListener("unhandledrejection",e=>{window.__errs.push("rej "+(e.reason&&e.reason.message||e.reason))});
+</script>
+
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ThickTracks</title>
+  <meta name="theme-color" content="#141517">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="ThickTracks">
+  <link rel="icon" type="image/png" href="thickmap-icon.png">
+  <link rel="apple-touch-icon" href="thickmap-icon.png">
+  <!-- Barlow Condensed for headings, Public Sans for everything else (style.css) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Public+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500&display=swap">
+  <!-- ?v=… : change it with each update of style.css / app.js, so browsers fetch the new file instead of a kept old copy -->
+  <link rel="stylesheet" href="style.css?v=20261216-84">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+  <!-- Leaflet draws the Map tab -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <!-- Turning the Ski Line Map (topoMap's rotate option in app.js); pinned, and checked against its hash -->
+  <script src="https://unpkg.com/leaflet-rotate@0.6.2/dist/leaflet-rotate.js" integrity="sha384-AAtyl9JHQBqlnEErmUPpMUw8Jn8jnk9JO+Crbj5Kni3PWLGTkUWotBj9KQZ5cPIG" crossorigin="anonymous"></script>
+</head>
+<body>
+  <div class="masthead">
+    <!-- The two drop-downs in the top right corner of the page, one under the other -->
+    <div class="corner-menus">
+    <!-- On the full-window Ski Line Map, the back and refresh buttons move in here, left of the menu (app.js) -->
+    <div id="corner-tools" class="corner-tools">
+      <!-- Search the map: the person's lines, routes, zones and names, and the map's own names (Map search in app.js) -->
+      <button type="button" id="map-search" class="refresh map-search-btn" aria-label="Search the map" title="Search the map" aria-expanded="false"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button>
+    </div>
+    <!-- Locations: app.js lists every resort in it -->
+    <details id="area-menu" class="menu area-menu">
+      <summary class="tab burger" aria-label="Locations menu" title="Locations">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+      </summary>
+      <nav class="menu-list" aria-label="Locations">
+        <!-- Ski lines: named spots on their own map, and a page with each one's forecast and avalanche
+             forecast (Ski lines section in app.js) -->
+        <button type="button" class="tab" data-view="skimap" aria-pressed="false">Ski Line Map</button>
+        <button type="button" class="tab" data-view="skilines" aria-pressed="false">Ski Lines</button>
+        <!-- Spots saved from the Ski Line Map's "Just forecast point", on the list page (forecastPointsList in app.js) -->
+        <button type="button" class="tab" id="forecast-points-open">Forecast Points</button>
+        <!-- Routes drawn on the Ski Line Map (the + window's Route button), each with its climb, distance and height graph (Routes section in app.js) -->
+        <button type="button" class="tab" data-view="routes" aria-pressed="false">Routes</button>
+        <!-- Signing in, so your lines, routes and forecast points are kept in your account (Accounts section in app.js; "Account" once signed in) -->
+        <button type="button" class="tab" id="account-open">Sign in</button>
+        <div class="menu-sep" role="separator"></div>
+        <!-- The saved-spot lists (Favorites, "+ New list") and Storm Results are off the menu for now; their
+             pages still work from an old link (#favorites, #storms). The hidden button below is how app.js opens a list. -->
+        <button type="button" class="tab" id="lists-open" data-view="favorites" aria-pressed="false" hidden>Lists</button>
+        <!-- Forecast Summaries (every resort's Snow Summary, #mountains) is off the menu too -->
+        <!-- Alta's forecast; the arrow on its right opens the other resorts under it (filled by showArea in app.js) -->
+        <div class="menu-split">
+          <a id="resort-forecasts" class="tab active" href="?area=alta">Alta Forecast</a>
+          <button type="button" id="resort-toggle" class="sub-toggle" aria-expanded="false" aria-controls="resort-list"
+            aria-label="Other resorts" title="Other resorts"><span class="caret" aria-hidden="true">▾</span></button>
+        </div>
+        <div id="resort-list" class="sub-list" hidden></div>
+        <!-- The Map (click a spot for its snow forecast, showMap in app.js) is off the menu: the Ski Line Map's
+             "Just forecast point" does that now. The hidden button keeps an old #map link working. -->
+        <button type="button" class="tab" data-view="map" aria-pressed="false" hidden>Map</button>
+        <div class="menu-sep" role="separator"></div>
+        <!-- Alta's mountain cams and UDOT's canyon road cameras (CAMERA_GROUPS in app.js) -->
+        <button type="button" class="tab" data-view="cameras" aria-pressed="false">Weather Cameras</button>
+        <!-- Every resort's weather stations on one page (renderAllStations in app.js) -->
+        <button type="button" class="tab" data-view="allstations" aria-pressed="false">Weather Stations</button>
+        <!-- Signs, closures, road conditions, plows and cameras for the Cottonwoods (UDOT section in app.js) -->
+        <button type="button" class="tab" data-view="udot" aria-pressed="false">UDOT</button>
+        <div class="menu-sep" role="separator"></div>
+        <!-- Guide & Info: the "about this page" tabs, opened by its arrow (app.js opens it while one of them shows) -->
+        <div class="menu-split">
+          <button type="button" id="guide-toggle" class="tab" aria-expanded="false" aria-controls="guide-list">Guide &amp; Info</button>
+          <button type="button" class="sub-toggle" aria-expanded="false" aria-controls="guide-list"
+            aria-label="Guide and info pages" title="Guide and info pages"><span class="caret" aria-hidden="true">▾</span></button>
+        </div>
+        <div id="guide-list" class="sub-list" hidden>
+          <button type="button" class="tab" data-view="guide" aria-pressed="false">Quick Guide</button>
+          <button type="button" class="tab" data-view="info" aria-pressed="false">Detailed Info</button>
+          <button type="button" class="tab" data-view="mapguide" aria-pressed="false">Map Guide</button>
+        </div>
+      </nav>
+    </details>
+    </div>
+    <!-- The ThickTracks logo: the T icon, with the name in Space Grotesk (style.css .brand-logo) -->
+    <h1 class="brand">
+      <!-- A link back to the Ski Line Map, where it was left (the brand-home click in app.js) -->
+  <a class="brand-home" href="./" title="Back to the Ski Line Map"><span class="brand-logo" role="img" aria-label="ThickTracks"><img src="thickmap-icon.png" alt=""><span>ThickTracks</span></span></a>
+    </h1>
+    <!-- On the Ski Line Map in Avalanche danger, zoomed in: the one danger every line in view shares, instead of a dot on each (skiOneDanger in app.js) -->
+    <div id="ski-danger-now" class="ski-danger-now" hidden></div>
+  </div>
+
+  <header class="top">
+    <div>
+      <!-- One tab per resort, the one being shown highlighted (showArea in app.js fills them in) -->
+      <!-- Shown instead of the resort's name and tabs while Storm Results or Weather Cameras is open -->
+      <div class="global-row">
+        <!-- Back to the previous page or tab of this site (goBack in app.js); never off the site -->
+        <button type="button" class="back" title="Back" aria-label="Back">←</button>
+        <!-- Refreshes everything on Storm Results or Weather Cameras; downloads under three minutes old are reused -->
+        <button type="button" id="global-refresh" class="refresh" title="Refresh" aria-label="Refresh">↻</button>
+        <h2 id="global-title" class="loc-name"></h2>
+        <!-- On the Ski Line Map, a shortcut to Ski Lines, and the other way round (app.js sets it) -->
+        <button type="button" id="ski-jump" class="tab" hidden></button>
+        <span id="global-refresh-note" class="muted small" role="status"></span>
+      </div>
+      <div class="loc-row">
+        <!-- Back to the previous page or tab of this site (goBack in app.js); never off the site -->
+        <button type="button" class="back" title="Back" aria-label="Back">←</button>
+        <!-- Refreshes only the tab that is open; downloads under three minutes old are reused -->
+        <button type="button" id="refresh" class="refresh" title="Refresh this tab" aria-label="Refresh this tab">↻</button>
+        <h2 id="loc-name" class="loc-name area-tabs">Loading…</h2>
+        <span id="refresh-note" class="muted small" role="status"></span>
+      </div>
+      <nav class="tabs" data-area-pages aria-label="Alta pages">
+        <button type="button" class="tab active" data-view="forecast" aria-pressed="true">Forecast</button>
+        <!-- Alta only for now (app.js removes it elsewhere): the Snow Summary from recent model runs blended by age -->
+        <button type="button" class="tab" data-view="machine-learning" aria-pressed="false">Machine Learning</button>
+        <button type="button" class="tab" data-view="metrics" aria-pressed="false">Backcountry Ski Metrics</button>
+        <button type="button" class="tab" data-view="models" aria-pressed="false">Spaghettis</button>
+        <button type="button" class="tab" data-view="stations" aria-pressed="false">Weather Stations</button>
+        <!-- Removed by app.js for a resort with no cams listed in AREAS -->
+        <button type="button" class="tab" data-view="cams" aria-pressed="false">Cams</button>
+      </nav>
+    </div>
+    <div class="top-right">
+      <p id="updated" class="muted small"></p>
+    </div>
+  </header>
+
+  <main>
+   <!-- Weather Stations tab: measured conditions -->
+   <div id="view-stations" hidden>
+    <section class="card">
+      <h2>Weather Stations <span class="muted small">(latest measurements, not forecasts · click a station for its charts and readings)</span></h2>
+      <div class="table-wrap">
+        <table id="stations">
+          <thead>
+            <tr><th>Station</th><th>Elevation</th><th>Measured</th><th>Temp</th><th>Wind</th><th>Gust</th><th>From</th><th>Readings, 24 h</th></tr>
+          </thead>
+          <tbody><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p id="stations-source" class="muted small station-note"></p>
+      <p id="stations-silent" class="muted small station-note"></p>
+      <p id="station-check" class="muted small station-note"></p>
+    </section>
+
+    <!-- Detail for the station picked in the table above -->
+    <div id="station-detail" hidden>
+      <!-- app.js moves the wind block or the temperature block below the readings while the
+           station's sensor for it reads nothing but zero, and back up once it reports again -->
+      <p id="st-flat-note" class="muted small station-note"></p>
+      <div id="st-wind-block">
+      <!-- Period buttons for the wind bars and the wind rose below -->
+      <div id="st-rose-range" class="range-bar" aria-label="Period the wind charts cover"></div>
+      <section class="card">
+        <h2>Wind <span class="muted small">(<span class="st-name"></span>)</span></h2>
+        <div class="chart-wrap"><canvas id="chart-st-wind"></canvas></div>
+      </section>
+      <!-- The wind loading rose ("Aspects Most Likely to Be Wind Loaded") is off the page for now.
+           app.js still knows how to draw it: put a second card beside this one, inside a
+           <div class="grid-two">, holding <canvas id="chart-st-drift"> and <p id="st-drift-note">. -->
+      <section class="card">
+        <h2>Wind Rose <span class="muted small">(<span class="st-name"></span>)</span></h2>
+        <div class="chart-wrap rose"><canvas id="chart-st-rose"></canvas></div>
+        <p id="st-rose-note" class="muted small station-note"></p>
+      </section>
+      </div>
+      <section class="card" id="st-temp-block">
+        <h2>Temperature <span class="muted small">(<span class="st-name"></span>)</span></h2>
+        <div class="chart-wrap"><canvas id="chart-st-temp"></canvas></div>
+      </section>
+      <!-- Filled by app.js: a chart for each other thing the station reports (humidity, dew point...) -->
+      <div id="st-extra" class="grid-two"></div>
+      <section class="card" id="st-log-block">
+        <h2>Readings <span class="muted small">(<span class="st-name"></span>)</span></h2>
+        <div class="table-wrap station-log">
+          <table id="station-log"><thead></thead><tbody></tbody></table>
+        </div>
+      </section>
+    </div>
+   </div>
+
+   <!-- Cams tab: the resort's own mountain cams, highest first (AREA.cams and drawMountainCams in app.js) -->
+   <div id="view-cams" hidden>
+    <div id="mtn-cam-grid" class="camera-grid"></div>
+    <p id="mtn-cam-source" class="source"></p>
+   </div>
+
+   <!-- Backcountry Ski Metrics tab: a placeholder for now. The forecast wind roses and wind
+        drifting charts used to sit here (canvases chart-windrose, chart-loading and their -baldy
+        twins); app.js still knows how to draw them and skips them while the canvases are absent. -->
+   <div id="view-metrics" hidden>
+    <!-- Beta: PRISM-downscaled Snow Summary and snowfall plumes (DOWNSCALE_BETA and showDownscale in app.js).
+         Changes nothing on the other tabs. -->
+    <section class="card ds-beta">
+      <h2>Snow Summary <span class="beta-tag">Beta</span> <span class="muted small">(PRISM-downscaled · <span class="ds-point-name">Mid-Collins</span>)</span></h2>
+      <!-- One button per forecast point of the resort (drawDsPoints in app.js); hidden on a Map spot's page -->
+      <div id="ds-points" class="range-bar" aria-label="Forecast point shown" style="display:none"></div>
+      <p id="ds-status" class="muted small">Loading…</p>
+      <!-- Same chart as the Forecast tab's Snow Summary (summaryChart in app.js), from the downscaled blend -->
+      <div id="ds-summary-scroll" class="summary-scroll" tabindex="0" aria-label="Downscaled snow summary chart, scrolls sideways">
+        <div id="ds-summary-inner" class="chart-wrap summary"><canvas id="chart-ds-summary"></canvas></div>
+      </div>
+      <div class="line-key">
+        <span><i class="box" style="background:#9a9ca1"></i>Already fallen (model estimate, not downscaled)</span>
+        <span><i class="box" style="background:#9fd8ff"></i>Light snow, 14 to 1 or more</span>
+        <span><i class="box" style="background:#6cc3ff"></i>Average, 9 to 14 to 1</span>
+        <span><i class="box" style="background:#3f8cff"></i>Heavy, under 9 to 1</span>
+        <span><i class="box" style="background:#5fd3a3"></i>Rain</span>
+        <span><svg class="moon" viewBox="0 0 12 12" aria-hidden="true"><path d="M9.5 8.6A5 5 0 1 1 5.2 1a4 4 0 0 0 4.3 7.6z"/></svg>Fell at night</span>
+      </div>
+      <p id="ds-ratio-note" class="muted small station-note"></p>
+      <div class="table-wrap"><table id="ds-table"></table></div>
+      <p id="ds-note" class="muted small station-note"></p>
+      <p class="source">Downscaling: PRISM 1991–2020 800 m precipitation normals, <a href="https://prism.oregonstate.edu" target="_blank" rel="noopener">PRISM Group, Oregon State University</a>; method after Lewis &amp; Steenburgh (2017) · <a href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a></p>
+    </section>
+    <section class="card ds-beta">
+      <h2>Snowfall plumes <span class="beta-tag">Beta</span> <span class="muted small">(every ensemble run, downscaled · <span class="ds-point-name">Mid-Collins</span>)</span></h2>
+      <div class="chart-wrap tall"><canvas id="chart-ds-plume"></canvas></div>
+      <div id="ds-plume-key" class="line-key"></div>
+      <p id="ds-plume-note" class="muted small station-note"></p>
+      <p class="source">Ensembles: GEFS (31 runs) and ECMWF ENS (51 runs) · snow from snow water with the GFS's Kuchera ratio · PRISM Group, Oregon State University · <a href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a></p>
+    </section>
+    <section class="card in-development">
+      <h2>Backcountry Ski Metrics</h2>
+      <p>Some dumb shit I have in development.</p>
+    </section>
+   </div>
+
+   <!-- Spaghettis tab: the charts that compare the individual models -->
+   <div id="view-models" hidden>
+    <!-- Time range for the two charts below; the same setting as the snow tiles on the Forecast tab -->
+    <div class="range-bar js-range-bar" aria-label="Time range shown"></div>
+
+    <!-- Snowfall by model: app.js adds one chart here for each forecast point except the ridge-top one -->
+    <div id="snow-model-charts"></div>
+
+    <section class="card">
+      <h2>Cloud cover by model</h2>
+      <div class="chart-wrap tall"><canvas id="chart-cloud-models"></canvas></div>
+      <!-- Key to the line styles; keep in step with MODELS and the cloud chart colours in app.js -->
+      <div class="line-key">
+        <span><svg viewBox="0 0 34 10" aria-hidden="true">
+          <defs><linearGradient id="sky-gradient" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="34" y2="0">
+            <stop offset="0" stop-color="#38b6ff"/><stop offset="1" stop-color="#66707f"/>
+          </linearGradient></defs>
+          <line class="sky" x1="0" y1="5" x2="34" y2="5" stroke-width="3.5"/></svg>Average (blue when clear, grey when cloudy)</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5"/></svg>GFS + HRRR</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="6 3"/></svg>NBM (NWS blend)</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="2 3"/></svg>NAM</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="8 3 2 3"/></svg>ECMWF AI</span>
+        <span><i class="box" style="background:rgba(255, 226, 120, 0.35)"></i>Day</span>
+        <span><i class="box" style="background:#0f1012;border:1px solid #313338"></i>Night</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Temperature by model</h2>
+      <div class="chart-wrap tall"><canvas id="chart-temp-models"></canvas></div>
+      <!-- Key to the line styles; keep in step with MODELS in app.js -->
+      <div class="line-key">
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="warm" x1="0" y1="5" x2="15" y2="5" stroke-width="3.5"/><line class="cold" x1="19" y1="5" x2="34" y2="5" stroke-width="3.5"/></svg>Average (red above freezing, blue below)</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5"/></svg>GFS + HRRR</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="6 3"/></svg>NBM (NWS blend)</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="2 3"/></svg>NAM</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="8 3 2 3"/></svg>ECMWF AI</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Wind by model</h2>
+      <div class="chart-wrap tall"><canvas id="chart-wind-models"></canvas></div>
+      <!-- Key to the line styles; keep in step with MODELS in app.js -->
+      <div class="line-key">
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="wind" x1="0" y1="5" x2="34" y2="5" stroke-width="3.5"/></svg>Average of the models</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5"/></svg>GFS + HRRR</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="6 3"/></svg>NBM (NWS blend)</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="2 3"/></svg>NAM</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke-width="1.5" stroke-dasharray="8 3 2 3"/></svg>ECMWF AI</span>
+      </div>
+    </section>
+   </div>
+
+   <!-- Storm Results (from the Locations menu): every resort's snow box, most storm snow first -->
+   <!-- A list of saved spots (from the Locations menu): the Snow Summary of every spot in it -->
+   <div id="view-favorites" hidden>
+    <div id="favorites"></div>
+   </div>
+
+   <div id="view-storms" hidden>
+    <!-- One card per resort, each a link to that resort's forecast (renderStormResults in app.js) -->
+    <div id="storm-results"></div>
+   </div>
+
+   <!-- Forecast Summaries (from the Locations menu): every resort's Snow Summary, most snow ahead first -->
+   <div id="view-mountains" hidden>
+    <div id="mountain-forecasts"></div>
+   </div>
+
+   <!-- Weather Cameras (from the Locations menu): Alta's mountain cams, then one tab per canyon, cameras from the top down -->
+   <div id="view-cameras" hidden>
+    <nav id="camera-tabs" class="tabs camera-tabs" aria-label="Camera group"></nav>
+    <div id="camera-grid" class="camera-grid"></div>
+    <!-- Filled by drawCameras in app.js with the source of the tab being shown -->
+    <p id="camera-source" class="source"></p>
+   </div>
+
+   <!-- Map (from the Locations menu): satellite imagery; a click opens that spot's Snow Summary -->
+   <div id="view-map" hidden>
+    <!-- The map sized to fill the window (fitMapHeight in app.js); how to use it is on the Map Guide page -->
+    <div class="map-frame">
+     <div id="map" class="map" aria-label="Satellite map. Click a spot for its snow forecast."></div>
+    </div>
+   </div>
+
+   <!-- Weather Stations (from the Locations menu): every resort's stations, a table per resort, then the Little and Big Cottonwood canyon stations -->
+   <div id="view-allstations" hidden>
+    <div id="all-stations"></div>
+   </div>
+
+   <!-- Ski Line Map (from the Locations menu): press + then click a spot to name and save a ski line (showSkiMap in app.js) -->
+   <div id="view-skimap" hidden>
+    <div class="map-frame">
+     <div id="ski-map" class="map" aria-label="Map of your ski lines. Press the plus button, pick a ski line, forecast point or route, then click a spot to add it."></div>
+    </div>
+   </div>
+
+   <!-- Routes (from the Locations menu): each route's name, climb, distance and height graph; a click opens it on the Ski Line Map (renderRoutes in app.js) -->
+   <div id="view-routes" hidden>
+    <div id="routes-list"></div>
+   </div>
+
+   <!-- Ski Lines (from the Locations menu): each saved line's forecast and avalanche forecast (renderSkiLines in app.js) -->
+   <div id="view-skilines" hidden>
+    <!-- Your account: sign in or create one; signed in, the lines, routes, area names and forecast points are saved to it (drawAccount in app.js fills it) -->
+    <details class="card ski-sync ski-account" id="ski-account">
+      <summary><b>Your account</b> <span class="muted small" id="account-state"></span></summary>
+      <div id="account-body"></div>
+    </details>
+    <!-- Syncing between devices through a private GitHub repo (drawSyncState in app.js fills it) -->
+    <details class="card ski-sync">
+      <summary><b>Sync between devices</b> <span class="muted small" id="ski-sync-state"></span>
+        <button type="button" class="fav-btn ski-sync-now" id="ski-sync-now" hidden>⟳ Sync now</button></summary>
+      <div id="ski-sync-body"></div>
+    </details>
+    <!-- GPS files made into ski lines, saved and synced like drawn ones (importGpsLines in app.js) -->
+    <section class="card ski-import">
+      <div class="ski-import-head">
+        <label class="fav-btn ski-save">⇪ Import GPX files<input type="file" id="ski-import" multiple hidden></label>
+        <label class="fav-btn">⇪ Import a folder<input type="file" id="ski-import-folder" webkitdirectory multiple hidden></label>
+        <!-- Ski line or Route: what each file becomes (importKindBox in app.js fills it) -->
+        <div id="import-kind-page"></div>
+        <label class="small import-new-label"><input type="checkbox" class="import-always-new"> Always make a new line</label>
+        <span class="muted small">Or drop files or folders here. As a <b>Ski line</b>, each file becomes a ski line: its biggest descent is the line, the whole file its GPS track. A file that skis lines you already have (several, on a long day; one per gully or face), or is near one with the same or a similar name, adds its track to them, unless <b>Always make a new line</b> is ticked. As a <b>Route</b>, each file becomes a route along its whole track, with its distance, climb and height graph.</span>
+      </div>
+      <ul class="small ski-import-list" id="ski-import-list" hidden></ul>
+    </section>
+    <div id="ski-lines"></div>
+    <!-- A backup file carries the lines, links, tracks and photos anywhere, synced or not -->
+    <div class="ski-backup">
+      <button type="button" class="fav-btn" id="ski-backup">⬇ Back up lines</button>
+      <label class="fav-btn">⇪ Restore from a backup<input type="file" id="ski-restore" accept=".json,application/json" hidden></label>
+      <!-- Lines saved more than once (the same name in the same place), merged into one each (mergeSkiDuplicates in app.js) -->
+      <button type="button" class="fav-btn" id="ski-dupes">⧉ Find duplicate lines</button>
+      <span class="muted small" id="ski-backup-note">A backup file is a copy of everything you can keep anywhere, and restore here or on another site.</span>
+    </div>
+   </div>
+
+   <!-- UDOT (from the Locations menu): filled from udot.json, written by scripts/fetch_udot.py -->
+   <div id="view-udot" hidden>
+    <p id="udot-status" class="muted small station-note">Loading…</p>
+    <section class="card">
+      <h2>Overhead Signs <span class="muted small">(on the way to the canyons)</span></h2>
+      <div id="udot-signs" class="vms-grid"></div>
+    </section>
+    <section class="card">
+      <h2>Closures</h2>
+      <h3 class="sub-head">Road</h3>
+      <div id="udot-road-closures"></div>
+      <h3 class="sub-head">Avalanche and backcountry</h3>
+      <div id="udot-avy-closures"></div>
+      <p class="muted small station-note">UDOT publishes no live feed of backcountry closures, so one can be in force without showing here. Before heading up, check <a href="https://www.udot.utah.gov/connect/current-conditions/avalanche/" target="_blank" rel="noopener">UDOT Avalanche Safety</a> and <a href="https://twitter.com/udotavy" target="_blank" rel="noopener">@UDOTavy</a>.</p>
+    </section>
+    <section class="card">
+      <h2>Current Road Conditions</h2>
+      <div id="udot-roads" class="table-wrap"></div>
+      <h3 class="sub-head">Road sensors <span class="muted">(top of each canyon first)</span></h3>
+      <div id="udot-stations" class="table-wrap"></div>
+    </section>
+    <section class="card">
+      <h2>Forecast Road Conditions <span class="muted small">(next 24 hours)</span></h2>
+      <div id="udot-forecast" class="table-wrap"></div>
+    </section>
+    <section class="card">
+      <h2>Travel Times</h2>
+      <div id="udot-travel"></div>
+    </section>
+    <section class="card">
+      <h2>Other Alerts</h2>
+      <div id="udot-alerts"></div>
+    </section>
+    <section class="card">
+      <h2>Snowplows</h2>
+      <div id="udot-last-plow" class="plow-last"></div>
+      <div id="udot-map" class="udot-map" aria-label="Map of snowplows in the Cottonwood canyons"></div>
+      <p id="udot-plow-note" class="muted small station-note"></p>
+    </section>
+    <section class="card">
+      <h2>Cameras</h2>
+      <div id="udot-cameras"></div>
+    </section>
+    <p class="source">Source: <a href="https://www.udottraffic.utah.gov/">UDOT Traffic</a> and <a href="https://cottonwoodcanyons.udot.utah.gov/road-information/">UDOT Cottonwood Canyons</a></p>
+   </div>
+
+   <!-- Machine Learning tab (Alta only): a self-correcting snow forecast for Mid Collins, step by step.
+        data/ml-forecast.json is written each morning by ml_forecast/run.py (Machine Learning section in app.js) -->
+   <div id="view-machine-learning" hidden>
+    <p class="ml-banner">Experimental. Forecasts corrected using Alta's past forecast errors at Mid Collins.</p>
+    <p id="ml-status" class="muted small station-note">Loading…</p>
+    <div class="ml-lead-pick">
+      <span class="muted small">Track records show forecasts made</span>
+      <div id="ml-leads" class="range-bar" aria-label="Lead day shown in the track records"></div>
+    </div>
+
+    <h2 class="ml-step">Step 1 · Each model corrected</h2>
+    <p class="ml-explain">Measures each model's usual mistake at Alta, fixes it, then averages them.</p>
+
+    <section class="card">
+      <h2>Snow Summary <span class="muted small">(corrected average)</span></h2>
+      <p class="ml-explain">Days 0–7: each model's precipitation is scaled by how far off it has been lately at Collins, turned into snow the Forecast tab's way, then averaged. Days 8–11: the models' average, uncorrected. Days 12–16: the GFS ensemble's outlook, not bias-corrected.</p>
+      <h3 class="sub-head">Upcoming <span id="ml-total-1" class="ml-total"></span></h3>
+      <div class="summary-scroll"><div class="chart-wrap ml-chart ml-up"><canvas id="chart-ml-up-1"></canvas></div></div>
+      <div class="line-key">
+        <span><i class="box" style="background:#6cc3ff"></i>Days 0–7: corrected average</span>
+        <span><i class="box" style="background:#6cc3ff;opacity:0.4"></i>Partly corrected or uncorrected, incl. Days 8–11 (marked under the day)</span>
+        <span><i class="box" style="background:rgba(108,195,255,0.67);box-shadow:inset 0 0 0 1.5px #b39dff"></i>Days 12–16: GFS ensemble outlook, outlined (marked "outlook")</span>
+        <span><i class="box ml-ghost-box"></i>Plain average (Step 0), for comparison</span>
+      </div>
+      <p class="muted small station-note">Days 12–16 average the GFS ensemble's 31 runs. They are not corrected for bias yet: the ensemble forecasts are now being saved each day, so they can be checked against Collins after a winter.</p>
+      <h3 class="sub-head">Track record <span class="muted">(forecast vs. measured at Mid Collins)</span></h3>
+      <div id="ml-track-1-scroll" class="summary-scroll"><div id="ml-track-1-inner" class="chart-wrap ml-chart"><canvas id="chart-ml-track-1"></canvas></div></div>
+      <p id="ml-score-1" class="muted small station-note"></p>
+    </section>
+
+    <section class="card">
+      <h2>Today's corrections <span class="muted small">(per model and lead day · Day 0 is today)</span></h2>
+      <p class="ml-explain">How far off each model has been at Collins lately, and what Step 1 does about it.</p>
+      <div class="table-wrap">
+        <table id="ml-corrections" class="ml-table"><thead></thead><tbody></tbody></table>
+      </div>
+    </section>
+
+    <h2 class="ml-step">Step 0 · The forecast as it is</h2>
+    <p class="ml-explain">The site's forecast with nothing corrected: the yardstick every later step has to beat.</p>
+
+    <section class="card">
+      <h2>Snow Summary <span class="muted small">(plain average · GFS + HRRR, NBM and NAM, as on the Forecast tab)</span></h2>
+      <p class="ml-explain">The three models averaged evenly, exactly as the Forecast tab shows them.</p>
+      <h3 class="sub-head">Upcoming <span id="ml-total-0a" class="ml-total"></span></h3>
+      <div class="summary-scroll"><div class="chart-wrap ml-chart ml-up"><canvas id="chart-ml-up-0a"></canvas></div></div>
+      <h3 class="sub-head">Track record <span class="muted">(forecast vs. measured at Mid Collins)</span></h3>
+      <div id="ml-track-0a-scroll" class="summary-scroll"><div id="ml-track-0a-inner" class="chart-wrap ml-chart"><canvas id="chart-ml-track-0a"></canvas></div></div>
+      <p id="ml-score-0a" class="muted small station-note"></p>
+    </section>
+
+    <section class="card">
+      <h2>Snow Summary <span class="muted small">(NBM alone · the National Weather Service's blend)</span></h2>
+      <p class="ml-explain">The NBM on its own, since it is already a blend of many models.</p>
+      <h3 class="sub-head">Upcoming <span id="ml-total-0b" class="ml-total"></span></h3>
+      <div class="summary-scroll"><div class="chart-wrap ml-chart ml-up"><canvas id="chart-ml-up-0b"></canvas></div></div>
+      <h3 class="sub-head">Track record <span class="muted">(forecast vs. measured at Mid Collins)</span></h3>
+      <div id="ml-track-0b-scroll" class="summary-scroll"><div id="ml-track-0b-inner" class="chart-wrap ml-chart"><canvas id="chart-ml-track-0b"></canvas></div></div>
+      <p id="ml-score-0b" class="muted small station-note"></p>
+    </section>
+
+    <section class="card">
+      <h2>Which forecast did best <span class="muted small">(past winters, each day forecast with only what was known then)</span></h2>
+      <p class="ml-explain">Average miss per day (MAE) for each step, on the same days. Skill is how much smaller the miss is than the plain average's.</p>
+      <div class="table-wrap">
+        <table id="ml-compare" class="ml-table"><thead></thead><tbody></tbody></table>
+      </div>
+      <p id="ml-compare-note" class="muted small station-note"></p>
+    </section>
+
+    <section class="card info">
+      <h2>Data used</h2>
+      <div id="ml-data-used"></div>
+    </section>
+
+    <section class="card info">
+      <h2>How it works</h2>
+      <ul id="ml-how"></ul>
+    </section>
+    <p class="source">Forecasts: <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> Previous Runs and Forecast APIs (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>). Measurements: the Alta – Collins weather station (CLN, 9,662 ft) via <a href="https://synopticdata.com/" target="_blank" rel="noopener">Synoptic Data</a>.</p>
+   </div>
+
+   <!-- Forecast tab: all the forecast tiles and charts -->
+   <div id="view-forecast">
+    <p id="status" class="status">Loading forecast…</p>
+
+    <!-- Current conditions (now, wind, clouds), then measured snow from the resort's study plot -->
+    <section id="conditions" class="grid-now" hidden></section>
+    <p id="measured-note" class="muted small measured-note"></p>
+
+    <!-- Snow summary: day-by-day bars with period totals drawn above them -->
+    <section class="card">
+      <h2>Snow Summary</h2>
+      <!-- The chart is wider than the card and scrolls sideways; app.js sets the inner width -->
+      <div id="summary-scroll" class="summary-scroll" tabindex="0" aria-label="Snow summary chart, scrolls sideways">
+        <div id="summary-inner" class="chart-wrap summary"><canvas id="chart-summary"></canvas></div>
+      </div>
+      <!-- Key to the bar colours; keep in step with renderSummary() in app.js -->
+      <div class="line-key">
+        <span><i class="box" style="background:#9a9ca1"></i>Already fallen (model estimate)</span>
+        <span><i class="box" style="background:#9fd8ff"></i>Light snow, 14 to 1 or more</span>
+        <span><i class="box" style="background:#6cc3ff"></i>Average, 9 to 14 to 1</span>
+        <span><i class="box" style="background:#3f8cff"></i>Heavy, under 9 to 1</span>
+        <span><i class="box" style="background:#5fd3a3"></i>Rain</span>
+        <span><svg class="moon" viewBox="0 0 12 12" aria-hidden="true"><path d="M9.5 8.6A5 5 0 1 1 5.2 1a4 4 0 0 0 4.3 7.6z"/></svg>Fell at night</span>
+      </div>
+    </section>
+
+    <!-- Daily forecast: a strip of days, measure buttons, then the chosen day hour by hour -->
+    <section class="card">
+      <h2>Daily Forecast <span class="muted small">(<span data-fill="main">Mid-Collins</span> · pick a day to see it hour by hour)</span></h2>
+      <div id="daily-days" class="day-row"></div>
+      <div id="daily-tabs" class="range-bar day-tabs" aria-label="What the hourly chart shows"></div>
+      <div class="chart-wrap"><canvas id="chart-hourly"></canvas></div>
+      <div id="hourly-key" class="line-key"></div>
+    </section>
+
+    <!-- Snow totals; each is a button that sets the time range of the charts -->
+    <section id="now" class="grid-now" hidden></section>
+
+    <!-- Charts -->
+    <section class="card">
+      <h2>Temperature</h2>
+      <div class="chart-wrap"><canvas id="chart-temp"></canvas></div>
+      <!-- Key to the line styles; keep in step with the temperature chart in app.js -->
+      <div class="line-key">
+        <span id="temp-key-points"></span><!-- replaced by one entry per point (showArea in app.js) -->
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line class="warm" x1="0" y1="5" x2="15" y2="5" stroke-width="3"/><line class="cold" x1="19" y1="5" x2="34" y2="5" stroke-width="3"/></svg>Above / below freezing</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>SWE</h2>
+      <!-- Same scrolling day-by-day layout as the Snow Summary; app.js sets the inner width -->
+      <div id="water-scroll" class="summary-scroll" tabindex="0" aria-label="Snow water and rain chart, scrolls sideways">
+        <div id="water-inner" class="chart-wrap summary"><canvas id="chart-water"></canvas></div>
+      </div>
+      <!-- Key to the bar colours; keep in step with WATER_COLORS in app.js -->
+      <div class="line-key">
+        <span><i class="box" style="background:#5fd3a3"></i>Rain, forecast</span>
+        <span><i class="box" style="background:#9fd8ff"></i>Snow water (SWE), forecast</span>
+        <span><i class="box" style="background:#5b7f74"></i>Rain, already fallen (model estimate)</span>
+        <span><i class="box" style="background:#9a9ca1"></i>Snow water, already fallen (model estimate)</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Wind</h2>
+      <div class="chart-wrap"><canvas id="chart-wind"></canvas></div>
+    </section>
+
+
+    <section class="card">
+      <h2>Snow-to-Water Ratio</h2>
+      <div class="chart-wrap short"><canvas id="chart-density"></canvas></div>
+      <!-- Key to the bar colours; keep in step with ratioColor in app.js -->
+      <div class="line-key">
+        <span><i class="box" style="background:#9fd8ff"></i>Light, 14 to 1 or more</span>
+        <span><i class="box" style="background:#6cc3ff"></i>Average, 9 to 14 to 1</span>
+        <span><i class="box" style="background:#3f8cff"></i>Heavy, under 9 to 1</span>
+      </div>
+    </section>
+
+    <!-- Snow level: the height above which it snows, against the heights of the forecast points -->
+    <section class="card">
+      <h2>Snow Level</h2>
+      <div class="chart-wrap"><canvas id="chart-snow-level"></canvas></div>
+      <!-- Key to the line styles; keep in step with the snow level chart in app.js -->
+      <div class="line-key">
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" style="stroke:#9fd8ff" stroke-width="3"/></svg>Snow level while snow is forecast</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" style="stroke:#5fd3a3" stroke-width="3"/></svg>Snow level while rain is forecast</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" style="stroke:#9fd8ff;stroke-opacity:0.3" stroke-width="3"/></svg>Snow level in dry hours</span>
+        <span><svg viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" style="stroke:#ff7a5c" stroke-width="1.5" stroke-dasharray="5 4"/></svg>Freezing level</span>
+      </div>
+    </section>
+
+    <!-- NWS text forecast -->
+    <section class="card">
+      <h2>National Weather Service forecast</h2>
+      <div id="nws" class="nws-row"><p class="muted">Loading…</p></div>
+    </section>
+   </div>
+
+   <!-- Quick Guide tab: how to use the page and read each chart, with no formulas -->
+   <div id="view-guide" class="info guide" hidden>
+    <section class="card">
+      <h2>Quick Guide</h2>
+      <p>A snow and weather forecast for <span data-fill="area">Alta</span>, built for planning ski days. This guide shows how to read each chart. For where the numbers come from and how they are worked out, see <b>Detailed Info</b>.</p>
+      <ul class="legend">
+        <li><span class="sym"><span class="pill">Forecast</span></span><span>The resort tabs at the top (Alta, Solitude, Deer Valley) switch resort; the buttons under them switch between that resort's pages. The menu button with three lines in the top right corner holds the pages that cover every resort, and "Alta Forecast" there brings you back to Alta, with Solitude and Deer Valley under its arrow. Guide &amp; Info at the bottom of that menu holds this guide, Detailed Info and the Map Guide.</span></li>
+        <li><span class="sym">👆</span><span>Hover or tap any bar or line to see its exact values.</span></li>
+        <li><span class="sym"><span class="now-demo"><i></i><b>NOW</b></span></span><span>Dimmed hours left of the dashed "Now" line have already passed today.</span></li>
+        <li><span class="sym">🔮</span><span>Everything outside the Weather Stations tab is a model forecast, not a measurement. Trust it less beyond about five days.</span></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Forecast tab</h2>
+
+      <h3>Now · Wind · Clouds · Measured snow</h3>
+      <ul class="legend">
+        <li><span class="sym">🌨️</span><span>Current weather at mid-mountain, with a symbol for the type.</span></li>
+        <li><span class="sym"><span class="mono">S · G32</span></span><span>Wind from the south, gusting to 32 mph.</span></li>
+        <li><span class="sym"><span class="tile-demo measured-demo">3"</span></span><span>The box with a blue left edge holds real measurements from the <span data-fill="snowStation">Alta Collins station</span>: the latest storm's total, and snow in the last 12 hours, 24 hours and 7 days. The small grey number under each is what the model thinks fell over the same period.</span></li>
+      </ul>
+
+      <h3>Snow Summary</h3>
+      <p>One bar per day, in inches of snow, with the day's total above it.</p>
+      <ul class="legend">
+        <li><span class="sym"><i class="sw" style="background:#9fd8ff"></i></span><span>Light, fluffy snow</span></li>
+        <li><span class="sym"><i class="sw" style="background:#6cc3ff"></i></span><span>Average snow</span></li>
+        <li><span class="sym"><i class="sw" style="background:#3f8cff"></i></span><span>Heavy, wet snow</span></li>
+        <li><span class="sym"><i class="sw" style="background:#9a9ca1"></i></span><span>Snow that has already fallen</span></li>
+        <li><span class="sym"><i class="sw moons" style="background:#6cc3ff"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M9.5 8.6A5 5 0 1 1 5.2 1a4 4 0 0 0 4.3 7.6z"/></svg></i></span><span>Little moons: that part of the bar falls at night</span></li>
+        <li><span class="sym"><svg class="bracket" viewBox="0 0 40 16" aria-hidden="true"><path d="M2 14V8h36v6" fill="none" stroke="#9a9ca1" stroke-width="1.5"/><text x="20" y="6" text-anchor="middle" font-size="7" font-weight="700" fill="#9fd8ff">20.7"</text></svg></span><span>A bracket spans each storm and gives its total</span></li>
+        <li><span class="sym">⬅️</span><span>Scroll left to look back over the last four months</span></li>
+      </ul>
+
+      <h3>Daily Forecast</h3>
+      <p>A row of days. Click a day to see it hour by hour underneath, and use the buttons under the days to change what the hourly chart shows.</p>
+      <ul class="legend">
+        <li><span class="sym">❄️ 🌨️</span><span>Heavy snow, snow</span></li>
+        <li><span class="sym">🌧️</span><span>Rain</span></li>
+        <li><span class="sym">☀️ ⛅ ☁️</span><span>Sunny, partly cloudy, cloudy</span></li>
+        <li><span class="sym"><b style="color:#ff7a5c">36°</b> <b style="color:#7aa8ff">24°</b></span><span>High and low: red above freezing, blue at or below</span></li>
+        <li><span class="sym">
+          <svg class="wind-ic" viewBox="0 0 24 24" style="color:#f8a55f" aria-hidden="true"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"/></svg>
+          <svg class="wind-ic" viewBox="0 0 24 24" style="color:#e8590c" aria-hidden="true"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"/></svg>
+          <svg class="wind-ic" viewBox="0 0 24 24" style="color:#a8201a" aria-hidden="true"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"/></svg>
+        </span><span>Windy day: breezy, windy, very windy</span></li>
+      </ul>
+      <p class="sub-head">The hourly chart's measures:</p>
+      <ul class="legend">
+        <li><span class="sym"><i class="sw" style="background:#9fd8ff"></i><i class="sw" style="background:#5fd3a3"></i></span><span><b>Precip chance:</b> blue would fall as snow, green as rain</span></li>
+        <li><span class="sym"><i class="sw wide" style="background:linear-gradient(90deg,#38b6ff,#66707f)"></i></span><span><b>Cloud cover:</b> blue is clear sky, grey is cloudy</span></li>
+        <li><span class="sym"><i class="sw" style="background:#ff7a5c"></i><i class="sw" style="background:#7aa8ff"></i></span><span><b>Temperature, Feels like:</b> red above freezing, blue below</span></li>
+        <li><span class="sym"><i class="sw stack"><i style="background:rgba(255,107,139,0.5)"></i><i style="background:#f8a55f"></i></i></span><span><b>Wind &amp; gusts:</b> the bar is the wind, the pink top is the gust</span></li>
+        <li><span class="sym"><span class="mono">↗ SW<br>17 (28)</span></span><span>Wind from the south-west at 17 mph, gusting 28</span></li>
+        <li><span class="sym"><i class="sw" style="background:#9fd8ff"></i><i class="sw" style="background:#3f8cff"></i></span><span><b>Snow density:</b> taller and paler is fluffier snow</span></li>
+      </ul>
+
+      <h3>Snow boxes</h3>
+      <ul class="legend">
+        <li><span class="sym"><span class="tile-demo">18.4"</span></span><span>Expected snow in the next 24 hours, 72 hours, 7 days and 16 days. Click one to zoom the charts below it to that period.</span></li>
+      </ul>
+
+      <h3>Temperature</h3>
+      <ul class="legend">
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="1.5" stroke-dasharray="7 4"/></svg></span><span><span data-fill="low">Base</span></span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="3"/></svg></span><span><span data-fill="main">Mid-Collins</span></span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="1.5" stroke-dasharray="2 3"/></svg></span><span><span data-fill="high">Top of Collins</span></span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="15" y2="5" stroke="#ff7a5c" stroke-width="3"/><line x1="19" y1="5" x2="34" y2="5" stroke="#7aa8ff" stroke-width="3"/></svg></span><span>Red above freezing, blue below</span></li>
+      </ul>
+
+      <h3>SWE</h3>
+      <p>Like the Snow Summary, but in inches of water.</p>
+      <ul class="legend">
+        <li><span class="sym"><i class="sw" style="background:#5fd3a3"></i></span><span>Rain. A lot of green means a wet storm.</span></li>
+        <li><span class="sym"><i class="sw" style="background:#9fd8ff"></i></span><span>Water that falls as snow</span></li>
+        <li><span class="sym"><i class="sw" style="background:#5b7f74"></i><i class="sw" style="background:#9a9ca1"></i></span><span>Dimmer shades have already fallen</span></li>
+      </ul>
+
+      <h3>Wind</h3>
+      <ul class="legend">
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#6cc3ff" stroke-width="3"/></svg></span><span>Steady wind</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#ff6b8b" stroke-width="2"/></svg></span><span>Gusts</span></li>
+        <li><span class="sym"><span class="mono">SSW</span></span><span>Letters: the direction the wind blows from</span></li>
+      </ul>
+
+      <h3>Snow-to-Water Ratio</h3>
+      <p>How fluffy the snow is, hour by hour. A bar at 15 means 15 inches of snow from one inch of water.</p>
+      <ul class="legend">
+        <li><span class="sym"><i class="sw tall" style="background:#9fd8ff"></i></span><span>Tall and pale: light powder</span></li>
+        <li><span class="sym"><i class="sw mid" style="background:#6cc3ff"></i></span><span>Average snow</span></li>
+        <li><span class="sym"><i class="sw low" style="background:#3f8cff"></i></span><span>Short and deep blue: heavy, wet snow</span></li>
+      </ul>
+
+      <h3>Snow Level</h3>
+      <p>The height above which it snows instead of rains. Points on the mountain above the blue line get snow.</p>
+      <ul class="legend">
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#9fd8ff" stroke-width="3"/></svg></span><span>Snow level. Blue while snow is forecast, green while rain is forecast, dim in dry hours.</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#ff7a5c" stroke-width="1.5" stroke-dasharray="5 4"/></svg></span><span>Freezing level (32°F), about 1,000 ft higher</span></li>
+        <li><span class="sym" data-fill="pointSwatches"></span><span>Thin flat lines: the heights of <span data-fill="points">Base, Mid-Collins, Top of Collins, Mt Baldy</span></span></li>
+      </ul>
+
+      <h3>National Weather Service forecast</h3>
+      <ul class="legend">
+        <li><span class="sym">📋</span><span>The official forecast in words. Hover a period for the full text.</span></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Spaghettis tab</h2>
+      <p>Shows how much the weather models agree. Lines close together mean a more certain forecast; lines that fan out mean a less certain one.</p>
+
+      <h3>Snowfall by model</h3>
+      <ul class="legend">
+        <li><span class="sym">📈</span><span>One chart for each point on the mountain except the ridge top. Each shows the snow adding up from now.</span></li>
+        <li><span class="sym"><i class="sw" style="background:#ff8a5c"></i><i class="sw" style="background:#ffd166"></i><i class="sw" style="background:#6cc3ff"></i><i class="sw" style="background:#ff6fae"></i></span><span>One colour per model: GFS + HRRR, NBM, NAM, and ECMWF IFS in pink, which is shown for comparison but is not in the average</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#ffffff" stroke-width="3.5"/></svg></span><span>Thick white line: the average of the models</span></li>
+      </ul>
+
+      <h3>Cloud cover by model</h3>
+      <ul class="legend">
+        <li><span class="sym"><i class="sw wide" style="background:linear-gradient(90deg,#38b6ff,#66707f)"></i></span><span>Thick average line: blue when clear, grey when cloudy</span></li>
+        <li><span class="sym"><i class="sw" style="background:rgba(255,226,120,0.45)"></i><i class="sw" style="background:#0f1012;border:1px solid #313338"></i></span><span>Yellow bands are day, dark bands are night</span></li>
+        <li><span class="sym">☀️⛷️</span><span>Blue line over a yellow band: sunny skiing</span></li>
+      </ul>
+
+      <h3>Temperature by model · Wind by model</h3>
+      <ul class="legend">
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="15" y2="5" stroke="#ff7a5c" stroke-width="3.5"/><line x1="19" y1="5" x2="34" y2="5" stroke="#7aa8ff" stroke-width="3.5"/></svg></span><span>Temperature: the thick average is red above freezing, blue below</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" stroke="#6cc3ff" stroke-width="3.5"/></svg></span><span>Wind: the thick blue line is the average</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="0" y1="2" x2="34" y2="2" stroke="#d2d3d6" stroke-width="1.2"/><line x1="0" y1="5" x2="34" y2="5" stroke="#d2d3d6" stroke-width="1.2" stroke-dasharray="6 3"/><line x1="0" y1="8" x2="34" y2="8" stroke="#d2d3d6" stroke-width="1.2" stroke-dasharray="2 3"/></svg></span><span>Thin lines: each model's forecast for mid-mountain</span></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Weather Stations tab</h2>
+      <p>Real measurements from stations at and near <span data-fill="area">Alta</span>. Click a station in the table to see its history.</p>
+      <ul class="legend">
+        <li><span class="sym"><i class="sw" style="background:#5aa0e6"></i><i class="sw" style="background:#f08c8c"></i></span><span><b>Wind bars:</b> one bar per hour. Blue is the average wind, and the red on top reaches the strongest gust. The arrow shows where the wind was blowing toward.</span></li>
+        <li><span class="sym"><svg class="ln" viewBox="0 0 34 10" aria-hidden="true"><line x1="2" y1="5" x2="26" y2="5" stroke="#6c8cff" stroke-width="2.5"/><path d="M33 5 L24 1 L26.5 5 L24 9 Z" fill="#6c8cff"/></svg></span><span><b>Wind Rose:</b> each arrow sits where the wind came from and points the way it blew. A longer arrow means more of the wind came from there. The line below gives the total "miles of wind".</span></li>
+        <li><span class="sym"><span class="pill">6 h</span><span class="pill">72 h</span></span><span>Buttons above the roses set how far back both look</span></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Backcountry Ski Metrics tab</h2>
+      <ul class="legend">
+        <li><span class="sym">🚧</span><span>In development.</span></li>
+        <li><span class="sym">⚠️</span><span>Nothing on this page is an avalanche forecast. Check the <a href="https://utahavalanchecenter.org/">Utah Avalanche Center</a> before going into avalanche terrain.</span></li>
+      </ul>
+    </section>
+   </div>
+
+   <!-- Map Guide (Guide & Info in the menu): how to use the Map and the Ski Line Map -->
+   <div id="view-mapguide" class="info guide" hidden>
+    <section class="card">
+      <h2>Map</h2>
+      <ul class="legend">
+        <li><span class="sym">👆</span><span>Click a spot for its snow forecast, then click the forecast to open the full forecast for that spot.</span></li>
+        <li><span class="sym">🗺️</span><span>Forecasts come from model grids (HRRR about 3 km, GFS coarser) adjusted to the spot's height, so nearby spots give similar numbers.</span></li>
+      </ul>
+    </section>
+    <section class="card">
+      <h2>Ski Line Map</h2>
+      <ul class="legend">
+        <li><span class="sym">📍</span><span>Press <b>+</b> (above the 3D button) and pick what to add: <b>Ski line</b>, <b>Forecast point</b> or <b>Route</b>. Then click the spot on the map (for a route, where it starts). Press + again to call it off. Without +, clicking or double-tapping the map just moves around it. For a ski line, keep tapping the map to draw it down from that first point, the same way as a route (<b>Undo</b> takes off the last point). Before saving you can also add avalanche-risk spots and pick extra aspects and elevation bands.</span></li>
+        <li><span class="sym">🏷️</span><span>Press <b>Aa</b> (above +) to mark out an area, like a bowl or drainage: tap round it on the map (<b>Undo</b> takes back the last point), press <b>Done</b>, and name it. It's drawn faintly so your lines stay clear, with its name in the middle facing uphill (readable looking up the slope), shrinking to stay inside the area as you zoom out. Click the name later to rename, turn or remove it. Turn areas off with <b>Area names</b> in the layers menu.</span></li>
+        <li><span class="sym">🧭</span><span>Turn the map with two fingers on a phone, Shift + the mouse wheel or a right-button drag on a computer, or by dragging the compass button (top of the buttons, bottom left). Tap the compass to put north back up. Your area names turn with the map, staying as you set them on the ground.</span></li>
+        <li><span class="sym">⛰️</span><span>Press <b>3D</b> to tilt the map and see the terrain, and <b>2D</b> to flatten it again. If the map is slow or acts up on your device, pick <b>Use the classic map</b> at the bottom of the layers menu; the <b>Smooth map</b> button brings the new one back.</span></li>
+        <li><span class="sym">🗺️</span><span><b>Topo</b> is a vector map: it's drawn fresh at every zoom, so it stays sharp however close you go, and its names stand upright in 3D. Contour lines are in feet, and <b>Hybrid</b> puts the roads, trails and names over satellite imagery. State and country borders are drawn as dash-dot lines on every base map: purple on the Topo, light lilac over the satellite imagery. Map data © OpenStreetMap contributors, via OpenFreeMap. The classic map keeps the USGS topo.</span></li>
+        <li><span class="sym">〰️</span><span>The named drainages of Millcreek, Big Cottonwood and Little Cottonwood show as thin blue lines once you zoom in, each following its valley floor with its name reading up it. A few have their common name in brackets, like Mill D South Fork (Cardiff Fork). Names are the official ones from the USGS (GNIS), so most local ski names aren't among them.</span></li>
+        <li><span class="sym">🥾</span><span><b>Routes</b>: press <b>+</b>, pick <b>Route</b> and click where you'll start, then click the map along the way: up the skin track, down a line, on to the next. The window shows the distance, the climb and the height graph as you go; name it and press <b>Save</b>. Routes are purple lines with a white edge; click one for a preview of its climb, distance and height graph, where you can also change or remove it. <b>Routes</b> in the ☰ menu lists them, with Show on map for each.</span></li>
+        <li><span class="sym">🛰️</span><span><b>Hi-res satellite</b> is the USDA's NAIP aerial photos (about 2 ft detail, taken in summer), so you see rock, trees and gullies rather than snow. They show from a valley-wide zoom inward and can take a few seconds to appear the first time; zoomed further out you see the regular satellite imagery.</span></li>
+        <li><span class="sym">🌲</span><span>The topo maps are shown without the Forest Service's green boundary lines. Turn on <b>Forest boundaries</b> in the layers menu to show them again, on any base map, satellite included.</span></li>
+        <li><span class="sym">🎨</span><span>Each pin and drawn line is colored by the avalanche danger where it sits. A red slash marks a persistent weak layer problem.</span></li>
+        <li><span class="sym">👀</span><span>Click a line's marker to see its forecast and avalanche details at the side, then <b>Details</b> to open its own page, <b>Modify</b> to change it, or <b>Remove</b> to delete it.</span></li>
+        <li><span class="sym">💾</span><span>Lines are saved in this browser. Turn on <b>Sync between devices</b> on the Ski Lines page to see them on your phone and laptop, and use <b>Back up lines</b> to keep a copy.</span></li>
+      </ul>
+    </section>
+   </div>
+
+   <!-- Detailed Info tab: what each chart shows and how it is calculated -->
+   <div id="view-info" class="info" hidden>
+    <section class="card">
+      <h2>Where the data comes from</h2>
+      <p>Everything is a model forecast for one point: <span data-fill="main">Mid-Collins</span> at <span data-fill="area">Alta</span>, <span data-fill="mainFt">9,662 ft</span>. The exceptions are the snowfall chart, which also shows three other points at <span data-fill="area">Alta</span>, and the temperature chart, which adds <span data-fill="low">Base</span> and <span data-fill="high">Top of Collins</span>. Each resort has its own page, picked with the resort tabs at the top of the page; everything described here works the same way on each. Apart from the Weather Stations tab and the measured snow boxes at the top of the Forecast tab, nothing here is a measurement, including the "Now" tiles.</p>
+      <p><b>How often it updates.</b> Weather data is downloaded at most once every three minutes. If you reload the page, reopen it or switch resort within three minutes of the last download, the page reuses the copy your browser saved instead of asking the weather services again. "Updated" at the top right gives the time the forecast was actually downloaded.</p>
+      <ul>
+        <li><b>Main forecast:</b> the US GFS model from Open-Meteo, with the high-resolution HRRR model filling in the first one to two days. It runs 16 days ahead in hourly steps.</li>
+        <li><b>What is averaged and what is not:</b> snowfall, cloud cover, temperature and wind speed are the hour-by-hour average of the models that have data for that hour, so a single model running hot, cold or windy counts for less. For temperature and wind speed an hour needs at least two models; otherwise the GFS value is used, which only happens in the last day or so of the 16. NAM ends after about 2.5 days and NBM after about 11, so the mix of models behind the average changes with range. Gusts, wind direction, "feels like", rain amounts, the snow-to-water ratio, the snow level and everything "already fallen" still come from the GFS + HRRR alone, either because the other models are not downloaded for them or because they are worked out from several GFS values that have to agree with each other. If the wind average comes out above the GFS gust for an hour, the gust is raised to match it.</li>
+        <li><b>Comparison models:</b> the NBM (the National Weather Service's blend of many models, about 11 days) and the NAM (about 2.5 days). The ECMWF AI model appears on the cloud chart only.</li>
+        <li><b>National Weather Service:</b> the text forecast at the bottom of the Forecast tab.</li>
+      </ul>
+      <p>The page has four tabs under the location name. <b>Forecast</b> holds the summary charts, daily forecast and tiles. <b>Backcountry Ski Metrics</b> is in development; it holds a Beta Snow Summary and snowfall plumes downscaled with PRISM, a trial that changes nothing on the other tabs. <b>Spaghettis</b> holds the charts that compare the individual models, snowfall and cloud cover. <b>Weather Stations</b> holds measured readings.</p>
+      <p>The four snow tiles on the Forecast tab are buttons. Click one to make the time-based charts show only that period: 24 hours, 72 hours, 7 days or 16 days. The Spaghettis tab has the same choice as a row of buttons, and the two stay in step.</p>
+      <p>Every chart with a time axis starts at midnight today, and on the 16-day view they all end on the same day, with their scales in a column of the same width on the right. That puts each day at the same place across the page on the Snow Summary, the Daily Forecast buttons, and the temperature, SWE, wind, ratio and model charts. Today's hours before now are dimmed, with a dashed "Now" line: they are the model's record of the day so far, not measurements. Snow totals and the snow tiles still count from now.</p>
+    </section>
+
+    <section class="card">
+      <h2>Weather Stations</h2>
+      <p><b>Storm Results</b>, at the top of the Locations menu (the button with three lines), shows every resort's measured snow box on one page, ordered from the most measured storm snow to the least. Each box works the same way as the one on that resort's Forecast tab. The one difference is how the storm's days are picked: Storm Results uses the GFS + HRRR model alone for that, so a storm's last day can occasionally differ by a day from the Snow Summary, which uses the model average.</p>
+      <p>The only measured data on the page. It shows the latest reading from each station that is reporting, temperature, wind, gust, and the direction the wind is coming from. Alta's and Deer Valley's stations are read live from the National Weather Service's public data feed. Solitude's stations are not on that feed, so a scheduled job collects them from the Synoptic Data service once an hour and saves them with the site; a Solitude reading can therefore be up to an hour or so old, and each station's history only builds up from the day the job started (ten days are kept). A reading more than three hours old is marked "old". The stations are listed by how many wind or snow measurements they sent in the last 24 hours, most first (a wind sensor stuck on zero all day counts for nothing). Ties go to the station with the most readings of any kind in the last 24 hours, which is the count in the last column, and then to the lower station. The top station is the one opened when the tab loads.</p>
+      <p>Besides wind and temperature, a station gets a chart for each other thing it reports: humidity, dew point, wind chill, heat index, precipitation in the last hour, pressure, and visibility. These sit just above the station's readings table, and a chart only appears if the station has readings for it. The feed reports in metric units, converted here: millimetres ÷ 25.4 = inches, pascals ÷ 3,386.39 = inches of mercury, metres ÷ 1,609.34 = miles.</p>
+      <p>When a station has four readings or fewer, its charts say very little, so its readings table is shown first and the charts follow it.</p>
+      <p>If a station's wind sensor, or its thermometer, has read nothing but zero (or nothing at all) over the last 24 hours, it is probably iced up or broken. The charts for that measurement are moved below the station's readings table and given a red background, with a note at the top saying so. This is checked each time the page loads, so the charts go back to their usual place as soon as the sensor reports real values again.</p>
+      <ul>
+        <li><b>Stations:</b> <span data-fill="stationNames">Alta Base, Alta Guard House, Alta Collins, Top of Collins, Hidden Peak (Snowbird) and Mt Baldy</span>. Any that are not sending data are listed under the table and appear on their own once they report.</li>
+        <li><b>Model check:</b> the line under the table compares the wind a summit station measured over the last few days with the wind the model gave for the <span data-fill="ridge">Mt Baldy</span> point over the same hours. <span data-area="alta">It uses Mt Baldy's own station when it reports, otherwise Hidden Peak, a summit about a kilometre away.</span><span data-area="solitude">It uses the Honeycomb Peak station.</span><span data-area="deervalley">It uses the DV Empire Peak station when it reports wind, otherwise DV Mount Baldy.</span> The "typical miss" is the average size of the hourly difference.</li>
+      </ul>
+      <p>Click a station in the table to see its recent history below: an hour-by-hour wind bar chart (average speed, gusts and direction arrows), a wind rose, a temperature chart, and then every reading line by line, newest first. The temperature chart and the readings table cover the station's last 500 readings, which is about three and a half days for a station that reports every ten minutes and longer for one that reports less often.</p>
+      <p><b>Wind bars.</b> One bar per hour. The blue part is the average of the wind speeds the station reported in that hour. The red part on top reaches up to the strongest gust reported in that hour. The arrow above a bar points the way the wind was blowing, using the hour's readings averaged with the stronger ones counting for more. The buttons above the chart set how far back it and the wind rose look: the last 6, 12, 24, 48 or 72 hours, counted from now.</p>
+      <p><b>Wind rose.</b> Drawn in the style of Alta's own wind page. An arrow sits on the rim at each direction the wind came from and points inward, the way the wind blew: an arrow at the bottom, pointing up, is a south wind. Its length is that direction's share of the "miles of wind", and the direction with the most reaches the centre. The coloured rings are only there to judge length by. Directions with under 2% of the total are left out.</p>
+      <p class="eq">miles of wind = the hourly average speeds (mph) added up over the period</p>
+      <p>An hour at 10 mph is 10 miles of air going past, so 24 hours averaging 10 mph is 240 miles of wind. The line under the rose gives the total, the directions most of it came from, and how many readings were used, and tells you if the station's readings do not reach back as far as the period you picked.</p>
+      <p><b>Aspects Most Likely to Be Wind Loaded (off the page for now).</b> Each station used to have a second rose beside its wind rose, showing which slopes the wind had loaded. It has been taken off while it is reworked, and the description is kept here for when it returns. This is the index described under "Wind drifting potential" below, worked out for what has already happened at that station:</p>
+      <ul>
+        <li><b>Wind and temperature:</b> what the station measured, averaged into hours.</li>
+        <li><b>Snowfall:</b> the model's record for the station's exact location, run through the page's snow calculation. The stations do not report snow, so this part is an estimate.</li>
+        <li><b>Loose snow already on the ground:</b> built up over the ten days before, using the model's snow and, for the hours before the station's readings begin, the model's wind.</li>
+      </ul>
+      <p>Because it uses measured wind, it is the better guide to what the wind has actually done at that spot. A sheltered station can show little or no drifting when the forecast roses, which use the model's wind, show more.</p>
+      <p>The stations do not feed into any forecast chart or calculation. They are there so you can compare the forecast with what is happening on the mountain.</p>
+    </section>
+
+    <section class="card">
+      <h2>How snow is calculated</h2>
+      <p>Models forecast precipitation as liquid water. The page turns that into inches of snow in three steps, hour by hour.</p>
+      <p><b>1. Snow water (SWE).</b> The part of the precipitation that falls as snow, still measured as liquid:</p>
+      <p class="eq">snow water = total precipitation − rain − showers</p>
+      <p><b>2. Snow ratio (Kuchera method).</b> How many inches of snow one inch of water makes. Colder air makes lighter snow and a higher ratio. The method takes the warmest temperature anywhere between the ground and about 18,000 ft (the surface plus five levels above it), in kelvin:</p>
+      <p class="eq">if warmest temperature is above 271.16 K (28.4°F):  ratio = 12 + 2 × (271.16 − warmest)<br>otherwise:  ratio = 12 + (271.16 − warmest)</p>
+      <p>The ratio is kept between 3 and 30. Examples: a warmest temperature of 30°F gives about 10 to 1, and 20°F gives about 17 to 1.</p>
+      <p><b>3. Snow.</b></p>
+      <p class="eq">snow (inches) = snow water × ratio</p>
+      <p>So 0.5" of snow water at 10 to 1 is 5" of snow, and the same water at 17 to 1 is 8.5".</p>
+      <p><b>About the Kuchera method.</b> It was fitted in 2004 to snow totals as people measure them, and it is deliberately harsh on warm storms to allow for melting on the ground. It has not been published in a scientific journal and can be well off the ratio a storm actually produces, so treat the ratios here as estimates. Keeping the ratio between 3 and 30 is this page's own rule, not part of the method.</p>
+    </section>
+
+    <section class="card">
+      <h2>Measured snow boxes</h2>
+      <p>The box with a blue left edge, beside Now, Wind and Clouds, holds measurements, not forecasts: the large blue numbers. <span data-area="alta">They come from Alta's Collins snow study plot at 9,662 ft, the same spot as the page's forecast point, through the Synoptic Data service. It reports in whole inches.</span><span data-area="solitude">They come from Solitude's Summit snow study plot at 9,641 ft, the same spot as the page's forecast point, through the Synoptic Data service. It reports in tenths of an inch.</span><span data-area="deervalley">They come from Deer Valley's Ontario station at 9,100 ft, the same spot as the page's forecast point, through the Synoptic Data service. It reports in tenths of an inch every five minutes, and the page keeps one reading an hour. Its precipitation gauge barely registers snow, so no SWE is shown for Deer Valley.</span></p>
+      <ul>
+        <li><b>How new snow is counted:</b> the station has a board that measures the snow that has piled up since staff last cleared it. The page adds snow each time the board rises above its highest reading since it was cleared. A drop of more than 2" that leaves 1" or less is taken to mean the board was cleared; a bigger drop that leaves more on the board is settling, and counting carries on from the lower level; smaller dips are treated as settling or sensor noise and ignored. Readings taken when it is above 40°F are skipped, because the board cannot be gaining snow then and a jump is a sensor glitch. So is a single reading that jumps more than 3" above the readings either side of it when those two agree, which catches the sudden one-off spikes some sensors give.</li>
+        <li><b>Storm total:</b> the measured snow on the days of the most recent storm shown on the Snow Summary: the one under way, or otherwise the last one that ended. The storm's days come from the forecast and the model record, and the snow in them is measured. For a storm that has not finished, it is the total up to now.</li>
+        <li><b>Last 12 hours, 24 hours and 7 days:</b> the measured snow in that time, counted back from now.</li>
+        <li><b>The small "SWE" number beside each (Alta only):</b> the snow water measured by the station's precipitation gauge over the same period. The gauge records the water that fell in each hour but cannot tell snow from rain, so the page only counts hours when it was 35°F or colder at the station. Gauges catch less than really falls when it is windy, so the true figure is often a little higher. Solitude's Summit station has no gauge, and Deer Valley's Ontario gauge barely registers snow, so no SWE is shown at either.</li>
+        <li><b>The small "model" number under each:</b> the model's own estimate of the snow that fell at the forecast point over the same period. It is the same record that draws the grey "already fallen" bars on the Snow Summary, added up over the storm's days so far or over the last 12 hours, 24 hours or 7 days. Comparing the two shows how well the model has been tracking what really fell.</li>
+        <li><b>How fresh it is:</b> a scheduled job collects the station's readings once an hour and saves them to a file the page reads. The line under the boxes gives the time of the latest reading and warns if it is more than three hours old.</li>
+        <li><b>Limits:</b> the station reports whole inches once an hour, so small amounts can be missed. It is one sheltered spot and does not speak for the base or the ridges. Readings from before the job started cannot be recovered, so for a storm that began earlier the line under the box says the record starts partway through the storm.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Snow-to-water ratio</h2>
+      <p>The page describes how light or heavy snow is with a snow-to-water ratio: how many inches of snow you get from one inch of water. "12 to 1" means 12 inches of snow for every inch of water. A higher ratio is lighter, fluffier snow.</p>
+      <ul>
+        <li><b>14 to 1 or more:</b> light powder (pale blue).</li>
+        <li><b>9 to 14 to 1:</b> average snow (mid blue).</li>
+        <li><b>Under 9 to 1:</b> heavy, wet snow (deep blue).</li>
+      </ul>
+      <p><b>For a single hour</b> the ratio is the Kuchera ratio from step 2 above. Every model's snow uses that same hourly ratio, so the model average has it too.</p>
+      <p><b>For a longer period</b>, such as a day or the day and night parts of a bar, the ratio is the total snow divided by the total snow water:</p>
+      <p class="eq">ratio for a period = total inches of snow ÷ total inches of snow water</p>
+      <p>That is not the same as averaging the hourly ratios. Dividing the totals gives more weight to the hours when more snow fell, which is what you would measure on the ground. For example, 1" of water at 8 to 1 followed by 0.1" of water at 20 to 1 is 10" of snow from 1.1" of water, or about 9 to 1, not the 14 to 1 that averaging the two ratios would give.</p>
+      <p>To turn a ratio into the older "percent water" figure, divide 100 by it: 10 to 1 is 10% and 20 to 1 is 5%.</p>
+    </section>
+
+    <section class="card">
+      <h2>Snow tiles</h2>
+      <p>The "Next 24 h", "Next 72 h", "7-day" and "16-day" tiles show the snow and snow water added up over that period, using the average of the snowfall models at <span data-fill="main">Mid-Collins</span> (see the next chart). The "Now" and "Clouds" tiles use the average of the models for the current hour, the same way as the Daily Forecast: the weather type is worked out from the model-average snow and cloud cover and the GFS rain for this hour (heavy snow is 0.5" an hour or more, snow 0.15", light snow 0.03", rain 0.01" of water), and otherwise from the cloud cover. A single model can show a one-hour gap in the middle of a storm, which the average smooths over. The temperature and the wind speed in the "Wind" tile are the average of the models (GFS + HRRR, NBM, NAM and ECMWF AI) for the current hour; the gust and direction are the GFS model's current values.</p>
+    </section>
+
+    <section class="card">
+      <h2>Snow Summary</h2>
+      <p>A day-by-day view of snow at <span data-fill="main">Mid-Collins</span>: the last 120 days, today, and the next fifteen days. The chart opens with today at the left edge; scroll it left to go back in time. The number above each bar is that day's total in inches. Above the bars, each storm has a bracket spanning its days, with the storm's total snow written over it.</p>
+      <ul>
+        <li><b>Blue bars (forecast):</b> the average of the snowfall models, the same figure as the snow tiles. The shade of blue shows the snow-to-water ratio, on the same scale as the Snow-to-Water Ratio chart: pale blue is light snow at 14 to 1 or more, mid blue is average snow from 9 to 14 to 1, and deep blue is heavy snow under 9 to 1.</li>
+        <li><b>Day and night:</b> each forecast bar is split by a thin line into snow falling while the sun is up (the lower part) and snow falling at night (the upper part), both within that calendar day. The night part carries a faint crescent moon when it is tall enough to fit one. The two parts can be different shades, because the ratio is worked out for each separately.</li>
+        <li><b>Grey bars (already fallen):</b> the GFS model's estimate of what fell, run through the same snow calculation. It is not a measurement, because none of the weather stations the page can reach report snowfall. Today's bar has a grey part for the hours already gone and a blue part for the rest of the day.</li>
+        <li><b>Where the past comes from:</b> Open-Meteo's archive of past forecasts, downloaded each time the page loads. Nothing is stored by this site, so every visitor sees the same record, and days older than 120 days drop off the left end.</li>
+        <li><b>Storms under way:</b> for a storm that has started but not finished, the large number is only the snow still to come. The line under it gives how much has already fallen. Add the two for the storm's full total. The SWE chart works the same way.</li>
+        <li><b>Green totals on the SWE chart:</b> a storm's water total is written in green, the same green as the rain bars, when more than half of that water is forecast (or recorded) as rain. Otherwise it is blue, or grey for a storm that has finished.</li>
+        <li><b>The small darker blue number beside each storm total:</b> the storm's snow water (SWE) in inches, from the same models as the snow. It covers the same thing as the large number next to it: the whole storm, or for a storm under way only what is still to come. Under a very short bracket the word "SWE" is left off to save room.</li>
+        <li><b>Rain bars:</b> each day's rain, in inches of water, is stacked in green on top of that day's snow (a darker green for rain that has already fallen). The white number above a bar is still the day's snow only; when the day has rain, its amount is written in green just under that. The scale on the right is inches for both, so remember that an inch of rain is far more water than an inch of snow. Storms are still picked out by their snow, so a day with only rain does not start or extend a storm.</li>
+        <li><b>The small green number after it:</b> the rain in that storm, in inches of water, shown only when the storm has any. It uses the same rain figures as the SWE chart, and like the other two numbers it covers only what is still to come for a storm under way. Snow water plus rain is the storm's total water.</li>
+        <li><b>Storm totals:</b> a storm is a run of back-to-back days with at least 0.1" of snow each. One day with less than that ends the storm, so two bursts of snow separated by a dry day count as two storms. A light day of under 0.4" between two snowier stretches splits them too: it counts in neither storm, though its own bar still shows its snow. The total adds up everything in those bars, including the grey "already fallen" part if the storm has already started.</li>      </ul>
+      <p>This chart always shows the full range; the 24 h, 72 h, 7-day and 16-day tiles do not zoom it.</p>
+    </section>
+
+    <section class="card">
+      <h2>Daily Forecast</h2>
+      <p>A strip with one button per day for <span data-fill="main">Mid-Collins</span>, and under it the chosen day hour by hour.</p>
+      <ul>
+        <li><b>Each day shows:</b> the day and date, a weather symbol, the high and low temperature (red above freezing, blue at or below), and a wind symbol if it is a windy day.</li>
+        <li><b>Weather symbol:</b> worked out from the page's own numbers so it agrees with the charts. Heavy snow is 6" or more of model-average snow, snow is 0.3" or more, rain is 0.1" or more of rain, and otherwise the sky is sunny, partly cloudy or cloudy from the average daytime cloud cover (under 25%, under 60%, or more).</li>
+        <li><b>Wind symbol:</b> shown when the day's strongest wind reaches 15 mph. Its colour follows the wind roses: light orange under 20 mph, orange for 20–30 mph and red for 30 mph or more.</li>
+        <li><b>Hourly chart:</b> click a day to see its hours, and use the buttons under the days to change what is shown. Today shows all 24 hours: the hours that have already passed are dimmed, with a dashed "Now" line where the forecast takes over. The dimmed hours are the model's record of the day so far, not measurements.</li>
+      </ul>
+      <p>The measures:</p>
+      <ul>
+        <li><b>Precip chance:</b> the chance of any precipitation in that hour, averaged over the models that publish one (GFS and NBM). The bar colour says what would fall, using the same model-average snow water and GFS rain as the SWE chart: pale blue for snow, green for rain, grey where there is a chance but no amount forecast.</li>
+        <li><b>Snow density:</b> the snow-to-water ratio for each hour that has snow, in inches of snow per inch of water, so a taller bar is lighter snow. The colours are the same three bands as the Snow Summary. Hours with no snow have no bar.</li>
+        <li><b>Cloud cover:</b> the model average from the Cloud cover by model chart. Each bar is bluer the clearer the sky and greyer the cloudier, over yellow day and dark night bands.</li>
+        <li><b>Temperature and Feels like:</b> the temperature is the average of the models (GFS + HRRR, NBM, NAM and ECMWF AI); "Feels like" is still the GFS model's own figure. Both are drawn with red bars above freezing, blue bars at or below, and a dashed line at 32°F. The bars rise from the bottom of the chart, not from zero. "Feels like" accounts for wind and humidity.</li>
+        <li><b>Wind &amp; gusts:</b> the model-average wind as a bar in the wind rose colours, with the gust rising above it in faint pink at the same width. The label above gives the wind with the gust in brackets, such as "17 (28)". Above that is the direction for that hour: the compass point the wind comes from, with a small arrow showing where it is blowing toward.</li>
+      </ul>
+      <p>Every measure is drawn as bars with the value written above each one. On a narrow screen only every second or third bar is labelled.</p>
+    </section>
+
+    <section class="card">
+      <h2>Snowfall by model</h2>
+      <p>Running totals of snow from now, with one chart for each forecast point except the ridge-top one (<span data-fill="ridge">Mt Baldy</span>), lowest first. On each chart the thin coloured lines are the individual models (GFS + HRRR orange, NBM yellow, NAM blue) and the thick white line is their average. Where the thin lines sit close together the models agree; where they fan out the forecast is uncertain. Click a model in the legend above a chart to hide or show it.</p>
+      <p>Each point is run through the same snow calculation with its own temperatures, so lower points get more rain and heavier snow. The models' grids are 2 to 3 km wide at best, so nearby points often share the same precipitation and differ mainly through temperature. The rest of the page uses <span data-fill="main">Mid-Collins</span> only.</p>
+      <ul>
+        <li><b>GFS + HRRR line:</b> the snow from the three steps above.</li>
+        <li><b>NBM and NAM lines:</b> the page takes each model's own snow water (its precipitation minus its rain, as Open-Meteo gives it) and applies the same Kuchera ratio. That way the lines differ only in how much precipitation each model expects. (The models' own snowfall figures are not used: each makes them at its own snow ratio.)</li>
+        <li><b>ECMWF IFS line (pink):</b> the European centre's main model at 9 km, drawn for comparison only. It is not in the average, so it does not change the white line, the snow boxes or the Snow Summary. Its snow water is turned into snow the same way.</li>
+      </ul>
+      <p class="eq">other model's snow = its snow water × Kuchera ratio</p>
+      <ul>
+        <li><b>Average:</b> for each hour, the mean of the models that still have a forecast, then added up. NAM ends after about 2.5 days and NBM after about 11, so beyond that the average is the GFS alone.</li>
+        <li><b>Labels on the thick lines:</b> where an average stays flat (changing less than 0.1") for a long stretch, the chart prints "Average", the total so far and, in brackets, the matching snow water.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Cloud cover by model</h2>
+      <p>Each thin line is one model's cloud cover, from 0% (clear) to 100% (overcast). The models share one colour and are told apart by line pattern, the same patterns as on the snowfall chart, with ECMWF AI drawn dash-dot. The key under the chart shows which is which. The thick line is the hour-by-hour average, drawn while at least two models have data. It changes colour with its own value, from bright blue at 0% cloud to dark grey at 100%, so blue stretches are the clear-sky windows. No calculation is applied; these are the models' own numbers. Read it with the snowfall chart to find clearing after a storm.</p>
+      <p>The background is shaded pale yellow while the sun is up and slightly darker at night, using the forecast service's hourly day or night flag for <span data-fill="main">Mid-Collins</span>. The edges are accurate to about half an hour, and they mark sunrise and sunset on a flat horizon, not when the sun clears the ridges.</p>
+    </section>
+
+    <section class="card">
+      <h2>Temperature by model and Wind by model</h2>
+      <p>On the Spaghettis tab. Each thin line is one model's own forecast for <span data-fill="main">Mid-Collins</span>: the air temperature 2 metres above the ground, or the wind speed 10 metres above it. The models are told apart by line pattern, as on the cloud chart, and the thick line is the hour-by-hour average of the models that have data, drawn while at least two do. No calculation is applied beyond that average.</p>
+      <ul>
+        <li><b>Models:</b> GFS + HRRR, NBM, NAM and ECMWF AI. NAM ends after about 2.5 days and NBM after about 11.</li>
+        <li><b>Temperature:</b> the average is red above freezing and blue at or below, with a thin line at 32°F.</li>
+        <li><b>Wind:</b> the models can differ a lot at one point in the mountains. The GFS + HRRR line often runs well above the others at <span data-fill="main">Mid-Collins</span>.</li>
+      </ul>
+      <p>These charts are for comparing the models. The thick average line for temperature and for wind speed is what the Forecast tab uses: its Temperature and Wind charts, the temperature and wind in the Daily Forecast, and the Now and Wind tiles.</p>
+    </section>
+
+    <section class="card">
+      <h2>Wind rose</h2>
+      <p>Each station on the Weather Stations tab has one, with arrows for where the wind came from over the period picked above it. How it is drawn and how "miles of wind" is worked out are described under "Weather stations" above.</p>
+      <p>The forecast wind roses for <span data-fill="main">Mid-Collins</span> and <span data-fill="ridge">Mt Baldy</span> are off the page while the Backcountry Ski Metrics tab is in development.</p>
+    </section>
+
+    <section class="card">
+      <h2>Wind drifting potential</h2>
+      <p><b>None of the wind drifting roses are on the page at the moment</b>; this section describes how they work for when they return. Each station on the Weather Stations tab had a wind drifting rose beside its wind rose. It shows which slope aspects the wind loaded with drifted snow over the period picked. The forecast versions for <span data-fill="main">Mid-Collins</span> and <span data-fill="ridge">Mt Baldy</span>, which use the model's wind, are off the page while the Backcountry Ski Metrics tab is in development. A wedge points at the aspect being loaded, which is the opposite side from where the wind comes from: a south wind loads north-facing slopes. A longer, darker wedge means more drifting.</p>
+      <p>The number is an index, not an amount of snow. For every hour it multiplies two things, each between 0 and 1:</p>
+      <p class="eq">drifting potential = wind strength × snow supply</p>
+
+      <p><b>Wind strength.</b> Below a threshold speed the wind moves nothing. Above it, the amount of snow the wind can carry rises very steeply, with about the fourth power of the wind speed, reaching full strength at 30 mph:</p>
+      <p class="eq">wind strength = (wind⁴ − threshold⁴) ÷ (30⁴ − threshold⁴),  kept between 0 and 1</p>
+      <p>The threshold depends on the state of the snow:</p>
+      <ul>
+        <li><b>10 mph</b> in an hour when it is snowing, because falling and fresh snow moves easily.</li>
+        <li><b>17 mph</b> for dry snow that has settled.</li>
+        <li><b>22 mph</b> when it is above freezing, because wet snow sticks.</li>
+      </ul>
+      <p>The fourth power makes a big difference: with settled snow, a 25 mph wind has about three times the strength of a 20 mph wind.</p>
+
+      <p><b>Snow supply.</b> Snow can drift for days after it falls, so the page keeps a running pool of loose snow, in inches. Each hour:</p>
+      <ul>
+        <li><b>New snow is added</b> to the pool.</li>
+        <li><b>The pool ages.</b> Snow bonds together as it sits, so it gets steadily harder to move. At or below freezing the pool halves every 36 hours. Above freezing it halves every 3 hours.</li>
+        <li><b>Wind uses it up.</b> A full-strength wind removes a quarter of the pool each hour, since that snow has been moved and packed.</li>
+      </ul>
+      <p class="eq">snow supply = loose snow ÷ (loose snow + 2 inches)</p>
+      <p>So 2" of loose snow gives a supply of one half and 6" gives three quarters. The pool is started ten days before now, from the model's record, so that snow already on the ground counts.</p>
+
+      <p><b>The wedges.</b> Each hour's potential is added to the aspect the wind was blowing toward. The total for an aspect reads as "hours of full-strength drifting": Low is under 0.5, Moderate 0.5–2, High 2–6 and Very high 6 or more over the selected period. The steps are small because moderate winds score well under 1 an hour. With plenty of loose snow, about 12 hours of 20 mph wind lands in Moderate, 12 hours of 25 mph in High and 10 hours of 30 mph in Very high. Hovering a wedge shows the level, how many hours had drifting, the typical wind in those hours and how much loose snow was available.</p>
+
+      <p><b>Where the numbers come from.</b></p>
+      <ul>
+        <li><b>From research:</b> the thresholds (about 10 mph for fresh snow, 17 mph for dry and 22 mph for wet snow, from Li and Pomeroy and from Liston), the steep rise with wind speed (measured at about the fourth power on open ground by Tabler, and the third power for deposition behind a ridge by Föhn), and the fact that snow gets harder to move with time and warmth (Schmidt; Li and Pomeroy).</li>
+        <li><b>Chosen for this page:</b> the rates at which the loose snow ages and is used up, the 2" supply figure, the 30 mph full-strength speed and the four levels. The research shows these effects exist but gives no agreed rates, so treat the index as a way to compare aspects and days, not as a measurement.</li>
+        <li><b>Inputs:</b> the model-average snowfall and the GFS wind and temperature 10 metres above the ground at each point. The ten-day run-up uses the <span data-fill="main">Mid-Collins</span> record for both roses.</li>
+        <li><b>Not included:</b> terrain shape, stronger wind on ridgetops, sun crusts and rain crusts.</li>
+      </ul>
+      <p>This is not an avalanche forecast. Check the <a href="https://utahavalanchecenter.org/">Utah Avalanche Center</a> before going into avalanche terrain.</p>
+    </section>
+
+    <section class="card">
+      <h2>Temperature</h2>
+      <p>The model-average air temperature 2 metres above the ground at <span data-fill="tempPoints">Base, <span data-fill="main">Mid-Collins</span> and Top of Collins</span>, each adjusted by Open-Meteo to that point's elevation. Every line is red above freezing and blue at or below it, and the thin grey line marks 32°F. The locations are told apart by line style: <span data-fill="main">Mid-Collins</span> is thick and solid, <span data-fill="low">Base</span> is dashed and <span data-fill="high">Top of Collins</span> is dotted.</p>
+    </section>
+
+    <section class="card">
+      <h2>Wind</h2>
+      <p>The model-average wind speed 10 metres above the ground, with the GFS model's gusts. The compass letters above the gust line show where the wind comes from, so "SW" is a south-west wind. They are spaced so they don't overlap: every few hours on the short views and about every 12 hours on the 16-day view. Hovering shows the direction for any hour. No calculation is applied.</p>
+    </section>
+
+    <section class="card">
+      <h2>SWE</h2>
+      <p>SWE stands for snow water equivalent: the depth of water you would get by melting the snow. This chart is the Snow Summary's layout, but for liquid: each day's bar stacks the rain and the snow water (SWE) that fell or is forecast, in inches of water. Together they are all of the day's precipitation. Storms are grouped and totalled above the bars in the same way, and the chart scrolls left through the last 120 days.</p>
+      <ul>
+        <li><b>Rain:</b> the GFS model's rain plus showers.</li>
+        <li><b>Snow water (SWE):</b> for the forecast, the average of the snowfall models, the same figure as the "water" on the snow tiles. For past days, the GFS model's estimate.</li>
+        <li><b>Storms here include rain,</b> so they can start earlier or run longer than the same storm on the Snow Summary. A day counts once it has at least 0.01" of water.</li>
+      </ul>
+      <p>Like the Snow Summary, this chart always shows the full range and is not zoomed by the tiles.</p>
+    </section>
+
+    <section class="card">
+      <h2>Snow-to-Water Ratio</h2>
+      <p>One bar for each hour when it snows at <span data-fill="main">Mid-Collins</span>, showing the Kuchera ratio for that hour in inches of snow per inch of water. Taller bars mean lighter snow, and the colours are the three bands described under "Snow-to-water ratio" above. Hovering a bar shows the ratio along with that hour's snow and water.</p>
+    </section>
+
+    <section class="card">
+      <h2>Snow Level chart</h2>
+      <p>The snow level is the height above which precipitation falls as snow and below which it falls as rain. The thick pale blue line is the estimated snow level hour by hour, and the dashed red line above it is the freezing level, the height where the air is at 32°F. The thin flat lines mark the heights of this resort's forecast points (<span data-fill="pointsFt">Base (8,560 ft), Mid-Collins (9,662 ft), Top of Collins (10,443 ft) and Mt Baldy (11,068 ft)</span>), each in its usual colour. A point whose line sits above the blue line should get snow; one below it should get rain.</p>
+      <p class="eq">snow level = freezing level − 1,000 ft</p>
+      <ul>
+        <li><b>Freezing level:</b> from the GFS + HRRR model, as a height above sea level.</li>
+        <li><b>Why 1,000 ft:</b> snowflakes do not melt the moment they fall into air above freezing. They usually survive roughly 1,000 ft below the freezing level, which is the rule of thumb forecasters use. The real gap varies from a few hundred feet in light precipitation and humid air to 1,500 ft or more in heavy precipitation or very dry air, so treat the line as accurate to a few hundred feet at best.</li>
+        <li><b>Blue, green and dim:</b> the line is dim when the model is dry, since the snow level only matters when something is falling. When precipitation is forecast it is pale blue if it would fall as snow at <span data-fill="main">Mid-Collins</span> and green if it would fall as rain there, the same green the other charts use for rain. An hour counts as rain when the model has more rain than snow water at that point.</li>
+        <li><b>Hovering</b> shows both heights, whether precipitation is forecast, and which forecast points are above the snow level.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>National Weather Service forecast</h2>
+      <p>The official forecast text for this point from the Salt Lake City office, shown as issued. Hover over a period to read the full wording.</p>
+    </section>
+   </div>
+
+    <footer class="muted small">
+      Model data: <a href="https://open-meteo.com/">Open-Meteo</a>.
+      Forecast text: <a href="https://www.weather.gov/slc/">NWS Salt Lake City</a>.
+      The Quick Guide explains how to read each chart, and Detailed Info how it is calculated.
+      Wind drifting potential is a guide, not an avalanche forecast; check the
+      <a href="https://utahavalanchecenter.org/">Utah Avalanche Center</a> before going into avalanche terrain.
+    </footer>
+  </main>
+
+  <script src="app.js?v=20261216-84"></script>
+<script>
+(async()=>{const sleep=ms=>new Promise(s=>setTimeout(s,ms));const say=s=>fetch("/__probe?"+encodeURIComponent(s));
+try{await sleep(5000); window.confirm=()=>true;
+ const L=(id,name,lat,lon,extra={})=>({id,name,lat,lon,ft:9000,aspect:0,slope:35,route:[{lat:lat-0.002,lon:lon+0.001}],mainAt:0,points:[],links:[],tracks:[],...extra});
+ saveSkiLines([
+  L("t1","Tanners",40.5905,-111.6801,{links:[{url:"https://a.example/tanners",title:"TR"}]}),
+  L("t2","Tanners",40.5906,-111.6802,{tracks:[{id:"k1",name:"Tanners GPS",coords:[[40.59,-111.68],[40.588,-111.679]],gain:100}],notes:"good in Feb"}),
+  L("w1","White Pine Chute",40.562,-111.684),
+  L("w2","White Pine Chute",40.5621,-111.6842,{skied:true}),
+  L("w3","white pine chute",40.5619,-111.6839,{links:[{url:"https://b.example/wp"}]}),
+  L("n1","North Couloir",40.60,-111.60),
+  L("n2","North Couloir",40.70,-111.80),
+  L("x1","Something Else",40.5905,-111.6801)]);
+ await photoStore("readwrite",s=>s.put({id:"ph1",lineId:"t1",name:"pic.jpg",added:1,blob:new Blob(["x"])}));
+ say("groups: "+skiDuplicateGroups().map(g=>g.map(l=>l.id).join("+")).join(" | "));
+ document.querySelector('[data-view="skilines"]').click(); await sleep(500);
+ document.getElementById("ski-dupes").click(); await sleep(2500);
+ const ls=loadSkiLines(); const t=ls.find(l=>l.name==="Tanners"), w=ls.find(l=>/white pine/i.test(l.name));
+ const ph=(await photoStore("readonly",s=>s.getAll())).find(p=>p.id==="ph1");
+ say("after: "+ls.map(l=>l.id).join(",")+" | Tanners kept "+t.id+" links "+t.links.length+" tracks "+t.tracks.length+" notes '"+(t.notes||"")+"' photo on "+ph.lineId+" | White Pine kept "+w.id+" skied "+!!w.skied+" links "+w.links.length);
+ say("gone noted: "+Object.keys(loadGone()).filter(k=>["t1","t2","w1","w2","w3"].includes(k)).join(","));
+ say("note: "+document.getElementById("ski-backup-note").textContent);
+ document.getElementById("ski-dupes").click(); await sleep(800); say("again: "+document.getElementById("ski-backup-note").textContent);
+ say("errs "+(window.__errs||[]).join(" ;; ")); say("done");
+}catch(e){say("ERR "+e.message+" "+e.stack?.slice(0,400))}})();
+</script></body>
+</html>

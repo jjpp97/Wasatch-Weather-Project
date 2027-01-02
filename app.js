@@ -3058,7 +3058,9 @@ const SB_SESSION_KEY = "sb-xqzftwcyesyyzhqaswst-auth-token"; // where supabase-j
 const SB_STATE_KEY = "wasatch-account-v1"; // { owner: whose things are in this browser, pulled, sent: { id: its `updated` in the account } }
 const SB_PAGE = 500, SB_BATCH = 40, SB_OVERLAP_MS = 60000; // rows per fetch and per send; a minute's overlap between fetches
 // (var: skiSyncSoon may ask for a sync before this part of the file has run)
+var sbFormMode = "in", sbFormEmail = "", sbRecovering = false; // the signed-out form showing, its email, and a reset link's new-password form
 var sbClient = null, sbLoading = null, sbUser = null, sbSyncTimer = null, sbRunning = null, sbAgain = false, sbSyncedAt = 0, sbProblem = "";
+const sbHasSession = () => { try { return !!localStorage.getItem(SB_SESSION_KEY); } catch { return false; } };
 const sbState = () => { try { return JSON.parse(localStorage.getItem(SB_STATE_KEY)) || {}; } catch { return {}; } };
 const sbSaveState = s => { try { localStorage.setItem(SB_STATE_KEY, JSON.stringify(s)); } catch { /* not saved */ } };
 // What's kept, by the `kind` of its rows: how to read and save each (a save from the account doesn't re-stamp it)
@@ -3082,7 +3084,11 @@ function sbLoad() {
   }).then(() => {
     sbClient = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
     // (its own calls can't be made inside this listener, so the rest waits a moment)
-    sbClient.auth.onAuthStateChange((event, session) => setTimeout(() => sbSignedIn(session?.user ?? null), 0));
+    sbClient.auth.onAuthStateChange((event, session) => setTimeout(() => {
+      if (event === "PASSWORD_RECOVERY") sbRecovering = true; // (from a reset email's link: its form, open)
+      sbSignedIn(session?.user ?? null);
+      if (event === "PASSWORD_RECOVERY") document.getElementById("account-open")?.click();
+    }, 0));
     return sbClient;
   }).catch(err => { sbLoading = null; throw err; }));
 }
@@ -3115,7 +3121,7 @@ function sbRedraw() {
 async function sbSignedIn(user) {
   const was = sbUser?.id;
   sbUser = user;
-  if (!user) sbAdmin = false;
+  if (!user) { sbAdmin = false; sbRecovering = false; }
   if (!user || was === user.id) { drawAccount(); return; } // signed out, or only the sign-in renewed
   const st = sbState();
   if (st.owner && st.owner !== user.id) sbClearLocal();
@@ -3130,6 +3136,7 @@ async function sbSignedIn(user) {
   }
   sbSaveState(st.owner === user.id ? st : { owner: user.id });
   sbAdmin = false;
+  sbAddPending(); // a line waiting from "+ Add to my lines"
   drawAccount();
   sbSync();
   sbCheckAdmin().catch(err => console.warn("Admin check failed", err)); // (an admin's card gets Publish)
@@ -3243,7 +3250,33 @@ function drawAccount(doing = "") {
   const at = sbSyncedAt ? `saved ${new Date(sbSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
   state.textContent = !sbUser ? "Not signed in" : doing || (sbProblem ? "Not saving, see below" : `${sbUser.email}${at ? ` · ${at}` : ""}`);
   state.classList.toggle("sync-bad", !!(sbUser && sbProblem && !doing));
-  if (sbUser) {
+  // Back from a reset email's link (signed in by it): a new password, twice
+  if (sbUser && sbRecovering) {
+    if (body.dataset.mode === "reset") return;
+    body.dataset.mode = "reset";
+    body.innerHTML = `<p class="small">Set a new password for <b>${escHtml(sbUser.email)}</b>.</p>
+      <form class="line-link-form account-form" novalidate>
+        <input class="fav-name" name="password" type="password" placeholder="New password" aria-label="New password" autocomplete="new-password" minlength="6" required>
+        <input class="fav-name" name="password2" type="password" placeholder="New password again" aria-label="New password again" autocomplete="new-password" minlength="6" required>
+        <button type="submit" class="fav-btn ski-save">Save new password</button>
+      </form>
+      <p class="small account-note"></p>`;
+    const form = body.querySelector("form"), note = body.querySelector(".account-note");
+    form.onsubmit = async e => {
+      e.preventDefault();
+      note.classList.add("sync-bad");
+      if (form.password.value.length < 6) { note.textContent = "The password needs at least 6 characters."; return; }
+      if (form.password.value !== form.password2.value) { note.textContent = "The two passwords don't match. Type them again."; form.password2.value = ""; form.password2.focus(); return; }
+      note.classList.remove("sync-bad");
+      note.textContent = "Saving…";
+      const { error } = await sbClient.auth.updateUser({ password: form.password.value });
+      if (error) { note.classList.add("sync-bad"); note.textContent = error.message; return; }
+      sbRecovering = false;
+      drawAccount();
+      body.insertAdjacentHTML("afterbegin", '<p class="small"><b>Your new password is saved.</b></p>');
+    };
+    return;
+  }  if (sbUser) {
     if (body.dataset.mode !== `in ${sbUser.id} ${sbAdmin}`) {
       body.dataset.mode = `in ${sbUser.id} ${sbAdmin}`;
       body.innerHTML = `<p class="small">Signed in as <b>${escHtml(sbUser.email)}</b>. Your ski lines, routes, area names and
@@ -3264,46 +3297,122 @@ function drawAccount(doing = "") {
     body.querySelector(".sync-problem").textContent = sbProblem;
     return;
   }
-  if (body.dataset.mode === "out") return;
-  body.dataset.mode = "out";
-  body.innerHTML = `<p class="small">Sign in to keep your ski lines, routes, area names and forecast points in your
-      account, on every device you use.</p>
-    <form class="line-link-form account-form">
+  sbAuthForm(body);
+}
+// The signed-out form, in the Your account card or the pop-up window (sbAskToJoin): signing in, creating
+// an account (the password twice, matching), or a reset link for a forgotten password
+function sbAuthForm(body) {
+  if (body.dataset.mode === `out ${sbFormMode}`) return;
+  body.dataset.mode = `out ${sbFormMode}`;
+  const creating = sbFormMode === "new", forgot = sbFormMode === "forgot";
+  body.innerHTML = `<p class="small">${creating ? "Create an account to keep your ski lines, routes, area names and forecast points on every device you use."
+      : forgot ? "Enter your account's email, and a link to set a new password is sent to it."
+      : "Sign in to keep your ski lines, routes, area names and forecast points in your account, on every device you use."}</p>
+    <form class="line-link-form account-form" novalidate>
       <input class="fav-name" name="email" type="email" placeholder="Email" aria-label="Email" autocomplete="email" required>
-      <input class="fav-name" name="password" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" minlength="6" required>
-      <button type="submit" class="fav-btn ski-save" data-act="in">Sign in</button>
-      <button type="submit" class="fav-btn" data-act="new">Create account</button>
+      ${forgot ? "" : `<input class="fav-name" name="password" type="password" placeholder="Password" aria-label="Password"
+        autocomplete="${creating ? "new-password" : "current-password"}" minlength="6" required>`}
+      ${creating ? `<input class="fav-name" name="password2" type="password" placeholder="Password again" aria-label="Password again" autocomplete="new-password" minlength="6" required>` : ""}
+      <button type="submit" class="fav-btn ski-save">${creating ? "Create account" : forgot ? "Send the link" : "Sign in"}</button>
     </form>
+    <p class="small account-links">${creating || forgot ? '<a href="#" data-to="in">Back to sign in</a>'
+      : '<a href="#" data-to="new">Create an account</a> · <a href="#" data-to="forgot">Forgot password?</a>'}</p>
     <p class="small account-note"></p>`;
   const form = body.querySelector("form"), note = body.querySelector(".account-note");
+  form.email.value = sbFormEmail;
+  body.querySelectorAll("[data-to]").forEach(a => a.onclick = e => {
+    e.preventDefault();
+    sbFormEmail = form.email.value.trim(); // (kept for the other form)
+    sbFormMode = a.dataset.to;
+    sbAuthRedraw();
+    body.querySelector("input")?.focus();
+  });
+  const bad = text => { note.classList.add("sync-bad"); note.textContent = text; };
   form.onsubmit = async e => {
     e.preventDefault();
-    const creating = e.submitter?.dataset.act === "new", email = form.email.value.trim(), password = form.password.value;
+    const email = form.email.value.trim(), password = form.password?.value ?? "";
+    sbFormEmail = email;
     note.classList.remove("sync-bad");
-    note.textContent = creating ? "Creating your account…" : "Signing in…";
+    if (!/^\S+@\S+\.\S+$/.test(email)) { bad("Enter your email address."); form.email.focus(); return; }
+    if (!forgot && password.length < 6) { bad("The password needs at least 6 characters."); form.password.focus(); return; }
+    if (creating && password !== form.password2.value) { bad("The two passwords don't match. Type them again."); form.password2.value = ""; form.password2.focus(); return; }
+    note.textContent = creating ? "Creating your account…" : forgot ? "Sending…" : "Signing in…";
     form.querySelectorAll("button").forEach(b => { b.disabled = true; });
     try {
       await sbLoad();
+      const back = location.origin + location.pathname;
       if (creating) {
-        const { data, error } = await sbClient.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+        const { data, error } = await sbClient.auth.signUp({ email, password, options: { emailRedirectTo: back } });
         if (error) throw error;
-        if (!data.session) note.textContent = `Almost done: open the email sent to ${email} and press its link, then sign in here.`;
+        sbPendingKeep = true; // (a line waiting to be added is added once they're in: sbAddPending)
+        if (!data.session) note.textContent = `Almost done: open the email sent to ${email} (check its spam folder too) and press its link.`;
+      } else if (forgot) {
+        const { error } = await sbClient.auth.resetPasswordForEmail(email, { redirectTo: back });
+        if (error) throw error;
+        note.textContent = `If ${email} has an account, a link to set a new password is on its way (check the spam folder too).`;
       } else {
         const { error } = await sbClient.auth.signInWithPassword({ email, password });
         if (error) throw error;
       }
     } catch (err) {
-      note.classList.add("sync-bad");
       const msg = err?.message || String(err);
-      note.textContent = /invalid login/i.test(msg) ? "That email and password don't match an account."
+      bad(/invalid login/i.test(msg) ? "That email and password don't match an account."
         : /not confirmed/i.test(msg) ? "That account's email isn't confirmed yet: press the link in the email it was sent."
-        : /fetch|network/i.test(msg) ? "Couldn't reach the sign-in. Check the connection and try again." : msg;
+        : /rate limit|too many|seconds/i.test(msg) ? "Too many tries just now. Wait a minute and try again."
+        : /fetch|network/i.test(msg) ? "Couldn't reach the sign-in. Check the connection and try again." : msg);
     } finally {
       form.querySelectorAll("button").forEach(b => { b.disabled = false; });
     }
   };
 }
-// The menu's Sign in / Account: the Ski Lines page, with the card open
+// The signed-out form again wherever it shows (after switching between signing in, creating an account and a reset link)
+function sbAuthRedraw() {
+  drawAccount();
+  const dlg = document.getElementById("account-dialog");
+  if (dlg?.open) sbAuthForm(dlg.querySelector(".account-dialog-body"));
+}
+// "+ Add to my lines" on a published line, pressed by someone not signed in: a window in the middle
+// of the screen asking them to make an account (or sign in), which they fill in or close. The line
+// waits (SB_PENDING_KEY) and is added once they're signed in, even after confirming their email
+// from its link in another tab; closed without signing in or signing up, it's forgotten.
+const SB_PENDING_KEY = "wasatch-pending-add-v1";
+var sbPendingKeep = false;
+function sbAskToJoin(line) {
+  try { localStorage.setItem(SB_PENDING_KEY, line.id); } catch { /* not kept */ }
+  sbPendingKeep = false;
+  let dlg = document.getElementById("account-dialog");
+  if (!dlg) {
+    dlg = document.createElement("dialog");
+    dlg.id = "account-dialog";
+    dlg.className = "account-dialog";
+    dlg.setAttribute("aria-labelledby", "account-dialog-title");
+    dlg.innerHTML = `<button type="button" class="account-dialog-close" aria-label="Close" title="Close">×</button>
+      <h2 id="account-dialog-title"></h2><p class="small muted account-dialog-why"></p><div class="account-dialog-body"></div>`;
+    dlg.querySelector(".account-dialog-close").onclick = () => dlg.close();
+    dlg.addEventListener("close", () => {
+      if (!sbUser && !sbPendingKeep) { try { localStorage.removeItem(SB_PENDING_KEY); } catch { /* storage blocked */ } }
+    });
+    document.body.append(dlg);
+  }
+  dlg.querySelector("h2").textContent = "Make a free account";
+  dlg.querySelector(".account-dialog-why").textContent = `To add "${line.name}" to your own ski lines, make an account (or sign in). Your lines are then kept on every device you use.`;
+  sbFormMode = "new";
+  const body = dlg.querySelector(".account-dialog-body");
+  body.dataset.mode = "";
+  sbAuthForm(body);
+  dlg.showModal();
+  body.querySelector("input")?.focus();
+}
+// Signed in: the line that was waiting goes into their lines, and the window closes
+function sbAddPending() {
+  document.getElementById("account-dialog")?.close();
+  let id = null;
+  try { id = localStorage.getItem(SB_PENDING_KEY); localStorage.removeItem(SB_PENDING_KEY); } catch { /* storage blocked */ }
+  const line = id && pubData().lines.find(l => l.id === id);
+  if (!line || loadSkiLines().some(l => l.id === id)) return;
+  saveSkiLines([...loadSkiLines(), pubLine(line)]);
+  if (skiMap) { drawSkiMarkers(); skiOpeners.get(id)?.(); }
+}// The menu's Sign in / Account: the Ski Lines page, with the card open
 document.getElementById("account-open")?.addEventListener("click", () => {
   document.querySelector('.tab[data-view="skilines"]')?.click();
   const card = document.getElementById("ski-account");
@@ -4880,11 +4989,12 @@ function skiImportControl() {
   const ctl = L.control({ position: "bottomleft" });
   ctl.onAdd = map => {
     const div = L.DomUtil.create("div", "leaflet-bar ski-import-btn");
-    // The button opens a small menu beside it: "Always make a new line", and Choose files
-    div.innerHTML = `<a href="#" role="button" title="Import GPX files as ski lines (or drop them on the map)" aria-label="Import GPX files as ski lines" aria-expanded="false">${UPLOAD_ICON}</a>
+    // The button opens a small menu beside it: Ski line or Route, "Always make a new line", and Choose files
+    div.innerHTML = `<a href="#" role="button" title="Import GPX files as ski lines or routes (or drop them on the map)" aria-label="Import GPX files as ski lines or routes" aria-expanded="false">${UPLOAD_ICON}</a>
       <input type="file" class="ski-import-pick" multiple hidden>
-      <div class="ski-import-menu" hidden>${importNewBox()}<button type="button" class="fav-btn ski-save">Choose files</button></div>`; // no file-type filter: iPhones grey out GPX files with one; what's picked is checked when read
+      <div class="ski-import-menu" hidden>${importKindBox()}${importNewBox()}<button type="button" class="fav-btn ski-save">Choose files</button></div>`; // no file-type filter: iPhones grey out GPX files with one; what's picked is checked when read
     const input = div.querySelector(".ski-import-pick"), menu = div.querySelector(".ski-import-menu"), btn = div.firstElementChild;
+    setImportKind(importKind); // (its Ski line / Route as last picked)
     const showMenu = on => { menu.hidden = !on; btn.setAttribute("aria-expanded", on); };
     btn.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); showMenu(menu.hidden); });
     menu.querySelector("button").addEventListener("click", () => { showMenu(false); input.click(); });
@@ -4931,7 +5041,7 @@ async function skiMapImport(map, files, onlyGps = true) {
   const lines = await importPicked(files, box.querySelector("ul"), onlyGps);
   const tried = onlyGps ? files.filter(isGpsFile).length : files.length;
   head.textContent = lines.length ? `Imported ${tried} file${tried === 1 ? "" : "s"}` : "GPX import";
-  const corners = lines.flatMap(l => skiPath(loadSkiLines().find(x => x.id === l.id) ?? l));
+  const corners = lines.flatMap(l => (l.pts ? l.pts : skiPath(loadSkiLines().find(x => x.id === l.id) ?? l))); // (a route's points, or a line's)
   if (!corners.length) return;
   const b = L.latLngBounds(corners).pad(0.3);
   if (gl && ski3d) ski3d.fitBounds([[b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()]], { maxZoom: 14, duration: 800 });
@@ -6792,6 +6902,7 @@ function drawSkiMarkers() {
       if (go === "lines") openSkiLines(l.id);
       if (go === "edit") { closeSkiPanel(); newSkiLine(L.latLng(l.lat, l.lon), l); }
       if (go === "remove" && confirm(`Remove the ski line "${l.name}"?`)) removeSkiLine(l.id);
+      if (go === "copy" && l.pub && !sbUser && !sbHasSession()) { sbAskToJoin(l); return; } // not signed in: an account first
       if (go === "copy" && l.pub) { // the same id, so the person's copy shows in its place
         saveSkiLines([...loadSkiLines().filter(x => x.id !== l.id), pubLine(l)]);
         drawSkiMarkers();
@@ -7543,6 +7654,76 @@ document.getElementById("ski-restore").addEventListener("change", async e => {
   if (photos) skiSyncSoon();
 });
 
+// ---------- Duplicate lines ----------
+// "Find duplicate lines" (by Back up): lines with the same name (plainName) in the same place (main
+// points within DUP_NEAR_M, or one's drawn line along the other's) are one line saved more than once.
+// Each set becomes one line: the copy with the most on it (GPS tracks, links, photos, notes, drawn
+// line) is kept, the others' links, tracks, notes and photos go onto it, and they're removed (from
+// the account and synced devices too). A backup file is downloaded first, in case.
+const DUP_NEAR_M = 300, DUP_ALONG_M = 100;
+function skiDuplicateGroups(lines = loadSkiLines()) {
+  const groups = [], used = new Set();
+  const spots = l => { const path = skiPath(l); return path.length > 1 ? sampleTrack(path, 50, 60) : path; };
+  lines.forEach((l, i) => {
+    const key = plainName(l.name || "");
+    if (used.has(l.id) || !key) return;
+    const same = lines.filter((m, j) => j > i && !used.has(m.id) && plainName(m.name || "") === key &&
+      (metresBetween([l.lat, l.lon], [m.lat, m.lon]) <= DUP_NEAR_M || nearestTo(spots(m), l) <= DUP_ALONG_M));
+    if (!same.length) return;
+    [l, ...same].forEach(x => used.add(x.id));
+    groups.push([l, ...same]);
+  });
+  return groups;
+}
+async function mergeSkiDuplicates() {
+  const note = skiBackupNote, groups = skiDuplicateGroups();
+  if (!groups.length) { note("No duplicate lines found: no two of your lines have the same name in the same place."); return; }
+  let photos = [];
+  try { photos = await photoStore("readonly", s => s.getAll()); } catch { /* photos unavailable here */ }
+  const richness = l => (l.tracks?.length || 0) * 3 + (l.links?.length || 0) * 2 + photos.filter(p => p.lineId === l.id).length * 3 +
+    (l.notes ? 2 : 0) + (l.route?.length ? 1 : 0) + (l.points?.length ? 1 : 0);
+  const extra = groups.reduce((s, g) => s + g.length - 1, 0);
+  const list = groups.slice(0, 15).map(g => `• ${g[0].name} (${g.length} copies)`).join("\n") + (groups.length > 15 ? `\n…and ${groups.length - 15} more` : "");
+  if (!confirm(`Found ${groups.length} line${groups.length === 1 ? "" : "s"} saved more than once (${extra} extra cop${extra === 1 ? "y" : "ies"}):\n\n${list}\n\n` +
+    "Merge each into one line? Every copy's links, GPS tracks, notes and photos are kept on the merged line. A backup file is downloaded first.")) return;
+  const noteEl = document.getElementById("ski-backup-note"), before = noteEl.textContent;
+  document.getElementById("ski-backup").click(); // (reads the lines straight away, before anything changes)
+  const lines = loadSkiLines(), byId = new Map(lines.map(l => [l.id, l])), drop = new Set();
+  const uniq = (list, key) => { const seen = new Set(); return list.filter(x => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
+  for (const g of groups) {
+    const [keep, ...rest] = g.map(l => byId.get(l.id)).sort((a, b) => richness(b) - richness(a) || (a.updated || 0) - (b.updated || 0));
+    for (const x of rest) {
+      keep.links = uniq([...(keep.links || []), ...(x.links || [])], k => k.url || JSON.stringify(k));
+      keep.tracks = uniq([...(keep.tracks || []), ...(x.tracks || [])], t => t.url || `${t.name}|${t.coords?.length ?? ""}|${t.gain ?? ""}`);
+      if (x.notes && x.notes !== keep.notes) keep.notes = keep.notes ? `${keep.notes}\n\n${x.notes}` : x.notes;
+      if (x.skied && !keep.skied) keep.skied = x.skied;
+      if (!keep.route?.length && x.route?.length) { keep.route = x.route; keep.mainAt = x.mainAt; }
+      if (!keep.points?.length && x.points?.length) keep.points = x.points;
+      for (const ph of photos.filter(ph => ph.lineId === x.id)) {
+        try { await photoStore("readwrite", s => s.put({ ...ph, lineId: keep.id })); } catch (err) { console.warn("Photo not moved", err); }
+      }
+      drop.add(x.id);
+    }
+    skiData.delete(keep.id);
+  }
+  saveSkiLines(lines.filter(l => !drop.has(l.id))); // (the removed copies noted as gone, so they go from the account and other devices too)
+  drop.forEach(id => skiData.delete(id));
+  if (skiMap) drawSkiMarkers();
+  renderSkiLines();
+  for (let i = 0; i < 50 && noteEl.textContent === before; i++) await new Promise(ok => setTimeout(ok, 100)); // the backup's own note first, then this after it
+  note(`Merged ${extra} extra cop${extra === 1 ? "y" : "ies"} into ${groups.length} line${groups.length === 1 ? "" : "s"}. The backup file (${noteEl.textContent.replace(/\.$/, "").toLowerCase()}) has them as they were.` +
+    (sbAdmin ? " Press Publish in Your account to take the duplicates off the public map too." : ""));
+  if (sbAdmin && confirm("Publish again now, so the duplicates come off the map everyone sees too?")) {
+    const holder = document.createElement("p");
+    await pubPublishAll(holder);
+    note(`${document.getElementById("ski-backup-note").textContent} ${holder.textContent}`);
+  }
+}
+document.getElementById("ski-dupes")?.addEventListener("click", e => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  mergeSkiDuplicates().catch(err => { console.warn(err); skiBackupNote(`Couldn't merge them: ${err.message || err}`); }).finally(() => { btn.disabled = false; });
+});
 // ---------- GPS files into ski lines ----------
 // Import GPX files on the Ski Lines page: each file (GPX, KML or GeoJSON) becomes a line, saved and
 // synced like one made on the map. Heights along the track (Open-Meteo, about 90 m detail, at the
@@ -7670,6 +7851,40 @@ function setImportAlwaysNew(on) {
 }
 const importNewBox = () => `<label class="small import-new-label"><input type="checkbox" class="import-always-new"${importAlwaysNew ? " checked" : ""}> Always make a new line</label>`;
 document.addEventListener("change", e => { if (e.target.classList?.contains("import-always-new")) setImportAlwaysNew(e.target.checked); });
+// "Import as": Ski line or Route, above that checkbox in both import places, kept between visits. A
+// route is the file's whole track (importRouteFile); "Always make a new line" is for ski lines only,
+// so it's out of sight while Route is picked, still taking its room so the box keeps its size.
+const IMPORT_KIND_KEY = "wasatch-import-kind-v1", IMPORT_ROUTE_CORNERS = 400;
+let importKind = (() => { try { return localStorage.getItem(IMPORT_KIND_KEY) === "route" ? "route" : "line"; } catch { return "line"; } })();
+let importKindN = 0; // (each box its own radio group)
+function setImportKind(kind) {
+  importKind = kind === "route" ? "route" : "line";
+  try { localStorage.setItem(IMPORT_KIND_KEY, importKind); } catch { /* not kept */ }
+  document.querySelectorAll(".import-kind input").forEach(r => { r.checked = r.value === importKind; });
+  // (kept in its place, only out of sight and off, so nothing around it moves)
+  document.querySelectorAll(".import-new-label").forEach(l => { l.classList.toggle("import-new-off", importKind === "route"); l.querySelector("input").disabled = importKind === "route"; });
+}
+const importKindBox = () => {
+  const n = `import-kind-${++importKindN}`;
+  return `<div class="import-kind" role="radiogroup" aria-label="Import each file as">
+    <label><input type="radio" name="${n}" value="line"${importKind === "line" ? " checked" : ""}><span>Ski line</span></label>
+    <label><input type="radio" name="${n}" value="route"${importKind === "route" ? " checked" : ""}><span>Route</span></label></div>`;
+};
+document.addEventListener("change", e => { if (e.target.closest?.(".import-kind")) setImportKind(e.target.value); });
+// A file made into a route: its whole track, down to its corners (simplifyPath), with its distance,
+// climb, descent and height graph worked out as for a drawn route (routeProfile). The same file
+// imported again (the same name and points) isn't added twice.
+async function importRouteFile(file, say) {
+  const { coords, name } = readTrackFile(await file.text(), file.name);
+  say("working out its climb and distance…");
+  const pts = simplifyPath(coords, IMPORT_ROUTE_CORNERS).map(([la, lo]) => [Number(la.toFixed(5)), Number(lo.toFixed(5))]);
+  const same = loadRoutes().find(x => x.name === name && x.pts?.length === pts.length && x.pts[0]?.[0] === pts[0][0] && x.pts[0]?.[1] === pts[0][1]);
+  if (same) return { route: same, already: true };
+  const s = await routeProfile(pts).catch(() => ({ dist: Math.round(routeLength(pts)), up: 0, down: 0, top: null, low: null, prof: [] }));
+  const route = { id: newId(), name: name || "Imported route", pts, ...s, shown: true, created: Date.now() };
+  saveRoutes([...loadRoutes(), route]);
+  return { route };
+}
 setImportAlwaysNew(importAlwaysNew); // the Ski Lines page's box, as last left
 async function importGpsFile(file, say) {
   const { coords, name } = readTrackFile(await file.text(), file.name);
@@ -7766,6 +7981,13 @@ async function importGpsLines(files, list = document.getElementById("ski-import-
     list.append(li);
     const say = (html, cls = "muted") => { li.querySelector("span").className = cls; li.querySelector("span").innerHTML = html; };
     try {
+      if (importKind === "route") { // as a route
+        const { route, already } = await importRouteFile(file, text => say(escHtml(text)));
+        say(already ? `already imported as the route <b>${escHtml(route.name)}</b>`
+          : `✓ new route <b>${escHtml(route.name)}</b> · ${routeMiles(route.dist)}${route.up ? ` · ${routeFt(route.up)} up` : ""}`, already ? "muted" : "ski-import-ok");
+        touched.push(route);
+        continue;
+      }
       const r = await importGpsFile(file, text => say(escHtml(text)));
       const link = l => `<a href="${skiLineHref(l)}">${escHtml(l.name)}</a>`;
       if (r.attached) {
@@ -7788,14 +8010,15 @@ async function importGpsLines(files, list = document.getElementById("ski-import-
       say(`couldn't import it: ${escHtml(err.message || String(err))}`, "sync-bad");
     }
   }
-  if (!syncConfig()) {
+  if (!syncConfig() && !sbUser && !sbHasSession()) {
     const li = document.createElement("li");
     li.className = "muted";
-    li.textContent = "Sync is off, so these lines are in this browser only. Connect sync on the Ski Lines page to send them to GitHub.";
+    li.textContent = `You're not signed in, so these ${importKind === "route" ? "routes" : "lines"} are in this browser only. Sign in (☰ → Sign in) to keep them in your account.`;
     list.append(li);
   }
   if (skiMap) drawSkiMarkers();
   if (!document.getElementById("view-skilines").hidden) renderSkiLines();
+  if (!document.getElementById("view-routes")?.hidden) renderRoutes();
   return touched;
 }
 // Files picked (several at once), a whole folder (its GPS files, subfolders too), or either dropped
@@ -7828,6 +8051,8 @@ async function droppedFiles(items) {
   for (const entry of [...items].map(i => i.webkitGetAsEntry?.())) await walk(entry);
   return out;
 }
+document.getElementById("import-kind-page")?.insertAdjacentHTML("afterbegin", importKindBox().replace(/^<div class="import-kind"/, "<div class=\"import-kind\" id=\"import-kind-inner\""));
+setImportKind(importKind);
 const importCard = document.querySelector(".ski-import");
 importCard.addEventListener("dragover", e => { e.preventDefault(); importCard.classList.add("ski-import-over"); });
 importCard.addEventListener("dragleave", e => { if (!importCard.contains(e.relatedTarget)) importCard.classList.remove("ski-import-over"); });

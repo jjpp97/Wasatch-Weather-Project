@@ -277,7 +277,25 @@ body.skimap-full .masthead h1.brand {
 .access-pop-tools { display: flex; gap: 6px; flex-wrap: wrap; }
 .access-src { font-size: 0.72rem; }/* The Your account card's admin part (drawAccount in app.js): Publish, set off from the rest */
 .account-admin { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line, rgba(0, 0, 0, 0.12)); }
-/* Map search (the magnifier left of the menu on the Ski Line Map; Map search in app.js) */
+/* The make-an-account window (sbAskToJoin in app.js): in the middle of the screen, the page dimmed behind it */
+.account-dialog { box-sizing: border-box; width: min(420px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; border: 0; border-radius: 14px;
+  padding: 20px 18px 14px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35); }
+.account-dialog-body > p:first-child { display: none; } /* (the window says why above the form already) */
+.account-dialog .line-link-form.account-form { max-width: none; }
+.account-dialog::backdrop { background: rgba(15, 18, 22, 0.55); }
+.account-dialog h2 { margin: 0 28px 6px 0; font-size: 1.2rem; }
+.account-dialog-close { position: absolute; top: 8px; right: 10px; border: 0; background: none; font-size: 1.6rem; line-height: 1; cursor: pointer; color: inherit; opacity: 0.7; }
+.account-dialog-close:hover { opacity: 1; }
+/* Ski line / Route, what an import makes (importKindBox in app.js): two joined buttons, the picked one filled blue */
+.import-kind { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; }
+.import-kind label { position: relative; cursor: pointer; }
+.import-kind input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.import-kind label span { display: inline-block; padding: 5px 12px; font-size: 0.82rem; font-weight: 600; border: 1px solid #1f6fd1; color: inherit; }
+.import-kind label:first-of-type span { border-radius: 999px 0 0 999px; }
+.import-kind label:last-of-type span { border-radius: 0 999px 999px 0; margin-left: -9px; }
+.import-kind input:checked + span { background: #1f6fd1; color: #fff; }
+.import-kind input:focus-visible + span { outline: 2px solid #4cb8ff; outline-offset: 2px; }
+.import-new-label.import-new-off { visibility: hidden; } /* (Route picked: its room kept, so the box doesn't change size) *//* Map search (the magnifier left of the menu on the Ski Line Map; Map search in app.js) */
 body.skimap-full .corner-tools .map-search-btn { width: 34px; height: 34px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45); display: grid; place-items: center; color: var(--text); }
 .map-search-btn[aria-expanded="true"] { border-color: var(--muted); }
 .map-search { position: fixed; top: var(--map-top, 90px); right: 14px; z-index: 1100; width: min(380px, calc(100vw - 28px));
@@ -818,6 +836,14 @@ body.line-page .line-hidden, body.line-page .tabs[data-area-pages] { display: no
 .line-link-form .fav-name { width: 100%; }
 .line-link-note { margin: 0 0 8px; color: var(--warm); }
 @media (max-width: 600px) { .line-link-form { grid-template-columns: 1fr; } }
+/* The account forms (sign in, create an account, reset: sbAuthForm in app.js): email and passwords one above the other,
+   full width so nothing is cut off, and the green button under them, as wide as the boxes */
+.line-link-form.account-form { grid-template-columns: minmax(0, 1fr); max-width: 380px; }
+.account-form .fav-name { width: 100%; min-width: 0; box-sizing: border-box; }
+.account-form button[type="submit"] { width: 100%; box-sizing: border-box; justify-content: center; text-align: center; padding: 8px 12px;
+  font-weight: 700; color: #fff; background: #3d8b5a; border-color: #3d8b5a; }
+.account-form button[type="submit"]:hover { background: #347a4e; border-color: #347a4e; }
+.account-form button[type="submit"]:disabled { opacity: 0.6; }
 /* A line's photos: a grid of thumbnails, each with × to remove; tapped, one opens full size */
 .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
 .photo { position: relative; margin: 0; min-width: 0; }
